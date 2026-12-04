@@ -231,6 +231,11 @@ async function loadAndRenderChildren(node: TreeNode) {
     }));
     node.loaded = true;
 
+    // Cache child nodes for click handling
+    for (const child of node.children) {
+      treeCache.set(child.path, child);
+    }
+
     renderChildren(node);
   } catch (e) {
     console.error("Failed to load directory:", e);
@@ -307,7 +312,7 @@ async function openFileFromTree(path: string) {
 
 function handleTreeClick(e: MouseEvent) {
   const target = e.target as HTMLElement;
-  const row = target.closest(".tree-row") as HTMLElement | null;
+  const row = target.closest("[data-type]") as HTMLElement | null;
   if (!row || row === treeEl) return;
 
   const path = row.dataset.path!;

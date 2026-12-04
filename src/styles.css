@@ -15,9 +15,97 @@ body {
   line-height: 1.5;
 }
 
-#editor {
+#app {
+  display: flex;
   height: 100%;
   width: 100%;
+}
+
+#sidebar {
+  width: 240px;
+  min-width: 240px;
+  max-width: 400px;
+  background-color: #252526;
+  border-right: 1px solid #3c3c3c;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  user-select: none;
+}
+
+#sidebar-header {
+  padding: 8px 12px;
+  border-bottom: 1px solid #3c3c3c;
+  font-weight: 600;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #858585;
+}
+
+#tree {
+  flex: 1;
+  padding: 8px 4px;
+  overflow-y: auto;
+}
+
+.tree-item {
+  display: flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 3px;
+  cursor: default;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tree-item:hover {
+  background-color: #2a2d2e;
+}
+
+.tree-item.active {
+  background-color: #094771;
+}
+
+.tree-item.active .tree-label {
+  color: #ffffff;
+}
+
+.tree-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: #858585;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.tree-item.expanded .tree-toggle {
+  transform: rotate(90deg);
+}
+
+.tree-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 4px;
+  font-size: 13px;
+}
+
+.tree-children {
+  margin-left: 12px;
+  border-left: 1px solid #333;
+  padding-left: 4px;
+}
+
+#editor {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
 }
 
 .cm-editor {

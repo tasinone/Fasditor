@@ -53,61 +53,69 @@ body {
 
 #tree {
   flex: 1;
-  padding: 8px 4px;
+  padding: 4px;
   overflow-y: auto;
 }
 
-.tree-item {
-  display: flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 3px;
-  cursor: default;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.tree-node {
+  display: block;
 }
 
-.tree-item:hover {
+.tree-row {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  border-radius: 3px;
+}
+
+.tree-row:hover {
   background-color: var(--line);
 }
 
-.tree-item.active {
+.tree-row.selected {
   background-color: var(--selection);
 }
 
-.tree-item.active .tree-label {
+.tree-row.selected .tree-name {
   color: var(--fg);
 }
 
-.tree-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.tree-chevron {
   width: 16px;
   height: 16px;
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   color: var(--comment);
-  font-size: 10px;
-  line-height: 1;
 }
 
-.tree-item.expanded .tree-toggle {
-  transform: rotate(90deg);
-}
-
-.tree-label {
+.tree-name {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding-left: 4px;
   font-size: var(--font-size-ui);
 }
 
+.tree-name svg {
+  display: block;
+}
+
 .tree-children {
-  margin-left: 12px;
-  border-left: 1px solid var(--border);
-  padding-left: 4px;
+  display: block;
+}
+
+.tree-children.collapsed {
+  display: none !important;
+}
+
+.tree-error {
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--error);
 }
 
 #editor {
@@ -138,4 +146,30 @@ body {
 
 ::selection {
   background-color: var(--selection);
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--fg) 15%, transparent);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--fg) 35%, transparent);
 }

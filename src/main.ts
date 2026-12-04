@@ -23,6 +23,20 @@ interface DirEntry {
   is_dir: boolean;
 }
 
+interface TreeNode {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  depth: number;
+  children: TreeNode[] | null;
+  loaded: boolean;
+  rowEl: HTMLElement | null;
+  childrenEl: HTMLElement | null;
+}
+
+const treeCache = new Map<string, TreeNode>();
+const expandedMap = new Map<string, boolean>();
+
 function updateTitle() {
   const name = currentFilePath ? currentFilePath.split(/[\\/]/).pop()! : "Untitled";
   const modifiedMarker = isModified ? " ●" : "";
@@ -146,6 +160,167 @@ async function loadLanguageSupport(lang: string) {
   }
 }
 
+function createChevronSVG(expanded: boolean): string {
+  return expanded
+    ? `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    : `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 4L10 8L6 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function createRow(node: TreeNode): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "tree-row" + (node.is_dir ? " folder" : "");
+  row.dataset.path = node.path;
+  row.dataset.type = node.is_dir ? "folder" : "file";
+  row.style.paddingLeft = `${8 + node.depth * 12}px`;
+
+  const chevronSlot = document.createElement("div");
+  chevronSlot.className = "tree-chevron";
+  if (node.is_dir) {
+    chevronSlot.innerHTML = createChevronSVG(false);
+  }
+  row.appendChild(chevronSlot);
+
+  const name = document.createElement("span");
+  name.className = "tree-name";
+  name.textContent = node.name;
+  row.appendChild(name);
+
+  node.rowEl = row;
+  return row;
+}
+
+function createChildrenContainer(node: TreeNode): HTMLElement {
+  const childrenEl = document.createElement("div");
+  childrenEl.className = "tree-children collapsed";
+  node.childrenEl = childrenEl;
+  return childrenEl;
+}
+
+function renderNode(node: TreeNode): HTMLElement {
+  const wrapper = document.createElement("div");
+  wrapper.className = "tree-node";
+  wrapper.appendChild(createRow(node));
+  if (node.is_dir) {
+    wrapper.appendChild(createChildrenContainer(node));
+  }
+  return wrapper;
+}
+
+async function loadAndRenderChildren(node: TreeNode) {
+  if (node.loaded && node.children) {
+    renderChildren(node);
+    return;
+  }
+
+  try {
+    const entries = await invoke<DirEntry[]>("list_dir", { path: node.path });
+    entries.sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+
+    node.children = entries.map((e) => ({
+      path: e.path,
+      name: e.name,
+      is_dir: e.is_dir,
+      depth: node.depth + 1,
+      children: null,
+      loaded: false,
+      rowEl: null,
+      childrenEl: null,
+    }));
+    node.loaded = true;
+
+    renderChildren(node);
+  } catch (e) {
+    console.error("Failed to load directory:", e);
+    const errorEl = document.createElement("div");
+    errorEl.className = "tree-error";
+    errorEl.textContent = String(e);
+    node.childrenEl!.appendChild(errorEl);
+  }
+}
+
+function renderChildren(node: TreeNode) {
+  if (!node.children || !node.childrenEl) return;
+  node.childrenEl.innerHTML = "";
+  for (const child of node.children) {
+    node.childrenEl.appendChild(renderNode(child));
+  }
+  const expanded = expandedMap.get(node.path) ?? false;
+  if (expanded) {
+    node.childrenEl.classList.remove("collapsed");
+  } else {
+    node.childrenEl.classList.add("collapsed");
+  }
+  updateChevron(node, expanded);
+}
+
+function updateChevron(node: TreeNode, expanded: boolean) {
+  if (!node.rowEl || !node.is_dir) return;
+  const chevronSlot = node.rowEl.querySelector(".tree-chevron");
+  if (chevronSlot) {
+    chevronSlot.innerHTML = createChevronSVG(expanded);
+  }
+  expandedMap.set(node.path, expanded);
+}
+
+function toggleFolder(node: TreeNode) {
+  if (!node.is_dir || !node.childrenEl) return;
+  const expanded = !expandedMap.get(node.path);
+  expandedMap.set(node.path, expanded);
+  if (expanded) {
+    if (!node.loaded) {
+      loadAndRenderChildren(node);
+    } else {
+      node.childrenEl.classList.remove("collapsed");
+      updateChevron(node, true);
+    }
+  } else {
+    node.childrenEl.classList.add("collapsed");
+    updateChevron(node, false);
+  }
+}
+
+function selectFile(path: string | null) {
+  document.querySelectorAll(".tree-row.selected").forEach((el) => el.classList.remove("selected"));
+  if (!path) return;
+  const row = treeEl.querySelector(`.tree-row[data-path="${path.replace(/\\/g, "\\\\")}"]`);
+  row?.classList.add("selected");
+}
+
+async function openFileFromTree(path: string) {
+  try {
+    const contents = await invoke<string>("read_file", { path });
+    currentFilePath = path;
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: contents } });
+    setModified(false);
+    updateTitle();
+    selectFile(path);
+
+    const lang = getLanguageFromPath(path);
+    if (lang) await loadLanguageSupport(lang);
+  } catch (e) {
+    alert(`Failed to open file: ${e}`);
+  }
+}
+
+function handleTreeClick(e: MouseEvent) {
+  const target = e.target as HTMLElement;
+  const row = target.closest(".tree-row") as HTMLElement | null;
+  if (!row || row === treeEl) return;
+
+  const path = row.dataset.path!;
+  const type = row.dataset.type!;
+
+  if (type === "folder") {
+    const node = treeCache.get(path);
+    if (node) toggleFolder(node);
+  } else {
+    openFileFromTree(path);
+  }
+}
+
 async function openFile() {
   const selected = await open({
     multiple: false,
@@ -164,7 +339,8 @@ async function openFile() {
     updateSidebarHeader();
     setSidebarVisible(false);
     treeEl.innerHTML = "";
-    highlightActiveFile(path);
+    treeCache.clear();
+    selectFile(path);
 
     const lang = getLanguageFromPath(path);
     if (lang) await loadLanguageSupport(lang);
@@ -201,7 +377,8 @@ async function saveFileAs() {
     updateSidebarHeader();
     setSidebarVisible(false);
     treeEl.innerHTML = "";
-    highlightActiveFile(currentFilePath);
+    treeCache.clear();
+    selectFile(currentFilePath);
 
     const lang = getLanguageFromPath(currentFilePath);
     if (lang) await loadLanguageSupport(lang);
@@ -219,125 +396,49 @@ async function openFolder() {
 
   const path = Array.isArray(selected) ? selected[0] : selected;
   currentFolderPath = path;
+  treeCache.clear();
 
   try {
     const entries = await invoke<DirEntry[]>("list_dir", { path });
     const fileCount = countFiles(entries);
 
+    entries.sort((a, b) => {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+
     treeEl.innerHTML = "";
-    const rootItem = createTreeItem(path, true);
-    treeEl.appendChild(rootItem);
-    await loadChildren(rootItem, path);
+    const rootNode: TreeNode = {
+      path,
+      name: path.split(/[\\/]/).pop()! || path,
+      is_dir: true,
+      depth: 0,
+      children: entries.map((e) => ({
+        path: e.path,
+        name: e.name,
+        is_dir: e.is_dir,
+        depth: 1,
+        children: null,
+        loaded: false,
+        rowEl: null,
+        childrenEl: null,
+      })),
+      loaded: true,
+      rowEl: null,
+      childrenEl: null,
+    };
+    treeCache.set(path, rootNode);
+
+    for (const child of rootNode.children!) {
+      treeCache.set(child.path, child);
+      treeEl.appendChild(renderNode(child));
+    }
 
     updateSidebarHeader();
     setSidebarVisible(fileCount > 1);
-    highlightActiveFile(currentFilePath);
+    selectFile(currentFilePath);
   } catch (e) {
     alert(`Failed to open folder: ${e}`);
-  }
-}
-
-function createTreeItem(entryPath: string, isRoot = false): HTMLElement {
-  const item = document.createElement("div");
-  item.className = "tree-item";
-  item.dataset.path = entryPath;
-
-  const toggle = document.createElement("span");
-  toggle.className = "tree-toggle";
-  toggle.textContent = isRoot ? "" : "▶";
-
-  const label = document.createElement("span");
-  label.className = "tree-label";
-  label.textContent = isRoot ? entryPath.split(/[\\/]/).pop()! || entryPath : entryPath.split(/[\\/]/).pop()!;
-
-  const children = document.createElement("div");
-  children.className = "tree-children";
-  children.hidden = true;
-
-  item.appendChild(toggle);
-  item.appendChild(label);
-  item.appendChild(children);
-
-  if (isRoot) {
-    toggle.style.visibility = "hidden";
-  }
-
-  return item;
-}
-
-async function loadChildren(itemEl: HTMLElement, path: string) {
-  const childrenEl = itemEl.querySelector(".tree-children")!;
-  const toggleEl = itemEl.querySelector(".tree-toggle")!;
-
-  try {
-    const entries = await invoke<DirEntry[]>("list_dir", { path });
-    childrenEl.innerHTML = "";
-
-    for (const entry of entries) {
-      const childItem = createTreeItem(entry.path);
-      childrenEl.appendChild(childItem);
-
-      if (entry.is_dir) {
-        const childToggle = childItem.querySelector(".tree-toggle")!;
-        childToggle.addEventListener("click", (e) => {
-          e.stopPropagation();
-          toggleFolder(childItem, entry.path);
-        });
-      } else {
-        childItem.addEventListener("click", (e) => {
-          e.stopPropagation();
-          openFileFromTree(entry.path);
-        });
-      }
-    }
-
-    (childrenEl as HTMLElement).hidden = false;
-    toggleEl.textContent = "▼";
-    itemEl.classList.add("expanded");
-  } catch (e) {
-    console.error("Failed to load directory:", e);
-    toggleEl.textContent = "✗";
-  }
-}
-
-function toggleFolder(itemEl: HTMLElement, path: string) {
-  const childrenEl = itemEl.querySelector(".tree-children")!;
-  const toggleEl = itemEl.querySelector(".tree-toggle")!;
-  const isExpanded = itemEl.classList.toggle("expanded");
-
-  if (isExpanded) {
-    (childrenEl as HTMLElement).hidden = false;
-    toggleEl.textContent = "▼";
-    if (childrenEl.children.length === 0) {
-      loadChildren(itemEl, path);
-    }
-  } else {
-    (childrenEl as HTMLElement).hidden = true;
-    toggleEl.textContent = "▶";
-  }
-}
-
-async function openFileFromTree(path: string) {
-  try {
-    const contents = await invoke<string>("read_file", { path });
-    currentFilePath = path;
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: contents } });
-    setModified(false);
-    updateTitle();
-    highlightActiveFile(path);
-
-    const lang = getLanguageFromPath(path);
-    if (lang) await loadLanguageSupport(lang);
-  } catch (e) {
-    alert(`Failed to open file: ${e}`);
-  }
-}
-
-function highlightActiveFile(path: string | null) {
-  document.querySelectorAll(".tree-item.active").forEach((el) => el.classList.remove("active"));
-  if (path) {
-    const activeEl = document.querySelector(`.tree-item[data-path="${path.replace(/\\/g, "\\\\")}"]`);
-    activeEl?.classList.add("active");
   }
 }
 
@@ -378,6 +479,8 @@ window.addEventListener("DOMContentLoaded", () => {
   sidebarEl = document.getElementById("sidebar")!;
   treeEl = document.getElementById("tree")!;
   sidebarHeaderEl = document.getElementById("sidebar-header")!;
+
+  treeEl.addEventListener("click", handleTreeClick);
 
   applyThemeColors(currentTheme);
 

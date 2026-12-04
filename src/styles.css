@@ -1,116 +1,111 @@
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
-}
-
-.logo.typescript:hover {
-  filter: drop-shadow(0 0 2em #2d79c7);
-}
-:root {
-  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
-
-  color: #0f0f0f;
-  background-color: #f6f6f6;
-
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
-}
-
-.container {
+* {
   margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
+  padding: 0;
+  box-sizing: border-box;
 }
 
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
+html,
+body {
+  height: 100%;
+  width: 100%;
+  background-color: #1e1e1e;
+  color: #d4d4d4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 14px;
+  line-height: 1.5;
 }
 
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
+#editor {
+  height: 100%;
+  width: 100%;
 }
 
-.row {
-  display: flex;
-  justify-content: center;
+.cm-editor {
+  height: 100%;
+  background-color: #1e1e1e;
+  color: #d4d4d4;
 }
 
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
+.cm-content {
+  caret-color: #ffffff;
 }
 
-a:hover {
-  color: #535bf2;
+.cm-gutters {
+  background-color: #252526;
+  border-right: 1px solid #3c3c3c;
+  color: #858585;
 }
 
-h1 {
-  text-align: center;
+.cm-activeLineGutter {
+  background-color: #2d2d2d;
 }
 
-input,
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
+.cm-lineNumbers .cm-gutterElement {
+  padding: 0 12px;
 }
 
-button {
-  cursor: pointer;
+.cm-selectionMatch {
+  background-color: #3a3d41;
 }
 
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
+.cm-searchMatch {
+  background-color: #3a3d41;
+  outline: 1px solid #569cd6;
 }
 
-input,
-button {
-  outline: none;
+.cm-matchingBracket {
+  outline: 1px solid #569cd6;
 }
 
-#greet-input {
-  margin-right: 5px;
+.cm-activeLine {
+  background-color: #2d2d2d;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
-  }
+.cm-cursor {
+  border-left-color: #ffffff;
+}
 
-  a:hover {
-    color: #24c8db;
-  }
+.cm-tooltip {
+  background-color: #2d2d2d;
+  border: 1px solid #3c3c3c;
+  color: #d4d4d4;
+}
 
-  input,
-  button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
-  }
-  button:active {
-    background-color: #0f0f0f69;
-  }
+.cm-tooltip-autocomplete ul li[aria-selected] {
+  background-color: #3c3c3c;
+}
+
+.cm-panel.cm-search {
+  background-color: #252526;
+  border-top: 1px solid #3c3c3c;
+}
+
+.cm-search label input {
+  background-color: #3c3c3c;
+  border: 1px solid #555;
+  color: #d4d4d4;
+}
+
+.cm-button {
+  background-color: #3c3c3c;
+  border: 1px solid #555;
+  color: #d4d4d4;
+}
+
+.cm-button:hover {
+  background-color: #4a4a4a;
+}
+
+.cm-panels-top .cm-panel,
+.cm-panels-bottom .cm-panel {
+  background-color: #252526;
+  border: 1px solid #3c3c3c;
+}
+
+.cm-focused .cm-selectionBackground {
+  background-color: #264f78;
+}
+
+::selection {
+  background-color: #264f78;
 }

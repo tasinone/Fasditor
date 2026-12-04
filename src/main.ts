@@ -4,8 +4,6 @@ import {
   activeGroup,
   createGroup,
   settings,
-  setThemeSetting,
-  toggleWordWrap,
   openFileInTab,
   newFile,
   openFiles,
@@ -16,10 +14,10 @@ import {
   closeAll,
   revertActive,
   hasUnsaved,
-  nextTab,
 } from "./tabs";
 import { getThemeColors, type ThemeName } from "./theme";
 import { chevronRight, chevronDown, squareChevronLeft, squareChevronRight, play, squareTerminal } from "./icons";
+import { initTitlebar } from "./titlebar";
 
 import "./fonts.css";
 
@@ -48,7 +46,7 @@ interface TreeNode {
 const treeCache = new Map<string, TreeNode>();
 const expandedMap = new Map<string, boolean>();
 
-function applyThemeColors(theme: ThemeName) {
+export function applyThemeColors(theme: ThemeName) {
   const colors = getThemeColors(theme);
   const root = document.documentElement;
   root.style.setProperty("--bg", colors.bg);
@@ -71,12 +69,6 @@ function applyThemeColors(theme: ThemeName) {
   root.style.setProperty("--cursor", colors.cursor);
   root.style.setProperty("--error", colors.error);
   root.style.setProperty("--border", colors.border);
-}
-
-function toggleTheme() {
-  const next: ThemeName = settings.theme === "catppuccin-mocha" ? "github-light" : "catppuccin-mocha";
-  setThemeSetting(next);
-  applyThemeColors(next);
 }
 
 function updateSidebarHeader() {
@@ -311,58 +303,6 @@ export async function openTerminalHere() {
   }
 }
 
-function handleKeydown(e: KeyboardEvent) {
-  const mod = e.ctrlKey || e.metaKey;
-  const key = e.key.toLowerCase();
-  const group = activeGroup();
-  const activeId = group?.activeTabId ?? null;
-
-  if (mod && key === "n") {
-    e.preventDefault();
-    newFile();
-  } else if (mod && key === "o" && e.shiftKey) {
-    e.preventDefault();
-    void openFolder();
-  } else if (mod && key === "o") {
-    e.preventDefault();
-    void openFiles();
-  } else if (mod && key === "s" && e.shiftKey) {
-    e.preventDefault();
-    void saveAs();
-  } else if (mod && key === "s") {
-    e.preventDefault();
-    void saveActive();
-  } else if (mod && key === "w") {
-    e.preventDefault();
-    if (activeId) void closeTab(activeId);
-  } else if (mod && e.key === "Tab") {
-    e.preventDefault();
-    nextTab(e.shiftKey ? -1 : 1);
-  } else if (mod && (e.key === "PageDown" || e.key === "PageUp")) {
-    e.preventDefault();
-    nextTab(e.key === "PageDown" ? 1 : -1);
-  } else if (mod && e.key === "`") {
-    e.preventDefault();
-    void openTerminalHere();
-  } else if (e.altKey && key === "z") {
-    e.preventDefault();
-    toggleWordWrap();
-  } else if (mod && e.shiftKey && key === "t") {
-    e.preventDefault();
-    toggleTheme();
-  }
-}
-
-window.addEventListener("keydown", handleKeydown, true);
-
-window.addEventListener("beforeunload", (e) => {
-  if (hasUnsaved()) {
-    e.preventDefault();
-    e.returnValue = "";
-    return "";
-  }
-});
-
 window.addEventListener("DOMContentLoaded", () => {
   sidebarEl = document.getElementById("sidebar")!;
   treeEl = document.getElementById("tree")!;
@@ -388,8 +328,9 @@ window.addEventListener("DOMContentLoaded", () => {
 
   termEl.addEventListener("click", () => void openTerminalHere());
 
+  initTitlebar();
+
   updateSidebarHeader();
-  setSidebarVisible(false);
 });
 
 export {

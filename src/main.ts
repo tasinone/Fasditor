@@ -1,43 +1,32 @@
 import { invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
-  EditorView,
-  lineNumbers,
-  highlightActiveLineGutter,
-  highlightSpecialChars,
-  drawSelection,
-  dropCursor,
-  rectangularSelection,
-  crosshairCursor,
-  highlightActiveLine,
-  keymap,
-} from "@codemirror/view";
-import { history } from "@codemirror/commands";
-import { indentOnInput, bracketMatching, foldGutter, foldKeymap } from "@codemirror/language";
-import { closeBrackets } from "@codemirror/autocomplete";
-import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import {
-  defaultKeymap,
-  historyKeymap,
-} from "@codemirror/commands";
-import { completionKeymap, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { EditorState, Compartment } from "@codemirror/state";
-import { themeCompartment, getTheme, getInitialTheme, setTheme, getThemeColors, type ThemeName } from "./theme";
-import { createChevronElement } from "./chevron";
-import { chevronRight, chevronDown } from "./icons";
+  activeGroup,
+  createGroup,
+  settings,
+  setThemeSetting,
+  toggleWordWrap,
+  openFileInTab,
+  newFile,
+  openFiles,
+  saveActive,
+  saveAs,
+  saveAll,
+  closeTab,
+  closeAll,
+  revertActive,
+  hasUnsaved,
+  nextTab,
+} from "./tabs";
+import { getThemeColors, type ThemeName } from "./theme";
+import { chevronRight, chevronDown, squareChevronLeft, squareChevronRight, play, squareTerminal } from "./icons";
 
 import "./fonts.css";
 
-let currentFilePath: string | null = null;
 let currentFolderPath: string | null = null;
-let view: EditorView;
 let treeEl: HTMLElement;
 let sidebarEl: HTMLElement;
 let sidebarHeaderEl: HTMLElement;
-let isModified = false;
-
-const languageCompartment = new Compartment();
-let currentTheme: ThemeName = getInitialTheme();
 
 interface DirEntry {
   name: string;
@@ -58,30 +47,6 @@ interface TreeNode {
 
 const treeCache = new Map<string, TreeNode>();
 const expandedMap = new Map<string, boolean>();
-
-function updateTitle() {
-  const name = currentFilePath ? currentFilePath.split(/[\\/]/).pop()! : "Untitled";
-  const modifiedMarker = isModified ? " ●" : "";
-  document.title = `fasditor - ${name}${modifiedMarker}`;
-}
-
-function setModified(modified: boolean) {
-  isModified = modified;
-  updateTitle();
-}
-
-function updateSidebarHeader() {
-  if (currentFolderPath) {
-    const folderName = currentFolderPath.split(/[\\/]/).pop()! || currentFolderPath;
-    sidebarHeaderEl.textContent = folderName;
-  } else {
-    sidebarHeaderEl.textContent = "EXPLORER";
-  }
-}
-
-function setSidebarVisible(visible: boolean) {
-  sidebarEl.style.display = visible ? "flex" : "none";
-}
 
 function applyThemeColors(theme: ThemeName) {
   const colors = getThemeColors(theme);
@@ -109,77 +74,26 @@ function applyThemeColors(theme: ThemeName) {
 }
 
 function toggleTheme() {
-  currentTheme = currentTheme === "catppuccin-mocha" ? "github-light" : "catppuccin-mocha";
-  setTheme(currentTheme);
-  view.dispatch({ effects: themeCompartment.reconfigure(getTheme(currentTheme)) });
-  applyThemeColors(currentTheme);
+  const next: ThemeName = settings.theme === "catppuccin-mocha" ? "github-light" : "catppuccin-mocha";
+  setThemeSetting(next);
+  applyThemeColors(next);
+}
+
+function updateSidebarHeader() {
+  if (currentFolderPath) {
+    const folderName = currentFolderPath.split(/[\\/]/).pop()! || currentFolderPath;
+    sidebarHeaderEl.textContent = folderName;
+  } else {
+    sidebarHeaderEl.textContent = "EXPLORER";
+  }
+}
+
+function setSidebarVisible(visible: boolean) {
+  sidebarEl.style.display = visible ? "flex" : "none";
 }
 
 function countFiles(entries: DirEntry[]): number {
   return entries.filter((e) => !e.is_dir).length;
-}
-
-function getLanguageFromPath(path: string): string | null {
-  const ext = path.split(".").pop()?.toLowerCase();
-  switch (ext) {
-    case "js":
-    case "jsx":
-      return "javascript";
-    case "ts":
-    case "tsx":
-      return "typescript";
-    case "json":
-      return "json";
-    case "html":
-    case "htm":
-      return "html";
-    case "css":
-      return "css";
-    case "py":
-      return "python";
-    default:
-      return null;
-  }
-}
-
-async function loadLanguageSupport(lang: string) {
-  let support: any;
-  switch (lang) {
-    case "javascript": {
-      const { javascript: js } = await import("@codemirror/lang-javascript");
-      support = js();
-      break;
-    }
-    case "typescript": {
-      const { javascript: js } = await import("@codemirror/lang-javascript");
-      support = js({ typescript: true });
-      break;
-    }
-    case "json": {
-      const { json } = await import("@codemirror/lang-json");
-      support = json();
-      break;
-    }
-    case "html": {
-      const { html } = await import("@codemirror/lang-html");
-      support = html();
-      break;
-    }
-    case "css": {
-      const { css } = await import("@codemirror/lang-css");
-      support = css();
-      break;
-    }
-    case "python": {
-      const { python } = await import("@codemirror/lang-python");
-      support = python();
-      break;
-    }
-  }
-
-  if (support) {
-    view.dispatch({ effects: languageCompartment.reconfigure(support) });
-  }
 }
 
 function createRow(node: TreeNode): HTMLElement {
@@ -227,14 +141,12 @@ async function loadAndRenderChildren(node: TreeNode) {
     renderChildren(node);
     return;
   }
-
   try {
     const entries = await invoke<DirEntry[]>("list_dir", { path: node.path });
     entries.sort((a, b) => {
       if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
       return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
     });
-
     node.children = entries.map((e) => ({
       path: e.path,
       name: e.name,
@@ -246,12 +158,7 @@ async function loadAndRenderChildren(node: TreeNode) {
       childrenEl: null,
     }));
     node.loaded = true;
-
-    // Cache child nodes for click handling
-    for (const child of node.children) {
-      treeCache.set(child.path, child);
-    }
-
+    for (const child of node.children) treeCache.set(child.path, child);
     renderChildren(node);
   } catch (e) {
     console.error("Failed to load directory:", e);
@@ -265,15 +172,9 @@ async function loadAndRenderChildren(node: TreeNode) {
 function renderChildren(node: TreeNode) {
   if (!node.children || !node.childrenEl) return;
   node.childrenEl.innerHTML = "";
-  for (const child of node.children) {
-    node.childrenEl.appendChild(renderNode(child));
-  }
+  for (const child of node.children) node.childrenEl.appendChild(renderNode(child));
   const expanded = expandedMap.get(node.path) ?? false;
-  if (expanded) {
-    node.childrenEl.classList.remove("collapsed");
-  } else {
-    node.childrenEl.classList.add("collapsed");
-  }
+  node.childrenEl.classList.toggle("collapsed", !expanded);
   updateChevron(node, expanded);
 }
 
@@ -312,15 +213,8 @@ function selectFile(path: string | null) {
 
 async function openFileFromTree(path: string) {
   try {
-    const contents = await invoke<string>("read_file", { path });
-    currentFilePath = path;
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: contents } });
-    setModified(false);
-    updateTitle();
+    await openFileInTab(path);
     selectFile(path);
-
-    const lang = getLanguageFromPath(path);
-    if (lang) await loadLanguageSupport(lang);
   } catch (e) {
     alert(`Failed to open file: ${e}`);
   }
@@ -330,104 +224,29 @@ function handleTreeClick(e: MouseEvent) {
   const target = e.target as HTMLElement;
   const row = target.closest("[data-type]") as HTMLElement | null;
   if (!row || row === treeEl) return;
-
   const path = row.dataset.path!;
   const type = row.dataset.type!;
-
   if (type === "folder") {
     const node = treeCache.get(path);
     if (node) toggleFolder(node);
   } else {
-    openFileFromTree(path);
+    void openFileFromTree(path);
   }
 }
 
-async function openFile() {
-  const selected = await open({
-    multiple: false,
-    filters: [{ name: "All Files", extensions: ["*"] }],
-  });
+export async function openFolder() {
+  const selected = await open({ directory: true, multiple: false });
   if (!selected) return;
-
-  const path = Array.isArray(selected) ? selected[0] : selected;
-  try {
-    const contents = await invoke<string>("read_file", { path });
-    currentFilePath = path;
-    currentFolderPath = null;
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: contents } });
-    setModified(false);
-    updateTitle();
-    updateSidebarHeader();
-    setSidebarVisible(false);
-    treeEl.innerHTML = "";
-    treeCache.clear();
-    selectFile(path);
-
-    const lang = getLanguageFromPath(path);
-    if (lang) await loadLanguageSupport(lang);
-  } catch (e) {
-    alert(`Failed to open file: ${e}`);
-  }
-}
-
-async function saveFile() {
-  if (!currentFilePath) {
-    await saveFileAs();
-    return;
-  }
-  try {
-    await invoke("write_file", { path: currentFilePath, contents: view.state.doc.toString() });
-    setModified(false);
-  } catch (e) {
-    alert(`Failed to save file: ${e}`);
-  }
-}
-
-async function saveFileAs() {
-  const selected = await save({
-    filters: [{ name: "All Files", extensions: ["*"] }],
-  });
-  if (!selected) return;
-
-  currentFilePath = selected;
-  currentFolderPath = null;
-  try {
-    await invoke("write_file", { path: currentFilePath, contents: view.state.doc.toString() });
-    setModified(false);
-    updateTitle();
-    updateSidebarHeader();
-    setSidebarVisible(false);
-    treeEl.innerHTML = "";
-    treeCache.clear();
-    selectFile(currentFilePath);
-
-    const lang = getLanguageFromPath(currentFilePath);
-    if (lang) await loadLanguageSupport(lang);
-  } catch (e) {
-    alert(`Failed to save file: ${e}`);
-  }
-}
-
-async function openFolder() {
-  const selected = await open({
-    directory: true,
-    multiple: false,
-  });
-  if (!selected) return;
-
   const path = Array.isArray(selected) ? selected[0] : selected;
   currentFolderPath = path;
   treeCache.clear();
-
   try {
     const entries = await invoke<DirEntry[]>("list_dir", { path });
     const fileCount = countFiles(entries);
-
     entries.sort((a, b) => {
       if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
       return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
     });
-
     treeEl.innerHTML = "";
     const rootNode: TreeNode = {
       path,
@@ -449,47 +268,95 @@ async function openFolder() {
       childrenEl: null,
     };
     treeCache.set(path, rootNode);
-
     for (const child of rootNode.children!) {
       treeCache.set(child.path, child);
       treeEl.appendChild(renderNode(child));
     }
-
     updateSidebarHeader();
     setSidebarVisible(fileCount > 1);
-    selectFile(currentFilePath);
+    const group = activeGroup();
+    const activeTab = group?.tabs.find((t) => t.id === group.activeTabId);
+    selectFile(activeTab?.path ?? null);
   } catch (e) {
     alert(`Failed to open folder: ${e}`);
   }
 }
 
-function handleDocumentChange() {
-  if (!isModified) {
-    setModified(true);
+export function closeFolder() {
+  currentFolderPath = null;
+  treeEl.innerHTML = "";
+  treeCache.clear();
+  updateSidebarHeader();
+  setSidebarVisible(false);
+}
+
+function activeTabPath(): string | null {
+  const group = activeGroup();
+  return group?.tabs.find((t) => t.id === group.activeTabId)?.path ?? null;
+}
+
+export async function openTerminalHere() {
+  let dir = currentFolderPath;
+  if (!dir) {
+    const p = activeTabPath();
+    if (p) {
+      const cut = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+      dir = cut > 0 ? p.slice(0, cut) : p;
+    }
+  }
+  try {
+    await invoke("open_terminal", { path: dir ?? "" });
+  } catch (e) {
+    alert(`Failed to open terminal: ${e}`);
   }
 }
 
-window.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key === "o" && !e.shiftKey) {
+function handleKeydown(e: KeyboardEvent) {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  const group = activeGroup();
+  const activeId = group?.activeTabId ?? null;
+
+  if (mod && key === "n") {
     e.preventDefault();
-    openFile();
-  }
-  if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+    newFile();
+  } else if (mod && key === "o" && e.shiftKey) {
     e.preventDefault();
-    saveFile();
-  }
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "O") {
+    void openFolder();
+  } else if (mod && key === "o") {
     e.preventDefault();
-    openFolder();
-  }
-  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "T") {
+    void openFiles();
+  } else if (mod && key === "s" && e.shiftKey) {
+    e.preventDefault();
+    void saveAs();
+  } else if (mod && key === "s") {
+    e.preventDefault();
+    void saveActive();
+  } else if (mod && key === "w") {
+    e.preventDefault();
+    if (activeId) void closeTab(activeId);
+  } else if (mod && e.key === "Tab") {
+    e.preventDefault();
+    nextTab(e.shiftKey ? -1 : 1);
+  } else if (mod && (e.key === "PageDown" || e.key === "PageUp")) {
+    e.preventDefault();
+    nextTab(e.key === "PageDown" ? 1 : -1);
+  } else if (mod && e.key === "`") {
+    e.preventDefault();
+    void openTerminalHere();
+  } else if (e.altKey && key === "z") {
+    e.preventDefault();
+    toggleWordWrap();
+  } else if (mod && e.shiftKey && key === "t") {
     e.preventDefault();
     toggleTheme();
   }
-});
+}
+
+window.addEventListener("keydown", handleKeydown, true);
 
 window.addEventListener("beforeunload", (e) => {
-  if (isModified) {
+  if (hasUnsaved()) {
     e.preventDefault();
     e.returnValue = "";
     return "";
@@ -503,48 +370,36 @@ window.addEventListener("DOMContentLoaded", () => {
 
   treeEl.addEventListener("click", handleTreeClick);
 
-  applyThemeColors(currentTheme);
+  applyThemeColors(settings.theme);
 
   const editorEl = document.getElementById("editor")!;
-  view = new EditorView({
-    state: EditorState.create({
-      extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightSpecialChars(),
-        history(),
-        drawSelection(),
-        dropCursor(),
-        indentOnInput(),
-        bracketMatching(),
-        closeBrackets(),
-        rectangularSelection(),
-        crosshairCursor(),
-        highlightActiveLine(),
-        highlightSelectionMatches(),
-        keymap.of([
-          ...defaultKeymap,
-          ...historyKeymap,
-          ...foldKeymap,
-          ...completionKeymap,
-          ...closeBracketsKeymap,
-          ...searchKeymap,
-        ]),
-        languageCompartment.of([]),
-        themeCompartment.of(getTheme(currentTheme)),
-        foldGutter({
-          markerDOM: (open: boolean) => createChevronElement(open),
-        }),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            handleDocumentChange();
-          }
-        }),
-      ],
-    }),
-    parent: editorEl,
-  });
-  updateTitle();
+  const stripEl = document.getElementById("tab-strip")!;
+  const leftEl = document.getElementById("tab-left")!;
+  const rightEl = document.getElementById("tab-right")!;
+  leftEl.innerHTML = squareChevronLeft;
+  rightEl.innerHTML = squareChevronRight;
+  const playEl = document.getElementById("tab-play")!;
+  playEl.innerHTML = play;
+  playEl.title = "Coming soon: live preview";
+  const termEl = document.getElementById("tab-terminal")!;
+  termEl.innerHTML = squareTerminal;
+  termEl.title = "Open terminal here (Ctrl+`)";
+  createGroup(editorEl, stripEl, leftEl, rightEl);
+
+  termEl.addEventListener("click", () => void openTerminalHere());
+
   updateSidebarHeader();
   setSidebarVisible(false);
 });
+
+export {
+  newFile,
+  openFiles,
+  saveActive,
+  saveAs,
+  saveAll,
+  closeTab,
+  closeAll,
+  revertActive,
+  hasUnsaved,
+};

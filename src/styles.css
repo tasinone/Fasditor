@@ -29,6 +29,190 @@ body {
   width: 100%;
 }
 
+#main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+}
+
+#tabbar {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  flex-shrink: 0;
+  background-color: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+
+.tab-arrow {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 32px;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: var(--comment);
+  cursor: pointer;
+}
+
+.tab-arrow:hover:not(.disabled) {
+  background-color: var(--line);
+  color: var(--fg);
+}
+
+.tab-arrow.disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.tab-arrow svg,
+.tab-action svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+#tab-strip {
+  flex: 1;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+#tab-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 0 8px 0 12px;
+  height: 32px;
+  border-right: 1px solid var(--border);
+  color: var(--comment);
+  cursor: pointer;
+  position: relative;
+  white-space: nowrap;
+}
+
+.tab:hover {
+  background-color: var(--line);
+}
+
+.tab.active {
+  background-color: var(--bg);
+  color: var(--fg);
+}
+
+.tab.active::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background-color: var(--keyword);
+}
+
+.tab-name {
+  font-size: var(--font-size-ui);
+}
+
+.tab-parent {
+  font-size: var(--font-size-ui);
+  color: var(--comment);
+  opacity: 0.7;
+}
+
+.tab-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: var(--comment);
+  cursor: pointer;
+  padding: 0;
+}
+
+.tab-close:hover {
+  color: var(--fg);
+}
+
+.tab-close svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+.tab-dirty-dot {
+  display: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: var(--fg);
+}
+
+.tab.dirty .tab-close .tab-dirty-dot {
+  display: block;
+}
+
+.tab.dirty .tab-close .tab-x {
+  display: none;
+}
+
+.tab.dirty:hover .tab-close .tab-dirty-dot {
+  display: none;
+}
+
+.tab.dirty:hover .tab-close .tab-x {
+  display: block;
+}
+
+#tab-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 32px;
+  border-left: 1px solid var(--border);
+}
+
+.tab-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 32px;
+  background: transparent;
+  border: none;
+  color: var(--comment);
+  cursor: pointer;
+}
+
+.tab-action:hover:not(:disabled) {
+  background-color: var(--line);
+  color: var(--fg);
+}
+
+.tab-action:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
 #sidebar {
   width: 240px;
   min-width: 240px;
@@ -121,6 +305,7 @@ body {
 #editor {
   flex: 1;
   height: 100%;
+  min-height: 0;
   min-width: 0;
 }
 

@@ -1,0 +1,57 @@
+import type { Extension } from "@codemirror/state";
+
+export function getLanguageFromPath(path: string | null): string | null {
+  if (!path) return null;
+  const ext = path.split(".").pop()?.toLowerCase();
+  switch (ext) {
+    case "js":
+    case "jsx":
+      return "javascript";
+    case "ts":
+    case "tsx":
+      return "typescript";
+    case "json":
+      return "json";
+    case "html":
+    case "htm":
+      return "html";
+    case "css":
+      return "css";
+    case "py":
+      return "python";
+    default:
+      return null;
+  }
+}
+
+export async function loadLanguageExtension(lang: string | null): Promise<Extension | null> {
+  if (!lang) return null;
+  switch (lang) {
+    case "javascript": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return javascript();
+    }
+    case "typescript": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      return javascript({ typescript: true });
+    }
+    case "json": {
+      const { json } = await import("@codemirror/lang-json");
+      return json();
+    }
+    case "html": {
+      const { html } = await import("@codemirror/lang-html");
+      return html();
+    }
+    case "css": {
+      const { css } = await import("@codemirror/lang-css");
+      return css();
+    }
+    case "python": {
+      const { python } = await import("@codemirror/lang-python");
+      return python();
+    }
+    default:
+      return null;
+  }
+}

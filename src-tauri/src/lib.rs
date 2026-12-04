@@ -51,12 +51,102 @@ fn list_dir(path: &str) -> Result<Vec<DirEntry>, String> {
     Ok(entries)
 }
 
+#[cfg(windows)]
+fn open_terminal_windows(path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+
+    let wt = std::process::Command::new("wt")
+        .arg("-d")
+        .arg(path)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn();
+    if wt.is_ok() {
+        return Ok(());
+    }
+
+    std::process::Command::new("powershell")
+        .arg("-NoExit")
+        .current_dir(path)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn open_terminal_linux(path: &str) -> Result<(), String> {
+    let candidates: &[(&str, Option<&str>)] = &[
+        ("x-terminal-emulator", None),
+        ("gnome-terminal", Some("--working-directory")),
+        ("konsole", Some("--workdir")),
+        ("xfce4-terminal", Some("--working-directory")),
+        ("alacritty", Some("--working-directory")),
+    ];
+    for (cmd, dir_arg) in candidates {
+        let mut c = std::process::Command::new(cmd);
+        match dir_arg {
+            Some(flag) => {
+                c.arg(flag).arg(path);
+            }
+            None => {
+                c.current_dir(path);
+            }
+        }
+        if c.spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    Err("No supported terminal emulator found".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn open_terminal_macos(path: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("-a")
+        .arg("Terminal")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[command]
+fn open_terminal(path: String) -> Result<(), String> {
+    let target = if path.is_empty() {
+        std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_else(|_| ".".to_string())
+    } else {
+        path
+    };
+
+    #[cfg(windows)]
+    {
+        open_terminal_windows(&target)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        open_terminal_linux(&target)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        open_terminal_macos(&target)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![greet, read_file, write_file, list_dir])
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            read_file,
+            write_file,
+            list_dir,
+            open_terminal
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -56,17 +56,18 @@ fn open_terminal_windows(path: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
+    // Prefer Windows Terminal running cmd, fall back to a new cmd.exe console.
     let wt = std::process::Command::new("wt")
         .arg("-d")
         .arg(path)
+        .arg("cmd")
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn();
     if wt.is_ok() {
         return Ok(());
     }
 
-    std::process::Command::new("powershell")
-        .arg("-NoExit")
+    std::process::Command::new("cmd")
         .current_dir(path)
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()

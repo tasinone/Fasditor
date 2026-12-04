@@ -21,6 +21,7 @@ import { themeCompartment, getTheme, type ThemeName } from "./theme";
 import { createChevronElement } from "./chevron";
 import { getLanguageFromPath, loadLanguageExtension } from "./lang";
 import { xIcon } from "./icons";
+import { enableTabDrag } from "./tab-drag";
 
 export interface Tab {
   id: string;
@@ -254,7 +255,7 @@ export function renderTabBar(group: EditorGroup) {
   updateArrows(group);
 }
 
-function updateArrows(group: EditorGroup) {
+export function updateArrows(group: EditorGroup) {
   const strip = group.tabBarEl;
   const overflow = strip.scrollWidth > strip.clientWidth + 1;
   group.leftArrowEl.style.display = overflow ? "flex" : "none";
@@ -344,6 +345,8 @@ export function createGroup(
 
   leftEl.addEventListener("click", () => stripEl.scrollBy({ left: -200, behavior: "smooth" }));
   rightEl.addEventListener("click", () => stripEl.scrollBy({ left: 200, behavior: "smooth" }));
+
+  enableTabDrag(group);
 
   return group;
 }

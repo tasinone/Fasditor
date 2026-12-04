@@ -1,8 +1,30 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { EditorView, basicSetup } from "codemirror";
+import {
+  EditorView,
+  lineNumbers,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  drawSelection,
+  dropCursor,
+  rectangularSelection,
+  crosshairCursor,
+  highlightActiveLine,
+  keymap,
+} from "@codemirror/view";
+import { history } from "@codemirror/commands";
+import { indentOnInput, bracketMatching, foldGutter, foldKeymap } from "@codemirror/language";
+import { closeBrackets } from "@codemirror/autocomplete";
+import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
+import {
+  defaultKeymap,
+  historyKeymap,
+} from "@codemirror/commands";
+import { completionKeymap, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { EditorState, Compartment } from "@codemirror/state";
 import { themeCompartment, getTheme, getInitialTheme, setTheme, getThemeColors, type ThemeName } from "./theme";
+import { createChevronElement } from "./chevron";
+import { chevronRight, chevronDown } from "./icons";
 
 import "./fonts.css";
 
@@ -160,12 +182,6 @@ async function loadLanguageSupport(lang: string) {
   }
 }
 
-function createChevronSVG(expanded: boolean): string {
-  return expanded
-    ? `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-    : `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6 4L10 8L6 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-}
-
 function createRow(node: TreeNode): HTMLElement {
   const row = document.createElement("div");
   row.className = "tree-row" + (node.is_dir ? " folder" : "");
@@ -176,7 +192,7 @@ function createRow(node: TreeNode): HTMLElement {
   const chevronSlot = document.createElement("div");
   chevronSlot.className = "tree-chevron";
   if (node.is_dir) {
-    chevronSlot.innerHTML = createChevronSVG(false);
+    chevronSlot.innerHTML = chevronRight;
   }
   row.appendChild(chevronSlot);
 
@@ -265,7 +281,7 @@ function updateChevron(node: TreeNode, expanded: boolean) {
   if (!node.rowEl || !node.is_dir) return;
   const chevronSlot = node.rowEl.querySelector(".tree-chevron");
   if (chevronSlot) {
-    chevronSlot.innerHTML = createChevronSVG(expanded);
+    chevronSlot.innerHTML = expanded ? chevronDown : chevronRight;
   }
   expandedMap.set(node.path, expanded);
 }
@@ -493,9 +509,32 @@ window.addEventListener("DOMContentLoaded", () => {
   view = new EditorView({
     state: EditorState.create({
       extensions: [
-        basicSetup,
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightSpecialChars(),
+        history(),
+        drawSelection(),
+        dropCursor(),
+        indentOnInput(),
+        bracketMatching(),
+        closeBrackets(),
+        rectangularSelection(),
+        crosshairCursor(),
+        highlightActiveLine(),
+        highlightSelectionMatches(),
+        keymap.of([
+          ...defaultKeymap,
+          ...historyKeymap,
+          ...foldKeymap,
+          ...completionKeymap,
+          ...closeBracketsKeymap,
+          ...searchKeymap,
+        ]),
         languageCompartment.of([]),
         themeCompartment.of(getTheme(currentTheme)),
+        foldGutter({
+          markerDOM: (open: boolean) => createChevronElement(open),
+        }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             handleDocumentChange();

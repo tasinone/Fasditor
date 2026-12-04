@@ -84,8 +84,8 @@ body {
 }
 
 .tree-chevron {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -142,6 +142,30 @@ body {
 
 .cm-lineNumbers .cm-gutterElement {
   padding: 0 12px;
+}
+
+.cm-foldGutter {
+  width: 20px;
+}
+
+.cm-fold-chevron {
+  width: 14px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--comment);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.cm-gutters:hover .cm-fold-chevron {
+  opacity: 1;
+}
+
+.cm-foldGutter-open .cm-fold-chevron,
+.cm-foldGutter-folded .cm-fold-chevron {
+  opacity: 1;
 }
 
 ::selection {

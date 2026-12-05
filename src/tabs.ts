@@ -197,7 +197,7 @@ function updateWindowTitle() {
   const tab = group?.tabs.find((t) => t.id === group.activeTabId);
   const name = tab ? tab.name : "Untitled";
   const marker = tab?.dirty ? " ●" : "";
-  document.title = `fasditor - ${name}${marker}`;
+  document.title = `Fasditor - ${name}${marker}`;
 }
 
 function refreshTabDirty(tab: Tab) {

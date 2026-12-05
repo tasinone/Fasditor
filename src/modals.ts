@@ -43,7 +43,7 @@ export async function showAbout() {
   const wrap = document.createElement("div");
   wrap.className = "about";
   const lines = [
-    ["App", "fasditor"],
+    ["App", "Fasditor"],
     ["Version", appVersion],
     ["Tauri", "2"],
     ["CodeMirror", cmVersion],

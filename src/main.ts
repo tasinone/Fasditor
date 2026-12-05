@@ -328,10 +328,12 @@ window.addEventListener("DOMContentLoaded", () => {
   termEl.innerHTML = squareTerminal;
   termEl.title = "Open terminal here (Ctrl+`)";
   createGroup(editorEl, stripEl, leftEl, rightEl);
+  newFile();
 
   termEl.addEventListener("click", () => void openTerminalHere());
 
   initTitlebar();
+  setSidebarVisible(false);
 
   updateSidebarHeader();
 });

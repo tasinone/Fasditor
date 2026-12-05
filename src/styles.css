@@ -457,6 +457,7 @@ body {
 }
 
 #sidebar-header {
+  height: 32px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   font-weight: 500;

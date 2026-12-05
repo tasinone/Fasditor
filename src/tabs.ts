@@ -13,8 +13,8 @@ import {
   highlightActiveLine,
   keymap,
 } from "@codemirror/view";
-import { history, defaultKeymap, historyKeymap } from "@codemirror/commands";
-import { indentOnInput, bracketMatching, foldGutter, foldKeymap } from "@codemirror/language";
+import { history, defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } from "@codemirror/language";
 import { closeBrackets, completionKeymap, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { themeCompartment, getTheme, type ThemeName } from "./theme";
@@ -22,6 +22,8 @@ import { createChevronElement } from "./chevron";
 import { getLanguageFromPath, loadLanguageExtension } from "./lang";
 import { xIcon } from "./icons";
 import { enableTabDrag } from "./tab-drag";
+
+const INDENT = "  ";
 
 export interface Tab {
   id: string;
@@ -46,18 +48,44 @@ export interface EditorGroup {
 export interface Settings {
   theme: ThemeName;
   wordWrap: boolean;
+  editorFontSize: number;
 }
 
 const wordWrapCompartment = new Compartment();
+const fontCompartment = new Compartment();
+
+const EDITOR_FONT_MIN = 8;
+const EDITOR_FONT_MAX = 40;
+const EDITOR_FONT_DEFAULT = 14;
+
+function clampEditorFont(n: number) {
+  return Math.min(EDITOR_FONT_MAX, Math.max(EDITOR_FONT_MIN, n));
+}
+
+function loadEditorFont(): number {
+  const n = parseInt(localStorage.getItem("editorZoom") ?? "", 10);
+  return isNaN(n) ? EDITOR_FONT_DEFAULT : clampEditorFont(n);
+}
 
 function loadWordWrap(): boolean {
   const stored = localStorage.getItem("wordWrap");
   return stored === "true";
 }
 
+export function fontTheme(size: number): Extension {
+  const lineHeightPx = Math.round(size * 1.4);
+  return EditorView.theme({
+    ".cm-scroller": {
+      fontSize: `${size}px`,
+      lineHeight: `${lineHeightPx}px`,
+    },
+  });
+}
+
 export const settings: Settings = {
   theme: getThemeFromStorage(),
   wordWrap: loadWordWrap(),
+  editorFontSize: loadEditorFont(),
 };
 
 function getThemeFromStorage(): ThemeName {
@@ -84,6 +112,10 @@ export function activeGroup(): EditorGroup | null {
 
 function baseExtensions(): Extension[] {
   return [
+    keymap.of([indentWithTab]),
+    indentUnit.of(INDENT),
+    EditorState.tabSize.of(4),
+    fontCompartment.of(fontTheme(settings.editorFontSize)),
     lineNumbers(),
     highlightActiveLineGutter(),
     highlightSpecialChars(),
@@ -174,6 +206,7 @@ function reapplyGlobals(group: EditorGroup) {
     effects: [
       themeCompartment.reconfigure(getTheme(settings.theme)),
       wordWrapCompartment.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []),
+      fontCompartment.reconfigure(fontTheme(settings.editorFontSize)),
     ],
   });
   tab.state = group.view.state;
@@ -560,6 +593,14 @@ export function setThemeSetting(theme: ThemeName) {
   localStorage.setItem("theme", theme);
   const group = activeGroup();
   if (group) reapplyGlobals(group);
+}
+
+export function setEditorFontSize(size: number) {
+  settings.editorFontSize = clampEditorFont(size);
+  localStorage.setItem("editorZoom", String(settings.editorFontSize));
+  const group = activeGroup();
+  if (group) reapplyGlobals(group);
+  requestAnimationFrame(() => activeGroup()?.view.requestMeasure());
 }
 
 export function toggleWordWrap() {

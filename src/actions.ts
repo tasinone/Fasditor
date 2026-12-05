@@ -34,6 +34,7 @@ import {
 } from "./tabs";
 import { openFolder, closeFolder, openTerminalHere, applyThemeColors } from "./main";
 import { showAbout } from "./modals";
+import { zoomIn, zoomOut, zoomReset } from "./zoom";
 import { themeCompartment, getTheme, type ThemeName } from "./theme";
 
 const appWindow = getCurrentWindow();
@@ -282,6 +283,9 @@ export const actions = {
   setTheme,
   toggleWordWrap,
   openTerminal,
+  zoomIn,
+  zoomOut,
+  zoomReset,
   license: openLicense,
   about: showAbout,
 };

@@ -1,9 +1,7 @@
 :root {
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --font-ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-size-editor: 14px;
   --font-size-ui: 13px;
-  --line-height-editor: 1.4;
 }
 
 * {
@@ -696,14 +694,10 @@ kbd {
 
 .cm-content {
   font-family: var(--font-mono);
-  font-size: var(--font-size-editor);
-  line-height: var(--line-height-editor);
 }
 
 .cm-gutters {
   font-family: var(--font-mono);
-  font-size: var(--font-size-editor);
-  line-height: var(--line-height-editor);
   background-color: var(--sidebar) !important;
 }
 

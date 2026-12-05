@@ -24,6 +24,7 @@ import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, fil
 import { initTitlebar } from "./titlebar";
 import { showPromptBar, isValidName } from "./prompt-bar";
 import { showContextMenu, type MenuItem } from "./menus";
+import { initZoom } from "./zoom";
 
 import "./fonts.css";
 
@@ -614,6 +615,7 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("sb-collapse")!.addEventListener("click", () => void collapseAllFolders());
 
   initTitlebar();
+  initZoom();
   setSidebarVisible(false);
 
   updateSidebarHeader();

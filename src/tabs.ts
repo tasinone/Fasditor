@@ -20,10 +20,9 @@ import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { themeCompartment, getTheme, type ThemeName } from "./theme";
 import { createChevronElement } from "./chevron";
 import { getLanguageFromPath, loadLanguageExtension } from "./lang";
+import { detectIndent, DEFAULT_INDENT, DEFAULT_INDENT_SIZE } from "./indent";
 import { xIcon } from "./icons";
 import { enableTabDrag } from "./tab-drag";
-
-const INDENT = "  ";
 
 export interface Tab {
   id: string;
@@ -32,6 +31,7 @@ export interface Tab {
   state: EditorState;
   dirty: boolean;
   languageCompartment: Compartment;
+  indentCompartment: Compartment;
 }
 
 export interface EditorGroup {
@@ -113,8 +113,6 @@ export function activeGroup(): EditorGroup | null {
 function baseExtensions(): Extension[] {
   return [
     keymap.of([indentWithTab]),
-    indentUnit.of(INDENT),
-    EditorState.tabSize.of(4),
     fontCompartment.of(fontTheme(settings.editorFontSize)),
     lineNumbers(),
     highlightActiveLineGutter(),
@@ -147,6 +145,7 @@ function buildTabState(tab: Tab, doc: string): EditorState {
     extensions: [
       ...baseExtensions(),
       tab.languageCompartment.of([]),
+      tab.indentCompartment.of(indentExtensions(DEFAULT_INDENT, DEFAULT_INDENT_SIZE)),
       themeCompartment.of(getTheme(settings.theme)),
       wordWrapCompartment.of(settings.wordWrap ? EditorView.lineWrapping : []),
       EditorView.updateListener.of((update) => {
@@ -167,9 +166,25 @@ function createTabShell(path: string | null, name: string, doc: string): Tab {
     state: null as unknown as EditorState,
     dirty: false,
     languageCompartment: new Compartment(),
+    indentCompartment: new Compartment(),
   };
   tab.state = buildTabState(tab, doc);
   return tab;
+}
+
+function indentExtensions(unit: string, tabSize: number): Extension[] {
+  return [indentUnit.of(unit), EditorState.tabSize.of(tabSize)];
+}
+
+function applyIndent(tab: Tab, text: string, group?: EditorGroup) {
+  const { unit, tabSize } = detectIndent(text);
+  const exts = indentExtensions(unit, tabSize);
+  if (group && group.activeTabId === tab.id) {
+    group.view.dispatch({ effects: tab.indentCompartment.reconfigure(exts) });
+    tab.state = group.view.state;
+  } else {
+    tab.state = tab.state.update({ effects: tab.indentCompartment.reconfigure(exts) }).state;
+  }
 }
 
 function parentDir(path: string): string {
@@ -256,6 +271,7 @@ async function addTab(group: EditorGroup, path: string | null, name: string, doc
     const ext = await loadLanguageExtension(lang);
     if (ext) setTabLanguage(group, tab, ext);
   }
+  if (path) applyIndent(tab, doc, group);
   return tab;
 }
 
@@ -579,6 +595,7 @@ export async function revertActive() {
       const ext = await loadLanguageExtension(lang);
       if (ext) setTabLanguage(group, tab, ext);
     }
+    applyIndent(tab, contents, group);
   } catch (e) {
     alert(`Failed to revert file: ${e}`);
   }

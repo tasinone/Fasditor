@@ -223,6 +223,20 @@ function openMenu(menu: Menu, button: HTMLElement) {
   dropdown.style.top = `${r.bottom}px`;
 }
 
+export function showContextMenu(items: MenuItem[], x: number, y: number) {
+  closeMenus();
+  dropdown = buildDropdown(items, 0);
+  document.body.appendChild(dropdown);
+  const pad = 4;
+  const rect = dropdown.getBoundingClientRect();
+  let left = x;
+  let top = y;
+  if (left + rect.width > window.innerWidth - pad) left = window.innerWidth - rect.width - pad;
+  if (top + rect.height > window.innerHeight - pad) top = window.innerHeight - rect.height - pad;
+  dropdown.style.left = `${Math.max(pad, left)}px`;
+  dropdown.style.top = `${Math.max(pad, top)}px`;
+}
+
 export function initMenus(container: HTMLElement) {
   for (const menu of menus) {
     const btn = document.createElement("button");

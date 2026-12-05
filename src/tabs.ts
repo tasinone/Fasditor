@@ -30,6 +30,7 @@ export interface Tab {
   state: EditorState;
   dirty: boolean;
   languageCompartment: Compartment;
+  saveDir: string | null;
 }
 
 export interface EditorGroup {
@@ -66,9 +67,14 @@ function getThemeFromStorage(): ThemeName {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "catppuccin-mocha" : "github-light";
 }
 
-const groups: EditorGroup[] = [];
+export const groups: EditorGroup[] = [];
 export let activeGroupId: string | null = null;
 let folderOpen = false;
+let projectFolder: string | null = null;
+
+export function setProjectFolder(p: string | null) {
+  projectFolder = p;
+}
 
 export function setFolderOpen(v: boolean) {
   folderOpen = v;
@@ -127,7 +133,7 @@ function buildTabState(tab: Tab, doc: string): EditorState {
   });
 }
 
-function createTabShell(path: string | null, name: string, doc: string): Tab {
+function createTabShell(path: string | null, name: string, doc: string, saveDir: string | null = null): Tab {
   const tab: Tab = {
     id: `tab-${++tabCounter}`,
     path,
@@ -135,6 +141,7 @@ function createTabShell(path: string | null, name: string, doc: string): Tab {
     state: null as unknown as EditorState,
     dirty: false,
     languageCompartment: new Compartment(),
+    saveDir,
   };
   tab.state = buildTabState(tab, doc);
   return tab;
@@ -212,8 +219,8 @@ function setTabLanguage(group: EditorGroup, tab: Tab, ext: Extension) {
   }
 }
 
-async function addTab(group: EditorGroup, path: string | null, name: string, doc: string): Promise<Tab> {
-  const tab = createTabShell(path, name, doc);
+async function addTab(group: EditorGroup, path: string | null, name: string, doc: string, saveDir: string | null = null): Promise<Tab> {
+  const tab = createTabShell(path, name, doc, saveDir);
   group.tabs.push(tab);
   renderTabBar(group);
   activateTab(group, tab.id);
@@ -386,11 +393,11 @@ export async function openFileInTab(path: string) {
   await addTab(group, path, name, contents);
 }
 
-export function newFile() {
+export function newFile(saveDir: string | null = projectFolder) {
   const group = activeGroup();
   if (!group) return;
   const n = group.tabs.filter((t) => t.path === null).length + 1;
-  void addTab(group, null, `Untitled-${n}`, "");
+  void addTab(group, null, `Untitled-${n}`, "", saveDir);
 }
 
 export async function openFiles() {
@@ -429,10 +436,12 @@ export async function saveAs() {
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
   if (!tab) return;
-  const selected = await save({ filters: [{ name: "All Files", extensions: ["*"] }] });
+  const defaultPath = tab.saveDir ? `${tab.saveDir}${tab.saveDir.includes("\\") ? "\\" : "/"}${tab.name}` : undefined;
+  const selected = await save({ defaultPath, filters: [{ name: "All Files", extensions: ["*"] }] });
   if (!selected) return;
   tab.path = selected;
   tab.name = selected.split(/[\\/]/).pop()!;
+  tab.saveDir = null;
   try {
     await writeTab(group, tab, selected);
   } catch (e) {
@@ -575,4 +584,58 @@ export function nextTab(delta: number) {
   const idx = group.tabs.findIndex((t) => t.id === group.activeTabId);
   const next = (idx + delta + group.tabs.length) % group.tabs.length;
   activateTab(group, group.tabs[next].id);
+}
+
+async function relanguageTab(group: EditorGroup, tab: Tab) {
+  const lang = getLanguageFromPath(tab.path);
+  if (!lang) return;
+  const ext = await loadLanguageExtension(lang);
+  if (ext) setTabLanguage(group, tab, ext);
+}
+
+export async function renameTabPaths(oldPath: string, newPath: string) {
+  const sep = oldPath.includes("\\") ? "\\" : "/";
+  const prefix = oldPath.endsWith(sep) ? oldPath : oldPath + sep;
+  for (const group of groups) {
+    let changed = false;
+    for (const tab of group.tabs) {
+      if (!tab.path) continue;
+      if (tab.path === oldPath) {
+        tab.path = newPath;
+        tab.name = newPath.split(/[\\/]/).pop()!;
+        changed = true;
+        await relanguageTab(group, tab);
+      } else if (tab.path.startsWith(prefix)) {
+        tab.path = newPath + tab.path.slice(oldPath.length);
+        tab.name = tab.path.split(/[\\/]/).pop()!;
+        changed = true;
+        await relanguageTab(group, tab);
+      }
+    }
+    if (changed) {
+      renderTabBar(group);
+      updateWindowTitle();
+    }
+  }
+}
+
+export function detachTabsUnder(path: string) {
+  const sep = path.includes("\\") ? "\\" : "/";
+  const prefix = path.endsWith(sep) ? path : path + sep;
+  for (const group of groups) {
+    let changed = false;
+    for (const tab of group.tabs) {
+      if (!tab.path) continue;
+      if (tab.path === path || tab.path.startsWith(prefix)) {
+        tab.path = null;
+        tab.saveDir = null;
+        tab.dirty = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      renderTabBar(group);
+      updateWindowTitle();
+    }
+  }
 }

@@ -246,6 +246,53 @@ body {
   font-size: 12px;
 }
 
+.prompt-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  background-color: var(--sidebar);
+  border-top: 1px solid var(--border);
+  z-index: 1500;
+  user-select: none;
+}
+
+.prompt-label {
+  color: var(--comment);
+  font-size: var(--font-size-ui);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.prompt-input {
+  flex: 1;
+  height: 24px;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-ui);
+  padding: 0 8px;
+  outline: none;
+}
+
+.prompt-input:focus {
+  border-color: var(--keyword);
+}
+
+.prompt-msg {
+  color: var(--error);
+  font-size: var(--font-size-ui);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 #app {
   flex: 1;
   display: flex;
@@ -465,6 +512,48 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.5px;
   color: var(--comment);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#sidebar-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#sidebar-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+#sidebar-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  background: transparent;
+  border: none;
+  color: var(--comment);
+  cursor: pointer;
+  border-radius: 3px;
+  padding: 0;
+}
+
+#sidebar-actions button:hover {
+  background-color: var(--line);
+  color: var(--fg);
+}
+
+#sidebar-actions svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 
 #tree {

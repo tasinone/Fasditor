@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   activeGroup,
   createGroup,
@@ -15,17 +16,24 @@ import {
   revertActive,
   hasUnsaved,
   setFolderOpen,
+  setProjectFolder,
+  renameTabPaths,
+  detachTabsUnder,
 } from "./tabs";
 import { getThemeColors, type ThemeName } from "./theme";
-import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal } from "./icons";
+import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
 import { initTitlebar } from "./titlebar";
+import { showPromptBar, isValidName } from "./prompt-bar";
+import { showContextMenu, type MenuItem } from "./menus";
 
 import "./fonts.css";
 
 let currentFolderPath: string | null = null;
+let selectedPath: string | null = null;
 let treeEl: HTMLElement;
 let sidebarEl: HTMLElement;
-let sidebarHeaderEl: HTMLElement;
+let sidebarTitleEl: HTMLElement;
+let sidebarActionsEl: HTMLElement;
 
 interface DirEntry {
   name: string;
@@ -75,9 +83,11 @@ export function applyThemeColors(theme: ThemeName) {
 function updateSidebarHeader() {
   if (currentFolderPath) {
     const folderName = currentFolderPath.split(/[\\/]/).pop()! || currentFolderPath;
-    sidebarHeaderEl.textContent = folderName;
+    sidebarTitleEl.textContent = folderName;
+    sidebarActionsEl.style.display = "flex";
   } else {
-    sidebarHeaderEl.textContent = "EXPLORER";
+    sidebarTitleEl.textContent = "EXPLORER";
+    sidebarActionsEl.style.display = "none";
   }
 }
 
@@ -219,6 +229,7 @@ function handleTreeClick(e: MouseEvent) {
   if (!row || row === treeEl) return;
   const path = row.dataset.path!;
   const type = row.dataset.type!;
+  selectedPath = path;
   if (type === "folder") {
     const node = treeCache.get(path);
     if (node) toggleFolder(node);
@@ -227,61 +238,269 @@ function handleTreeClick(e: MouseEvent) {
   }
 }
 
+async function renderTree(path: string) {
+  const entries = await invoke<DirEntry[]>("list_dir", { path });
+  const fileCount = countFiles(entries);
+  entries.sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+  treeEl.innerHTML = "";
+  treeCache.clear();
+  const rootNode: TreeNode = {
+    path,
+    name: path.split(/[\\/]/).pop()! || path,
+    is_dir: true,
+    depth: 0,
+    children: entries.map((e) => ({
+      path: e.path,
+      name: e.name,
+      is_dir: e.is_dir,
+      depth: 1,
+      children: null,
+      loaded: false,
+      rowEl: null,
+      childrenEl: null,
+    })),
+    loaded: true,
+    rowEl: null,
+    childrenEl: null,
+  };
+  treeCache.set(path, rootNode);
+  for (const child of rootNode.children!) {
+    treeCache.set(child.path, child);
+    treeEl.appendChild(renderNode(child));
+  }
+  updateSidebarHeader();
+  setSidebarVisible(fileCount > 1);
+  const group = activeGroup();
+  const activeTab = group?.tabs.find((t) => t.id === group.activeTabId);
+  selectFile(activeTab?.path ?? null);
+}
+
 export async function openFolder() {
   const selected = await open({ directory: true, multiple: false });
   if (!selected) return;
   const path = Array.isArray(selected) ? selected[0] : selected;
   currentFolderPath = path;
-  treeCache.clear();
+  selectedPath = null;
+  setProjectFolder(path);
   setFolderOpen(true);
   try {
-    const entries = await invoke<DirEntry[]>("list_dir", { path });
-    const fileCount = countFiles(entries);
-    entries.sort((a, b) => {
-      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-    });
-    treeEl.innerHTML = "";
-    const rootNode: TreeNode = {
-      path,
-      name: path.split(/[\\/]/).pop()! || path,
-      is_dir: true,
-      depth: 0,
-      children: entries.map((e) => ({
-        path: e.path,
-        name: e.name,
-        is_dir: e.is_dir,
-        depth: 1,
-        children: null,
-        loaded: false,
-        rowEl: null,
-        childrenEl: null,
-      })),
-      loaded: true,
-      rowEl: null,
-      childrenEl: null,
-    };
-    treeCache.set(path, rootNode);
-    for (const child of rootNode.children!) {
-      treeCache.set(child.path, child);
-      treeEl.appendChild(renderNode(child));
-    }
-    updateSidebarHeader();
-    setSidebarVisible(fileCount > 1);
-    const group = activeGroup();
-    const activeTab = group?.tabs.find((t) => t.id === group.activeTabId);
-    selectFile(activeTab?.path ?? null);
+    await renderTree(path);
   } catch (e) {
     alert(`Failed to open folder: ${e}`);
   }
 }
 
+async function refreshTree() {
+  if (!currentFolderPath) return;
+  try {
+    await renderTree(currentFolderPath);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function joinPath(dir: string, name: string): string {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return dir.endsWith("\\") || dir.endsWith("/") ? dir + name : dir + sep + name;
+}
+
+function targetDir(): string | null {
+  if (!currentFolderPath) return null;
+  if (!selectedPath) return currentFolderPath;
+  const node = treeCache.get(selectedPath);
+  if (node?.is_dir) return selectedPath;
+  const cut = Math.max(selectedPath.lastIndexOf("\\"), selectedPath.lastIndexOf("/"));
+  return cut > 0 ? selectedPath.slice(0, cut) : currentFolderPath;
+}
+
+async function refreshFolder(dir: string, selectPath: string | null) {
+  const node = treeCache.get(dir);
+  if (!node || !node.is_dir || !node.childrenEl) {
+    await refreshTree();
+    if (selectPath) selectFile(selectPath);
+    return;
+  }
+  node.loaded = false;
+  node.children = null;
+  expandedMap.set(dir, true);
+  await loadAndRenderChildren(node);
+  if (selectPath) selectFile(selectPath);
+}
+
+function newFileInFolder(dir: string | null = targetDir()) {
+  if (!dir) return;
+  showPromptBar({
+    label: "File Name:",
+    validate: (v) => isValidName(v, dir!),
+    onSubmit: (name) => {
+      void (async () => {
+        try {
+          const path = joinPath(dir!, name);
+          await invoke("create_file", { path });
+          await refreshFolder(dir!, path);
+          await openFileInTab(path);
+        } catch (e) {
+          alert(`Failed to create file: ${e}`);
+        }
+      })();
+    },
+  });
+}
+
+function newFolderInFolder(dir: string | null = targetDir()) {
+  if (!dir) return;
+  showPromptBar({
+    label: "Folder Name:",
+    validate: (v) => isValidName(v, dir!),
+    onSubmit: (name) => {
+      void (async () => {
+        try {
+          const path = joinPath(dir!, name);
+          await invoke("create_dir", { path });
+          await refreshFolder(dir!, path);
+        } catch (e) {
+          alert(`Failed to create folder: ${e}`);
+        }
+      })();
+    },
+  });
+}
+
+function parentOf(path: string): string {
+  const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return cut > 0 ? path.slice(0, cut) : path;
+}
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).pop()!;
+}
+
+function stripExt(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+function updatePathKeys(oldPath: string, newPath: string) {
+  const sep = oldPath.includes("\\") ? "\\" : "/";
+  const prefix = oldPath.endsWith(sep) ? oldPath : oldPath + sep;
+  const remap = (k: string) => (k === oldPath ? newPath : k.startsWith(prefix) ? newPath + k.slice(oldPath.length) : k);
+  for (const [k, v] of [...expandedMap]) {
+    const nk = remap(k);
+    if (nk !== k) {
+      expandedMap.set(nk, v);
+      expandedMap.delete(k);
+    }
+  }
+  for (const [k, v] of [...treeCache]) {
+    const nk = remap(k);
+    if (nk !== k) {
+      treeCache.set(nk, v);
+      treeCache.delete(k);
+    }
+  }
+  if (selectedPath) selectedPath = remap(selectedPath);
+}
+
+async function renameEntry(path: string, isDir: boolean) {
+  const parent = parentOf(path);
+  const name = baseName(path);
+  const value = name;
+  const selectEnd = isDir ? name.length : stripExt(name).length;
+  showPromptBar({
+    label: "New Name:",
+    value,
+    selectStart: 0,
+    selectEnd,
+    validate: (v) => isValidName(v, parent),
+    onSubmit: (v) => {
+      void (async () => {
+        try {
+          const newPath = joinPath(parent, v);
+          await invoke("rename_path", { old: path, new: newPath });
+          await renameTabPaths(path, newPath);
+          if (isDir) updatePathKeys(path, newPath);
+          selectedPath = newPath;
+          await refreshFolder(parent, newPath);
+        } catch (e) {
+          alert(`Failed to rename: ${e}`);
+        }
+      })();
+    },
+  });
+}
+
+async function deleteEntry(path: string, isDir: boolean) {
+  const { message } = await import("@tauri-apps/plugin-dialog");
+  const kind = isDir ? "folder" : "file";
+  const res = await message(`Move '${baseName(path)}' to the Recycle Bin?`, {
+    title: "Delete",
+    kind: "warning",
+    buttons: "YesNo",
+  });
+  if (res !== "Yes") return;
+  try {
+    await invoke("delete_to_trash", { path });
+    detachTabsUnder(path);
+    selectedPath = null;
+    await refreshFolder(parentOf(path), null);
+  } catch (e) {
+    alert(`Failed to delete ${kind}: ${e}`);
+  }
+}
+
+function handleTreeContextMenu(e: MouseEvent) {
+  const target = e.target as HTMLElement;
+  const row = target.closest("[data-type]") as HTMLElement | null;
+  if (!row || row === treeEl) return;
+  e.preventDefault();
+  const path = row.dataset.path!;
+  const type = row.dataset.type!;
+  selectedPath = path;
+  selectFile(path);
+
+  const copyPath = () => void writeText(path).catch((err) => alert(`Copy failed: ${err}`));
+  const reveal = (select: boolean) => () =>
+    void invoke("reveal_in_file_manager", { path, select }).catch((err) => alert(`Reveal failed: ${err}`));
+
+  let items: MenuItem[];
+  if (type === "folder") {
+    items = [
+      { label: "New File", action: () => newFileInFolder(path) },
+      { label: "Rename…", action: () => void renameEntry(path, true) },
+      { label: "Open Folder…", action: reveal(false) },
+      { label: "Copy Path", action: copyPath },
+      { separator: true },
+      { label: "New Folder…", action: () => newFolderInFolder(path) },
+      { label: "Delete Folder", action: () => void deleteEntry(path, true) },
+      { label: "Find in Folder…", enabled: () => false },
+    ];
+  } else {
+    items = [
+      { label: "Rename…", action: () => void renameEntry(path, false) },
+      { label: "Delete File", action: () => void deleteEntry(path, false) },
+      { label: "Open Containing Folder…", action: reveal(true) },
+      { label: "Copy Path", action: copyPath },
+    ];
+  }
+  showContextMenu(items, e.clientX, e.clientY);
+}
+
+async function collapseAllFolders() {
+  expandedMap.clear();
+  await refreshTree();
+}
+
 export function closeFolder() {
   currentFolderPath = null;
+  selectedPath = null;
   treeEl.innerHTML = "";
   treeCache.clear();
   updateSidebarHeader();
   setSidebarVisible(false);
+  setProjectFolder(null);
   setFolderOpen(false);
 }
 
@@ -309,9 +528,11 @@ export async function openTerminalHere() {
 window.addEventListener("DOMContentLoaded", () => {
   sidebarEl = document.getElementById("sidebar")!;
   treeEl = document.getElementById("tree")!;
-  sidebarHeaderEl = document.getElementById("sidebar-header")!;
+  sidebarTitleEl = document.getElementById("sidebar-title")!;
+  sidebarActionsEl = document.getElementById("sidebar-actions")!;
 
   treeEl.addEventListener("click", handleTreeClick);
+  treeEl.addEventListener("contextmenu", handleTreeContextMenu);
 
   applyThemeColors(settings.theme);
 
@@ -331,6 +552,13 @@ window.addEventListener("DOMContentLoaded", () => {
   newFile();
 
   termEl.addEventListener("click", () => void openTerminalHere());
+
+  document.getElementById("sb-newfile")!.innerHTML = filePlusCorner;
+  document.getElementById("sb-newfolder")!.innerHTML = folderPlusCorner;
+  document.getElementById("sb-collapse")!.innerHTML = copyMinus;
+  document.getElementById("sb-newfile")!.addEventListener("click", () => void newFileInFolder());
+  document.getElementById("sb-newfolder")!.addEventListener("click", () => void newFolderInFolder());
+  document.getElementById("sb-collapse")!.addEventListener("click", () => void collapseAllFolders());
 
   initTitlebar();
   setSidebarVisible(false);

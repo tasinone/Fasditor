@@ -16,6 +16,71 @@ fn write_file(path: &str, contents: &str) -> Result<(), String> {
     fs::write(path, contents).map_err(|e| e.to_string())
 }
 
+#[command]
+fn create_dir(path: &str) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| e.to_string())
+}
+
+#[command]
+fn create_file(path: &str) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[command]
+fn path_exists(path: &str) -> bool {
+    fs::metadata(path).is_ok()
+}
+
+#[command]
+fn rename_path(old: &str, new: &str) -> Result<(), String> {
+    fs::rename(old, new).map_err(|e| e.to_string())
+}
+
+#[command]
+fn delete_to_trash(path: &str) -> Result<(), String> {
+    trash::delete(path).map_err(|e| e.to_string())
+}
+
+#[command]
+fn reveal_in_file_manager(path: &str, select: bool) -> Result<(), String> {
+    use std::process::Command;
+    #[cfg(windows)]
+    {
+        if select {
+            Command::new("explorer")
+                .arg(format!("/select,{}", path))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            Command::new("explorer").arg(path).spawn().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if select {
+            Command::new("open").arg("-R").arg(path).spawn().map_err(|e| e.to_string())?;
+        } else {
+            Command::new("open").arg(path).spawn().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(serde::Serialize)]
 struct DirEntry {
     name: String,
@@ -155,6 +220,12 @@ pub fn run() {
             greet,
             read_file,
             write_file,
+            create_dir,
+            create_file,
+            path_exists,
+            rename_path,
+            delete_to_trash,
+            reveal_in_file_manager,
             list_dir,
             open_terminal,
             new_window

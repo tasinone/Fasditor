@@ -66,8 +66,14 @@ function getThemeFromStorage(): ThemeName {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "catppuccin-mocha" : "github-light";
 }
 
-export const groups: EditorGroup[] = [];
+const groups: EditorGroup[] = [];
 export let activeGroupId: string | null = null;
+let folderOpen = false;
+
+export function setFolderOpen(v: boolean) {
+  folderOpen = v;
+  for (const g of groups) updateEmptyState(g);
+}
 
 let groupCounter = 0;
 let tabCounter = 0;
@@ -253,6 +259,21 @@ export function renderTabBar(group: EditorGroup) {
     strip.appendChild(el);
   }
   updateArrows(group);
+  updateEmptyState(group);
+}
+
+function updateEmptyState(group: EditorGroup) {
+  const empty = group.tabs.length === 0;
+  if (group.editorEl) group.editorEl.style.display = empty ? "none" : "";
+  const el = document.getElementById("empty-state");
+  if (el) el.style.display = empty ? "flex" : "none";
+  const tabbar = document.getElementById("tabbar");
+  if (tabbar) tabbar.style.display = empty ? "none" : "";
+
+  const tree = document.getElementById("tree");
+  const sidebarEmpty = document.getElementById("sidebar-empty");
+  if (tree) tree.style.display = folderOpen ? "" : "none";
+  if (sidebarEmpty) sidebarEmpty.style.display = folderOpen ? "none" : "flex";
 }
 
 export function updateArrows(group: EditorGroup) {
@@ -347,6 +368,7 @@ export function createGroup(
   rightEl.addEventListener("click", () => stripEl.scrollBy({ left: 200, behavior: "smooth" }));
 
   enableTabDrag(group);
+  updateEmptyState(group);
 
   return group;
 }

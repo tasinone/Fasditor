@@ -14,9 +14,10 @@ import {
   closeAll,
   revertActive,
   hasUnsaved,
+  setFolderOpen,
 } from "./tabs";
 import { getThemeColors, type ThemeName } from "./theme";
-import { chevronRight, chevronDown, squareChevronLeft, squareChevronRight, play, squareTerminal } from "./icons";
+import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal } from "./icons";
 import { initTitlebar } from "./titlebar";
 
 import "./fonts.css";
@@ -232,6 +233,7 @@ export async function openFolder() {
   const path = Array.isArray(selected) ? selected[0] : selected;
   currentFolderPath = path;
   treeCache.clear();
+  setFolderOpen(true);
   try {
     const entries = await invoke<DirEntry[]>("list_dir", { path });
     const fileCount = countFiles(entries);
@@ -280,6 +282,7 @@ export function closeFolder() {
   treeCache.clear();
   updateSidebarHeader();
   setSidebarVisible(false);
+  setFolderOpen(false);
 }
 
 function activeTabPath(): string | null {
@@ -316,8 +319,8 @@ window.addEventListener("DOMContentLoaded", () => {
   const stripEl = document.getElementById("tab-strip")!;
   const leftEl = document.getElementById("tab-left")!;
   const rightEl = document.getElementById("tab-right")!;
-  leftEl.innerHTML = squareChevronLeft;
-  rightEl.innerHTML = squareChevronRight;
+  leftEl.innerHTML = tabLeft;
+  rightEl.innerHTML = tabRight;
   const playEl = document.getElementById("tab-play")!;
   playEl.innerHTML = play;
   playEl.title = "Coming soon: live preview";

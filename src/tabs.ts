@@ -30,7 +30,6 @@ export interface Tab {
   state: EditorState;
   dirty: boolean;
   languageCompartment: Compartment;
-  saveDir: string | null;
 }
 
 export interface EditorGroup {
@@ -67,14 +66,9 @@ function getThemeFromStorage(): ThemeName {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "catppuccin-mocha" : "github-light";
 }
 
-export const groups: EditorGroup[] = [];
+const groups: EditorGroup[] = [];
 export let activeGroupId: string | null = null;
 let folderOpen = false;
-let projectFolder: string | null = null;
-
-export function setProjectFolder(p: string | null) {
-  projectFolder = p;
-}
 
 export function setFolderOpen(v: boolean) {
   folderOpen = v;
@@ -133,7 +127,7 @@ function buildTabState(tab: Tab, doc: string): EditorState {
   });
 }
 
-function createTabShell(path: string | null, name: string, doc: string, saveDir: string | null = null): Tab {
+function createTabShell(path: string | null, name: string, doc: string): Tab {
   const tab: Tab = {
     id: `tab-${++tabCounter}`,
     path,
@@ -141,7 +135,6 @@ function createTabShell(path: string | null, name: string, doc: string, saveDir:
     state: null as unknown as EditorState,
     dirty: false,
     languageCompartment: new Compartment(),
-    saveDir,
   };
   tab.state = buildTabState(tab, doc);
   return tab;
@@ -219,8 +212,8 @@ function setTabLanguage(group: EditorGroup, tab: Tab, ext: Extension) {
   }
 }
 
-async function addTab(group: EditorGroup, path: string | null, name: string, doc: string, saveDir: string | null = null): Promise<Tab> {
-  const tab = createTabShell(path, name, doc, saveDir);
+async function addTab(group: EditorGroup, path: string | null, name: string, doc: string): Promise<Tab> {
+  const tab = createTabShell(path, name, doc);
   group.tabs.push(tab);
   renderTabBar(group);
   activateTab(group, tab.id);
@@ -393,11 +386,11 @@ export async function openFileInTab(path: string) {
   await addTab(group, path, name, contents);
 }
 
-export function newFile(saveDir: string | null = projectFolder) {
+export function newFile() {
   const group = activeGroup();
   if (!group) return;
   const n = group.tabs.filter((t) => t.path === null).length + 1;
-  void addTab(group, null, `Untitled-${n}`, "", saveDir);
+  void addTab(group, null, `Untitled-${n}`, "");
 }
 
 export async function openFiles() {
@@ -436,12 +429,10 @@ export async function saveAs() {
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
   if (!tab) return;
-  const defaultPath = tab.saveDir ? `${tab.saveDir}${tab.saveDir.includes("\\") ? "\\" : "/"}${tab.name}` : undefined;
-  const selected = await save({ defaultPath, filters: [{ name: "All Files", extensions: ["*"] }] });
+  const selected = await save({ filters: [{ name: "All Files", extensions: ["*"] }] });
   if (!selected) return;
   tab.path = selected;
   tab.name = selected.split(/[\\/]/).pop()!;
-  tab.saveDir = null;
   try {
     await writeTab(group, tab, selected);
   } catch (e) {
@@ -628,7 +619,6 @@ export function detachTabsUnder(path: string) {
       if (!tab.path) continue;
       if (tab.path === path || tab.path.startsWith(prefix)) {
         tab.path = null;
-        tab.saveDir = null;
         tab.dirty = true;
         changed = true;
       }

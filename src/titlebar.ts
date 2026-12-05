@@ -32,7 +32,10 @@ function sidebarVisible(): boolean {
 
 function applySidebar() {
   const sb = document.getElementById("sidebar");
-  if (sb) sb.style.display = sidebarVisible() ? "flex" : "none";
+  const visible = sidebarVisible();
+  if (sb) sb.style.display = visible ? "flex" : "none";
+  const r = document.getElementById("sidebar-resizer");
+  if (r) r.style.display = visible ? "block" : "none";
 }
 
 function toggleSidebar() {

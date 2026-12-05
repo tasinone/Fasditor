@@ -479,6 +479,7 @@ body {
   border: none;
   color: var(--comment);
   cursor: pointer;
+  margin-right: 2px;
 }
 
 .tab-action:hover:not(:disabled) {
@@ -493,8 +494,6 @@ body {
 
 #sidebar {
   width: 240px;
-  min-width: 240px;
-  max-width: 400px;
   background-color: var(--sidebar);
   border-right: 1px solid var(--border);
   display: flex;
@@ -502,6 +501,11 @@ body {
   overflow-y: auto;
   user-select: none;
 }
+
+#sidebar-resizer { position: relative; width: 0; flex: 0 0 0; z-index: 20; touch-action: none; }
+#sidebar-resizer::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; }
+#sidebar-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: var(--keyword); opacity: 0; transition: opacity .15s .1s; pointer-events: none; }
+#sidebar-resizer:hover::after, #sidebar-resizer.dragging::after { opacity: 1; }
 
 #sidebar-header {
   height: 32px;

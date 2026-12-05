@@ -16,7 +16,6 @@ import {
   revertActive,
   hasUnsaved,
   setFolderOpen,
-  setProjectFolder,
   renameTabPaths,
   detachTabsUnder,
 } from "./tabs";
@@ -34,6 +33,24 @@ let treeEl: HTMLElement;
 let sidebarEl: HTMLElement;
 let sidebarTitleEl: HTMLElement;
 let sidebarActionsEl: HTMLElement;
+
+const SIDEBAR_MIN = 160;
+const SIDEBAR_DEFAULT = 240;
+const SIDEBAR_MAX_CAP = 600;
+
+function sidebarMax() {
+  return Math.min(SIDEBAR_MAX_CAP, window.innerWidth * 0.5);
+}
+function clampSidebarWidth(w: number) {
+  return Math.min(sidebarMax(), Math.max(SIDEBAR_MIN, w));
+}
+function applySidebarWidth(w: number) {
+  sidebarEl.style.width = `${clampSidebarWidth(w)}px`;
+}
+function saveSidebarWidth() {
+  const w = parseInt(sidebarEl.style.width, 10);
+  if (!isNaN(w)) localStorage.setItem("sidebarWidth", String(w));
+}
 
 interface DirEntry {
   name: string;
@@ -93,6 +110,8 @@ function updateSidebarHeader() {
 
 function setSidebarVisible(visible: boolean) {
   sidebarEl.style.display = visible ? "flex" : "none";
+  const r = document.getElementById("sidebar-resizer");
+  if (r) r.style.display = visible ? "block" : "none";
 }
 
 function countFiles(entries: DirEntry[]): number {
@@ -284,7 +303,6 @@ export async function openFolder() {
   const path = Array.isArray(selected) ? selected[0] : selected;
   currentFolderPath = path;
   selectedPath = null;
-  setProjectFolder(path);
   setFolderOpen(true);
   try {
     await renderTree(path);
@@ -500,7 +518,6 @@ export function closeFolder() {
   treeCache.clear();
   updateSidebarHeader();
   setSidebarVisible(false);
-  setProjectFolder(null);
   setFolderOpen(false);
 }
 
@@ -530,6 +547,42 @@ window.addEventListener("DOMContentLoaded", () => {
   treeEl = document.getElementById("tree")!;
   sidebarTitleEl = document.getElementById("sidebar-title")!;
   sidebarActionsEl = document.getElementById("sidebar-actions")!;
+
+  const resizer = document.getElementById("sidebar-resizer")!;
+  const savedWidth = localStorage.getItem("sidebarWidth");
+  applySidebarWidth(savedWidth ? parseInt(savedWidth, 10) : SIDEBAR_DEFAULT);
+  let resizing = false;
+  resizer.addEventListener("pointerdown", (e) => {
+    resizing = true;
+    resizer.classList.add("dragging");
+    resizer.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    e.preventDefault();
+  });
+  resizer.addEventListener("pointermove", (e) => {
+    if (!resizing) return;
+    applySidebarWidth(e.clientX - sidebarEl.getBoundingClientRect().left);
+  });
+  const endResize = () => {
+    if (!resizing) return;
+    resizing = false;
+    resizer.classList.remove("dragging");
+    document.body.style.userSelect = "";
+    document.body.style.cursor = "";
+    saveSidebarWidth();
+  };
+  resizer.addEventListener("pointerup", endResize);
+  resizer.addEventListener("pointercancel", endResize);
+  resizer.addEventListener("lostpointercapture", endResize);
+  resizer.addEventListener("dblclick", () => {
+    applySidebarWidth(SIDEBAR_DEFAULT);
+    saveSidebarWidth();
+  });
+  window.addEventListener("resize", () => {
+    const w = parseInt(sidebarEl.style.width, 10);
+    applySidebarWidth(isNaN(w) ? SIDEBAR_DEFAULT : w);
+  });
 
   treeEl.addEventListener("click", handleTreeClick);
   treeEl.addEventListener("contextmenu", handleTreeContextMenu);

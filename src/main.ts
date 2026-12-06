@@ -16,10 +16,11 @@ import {
   revertActive,
   hasUnsaved,
   setFolderOpen,
+  setThemeSetting,
   renameTabPaths,
   detachTabsUnder,
 } from "./tabs";
-import { getThemeColors, type ThemeName } from "./theme";
+import { applyThemeVars, toggleThemeName, type ThemeName } from "./theme";
 import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
 import { initTitlebar } from "./titlebar";
 import { showPromptBar, isValidName } from "./prompt-bar";
@@ -75,28 +76,7 @@ const treeCache = new Map<string, TreeNode>();
 const expandedMap = new Map<string, boolean>();
 
 export function applyThemeColors(theme: ThemeName) {
-  const colors = getThemeColors(theme);
-  const root = document.documentElement;
-  root.style.setProperty("--bg", colors.bg);
-  root.style.setProperty("--sidebar", colors.sidebar);
-  root.style.setProperty("--crust", colors.crust);
-  root.style.setProperty("--line", colors.line);
-  root.style.setProperty("--selection", colors.selection);
-  root.style.setProperty("--comment", colors.comment);
-  root.style.setProperty("--fg", colors.fg);
-  root.style.setProperty("--keyword", colors.keyword);
-  root.style.setProperty("--string", colors.string);
-  root.style.setProperty("--number", colors.number);
-  root.style.setProperty("--function", colors.function);
-  root.style.setProperty("--type", colors.type);
-  root.style.setProperty("--constant", colors.constant);
-  root.style.setProperty("--variable", colors.variable);
-  root.style.setProperty("--tag", colors.tag);
-  root.style.setProperty("--attribute", colors.attribute);
-  root.style.setProperty("--operator", colors.operator);
-  root.style.setProperty("--cursor", colors.cursor);
-  root.style.setProperty("--error", colors.error);
-  root.style.setProperty("--border", colors.border);
+  applyThemeVars(theme);
 }
 
 function updateSidebarHeader() {
@@ -619,6 +599,15 @@ window.addEventListener("DOMContentLoaded", () => {
   initZoom();
   initStatusbar();
   setSidebarVisible(false);
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "t") {
+      e.preventDefault();
+      const next = toggleThemeName(settings.theme);
+      setThemeSetting(next);
+      applyThemeColors(next);
+    }
+  });
 
   updateSidebarHeader();
 });

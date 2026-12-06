@@ -17,7 +17,7 @@ import { history, defaultKeymap, historyKeymap, indentWithTab } from "@codemirro
 import { indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } from "@codemirror/language";
 import { closeBrackets, completionKeymap, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
-import { themeCompartment, getTheme, type ThemeName } from "./theme";
+import { themeCompartment, getTheme, getInitialTheme, setThemeName, type ThemeName } from "./theme";
 import { createChevronElement } from "./chevron";
 import { getLanguageFromPath, loadLanguageExtension } from "./lang";
 import { detectIndent, DEFAULT_INDENT, DEFAULT_INDENT_SIZE } from "./indent";
@@ -89,16 +89,10 @@ export function fontTheme(size: number): Extension {
 }
 
 export const settings: Settings = {
-  theme: getThemeFromStorage(),
+  theme: getInitialTheme(),
   wordWrap: loadWordWrap(),
   editorFontSize: loadEditorFont(),
 };
-
-function getThemeFromStorage(): ThemeName {
-  const stored = localStorage.getItem("theme");
-  if (stored === "catppuccin-mocha" || stored === "github-light") return stored;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "catppuccin-mocha" : "github-light";
-}
 
 const groups: EditorGroup[] = [];
 export let activeGroupId: string | null = null;
@@ -619,7 +613,7 @@ export function hasUnsaved(): boolean {
 
 export function setThemeSetting(theme: ThemeName) {
   settings.theme = theme;
-  localStorage.setItem("theme", theme);
+  setThemeName(theme);
   const group = activeGroup();
   if (group) reapplyGlobals(group);
   refreshStatusbar();

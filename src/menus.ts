@@ -1,4 +1,5 @@
 import { activeGroup, settings, nextTab } from "./tabs";
+import { themes } from "./theme";
 import { actions } from "./actions";
 import { check, chevronRight } from "./icons";
 
@@ -87,20 +88,12 @@ export const menus: Menu[] = [
     items: [
       {
         label: "Appearance",
-        submenu: [
-          {
-            label: "Dark (Catppuccin Mocha)",
-            type: "radio",
-            checked: () => document.documentElement.getAttribute("data-theme") !== "github-light",
-            action: () => actions.setTheme("catppuccin-mocha"),
-          },
-          {
-            label: "Light (GitHub Light)",
-            type: "radio",
-            checked: () => document.documentElement.getAttribute("data-theme") === "github-light",
-            action: () => actions.setTheme("github-light"),
-          },
-        ],
+        submenu: themes.map((th) => ({
+          label: th.name,
+          type: "radio" as const,
+          checked: () => settings.theme === th.name,
+          action: () => actions.setTheme(th.name),
+        })),
       },
       {
         label: "Word Wrap",

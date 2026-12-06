@@ -1,193 +1,241 @@
 import { EditorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
-import { Compartment, Extension } from "@codemirror/state";
+import { Compartment, type Extension } from "@codemirror/state";
+import darkJson from "./themes/fasditor-dark.json";
+import lightJson from "./themes/fasditor-light.json";
 
-const catppuccinMocha = {
-  bg: "#1e1e2e",
-  sidebar: "#181825",
-  crust: "#11111b",
-  line: "#313244",
-  selection: "#45475a",
-  comment: "#6c7086",
-  fg: "#cdd6f4",
-  keyword: "#cba6f7",
-  string: "#a6e3a1",
-  number: "#fab387",
-  function: "#89b4fa",
-  type: "#f9e2af",
-  constant: "#fab387",
-  variable: "#cdd6f4",
-  tag: "#89b4fa",
-  attribute: "#f9e2af",
-  operator: "#89dceb",
-  cursor: "#f5e0dc",
-  error: "#f38ba8",
-  border: "#313244",
-};
+export type ThemeType = "dark" | "light";
 
-const githubLight = {
-  bg: "#ffffff",
-  sidebar: "#f6f8fa",
-  crust: "#ffffff",
-  line: "#f6f8fa",
-  selection: "#b6e3ff",
-  comment: "#57606a",
-  fg: "#1f2328",
-  keyword: "#cf222e",
-  string: "#0a3069",
-  number: "#0550ae",
-  function: "#8250df",
-  type: "#953800",
-  constant: "#0550ae",
-  variable: "#953800",
-  tag: "#116329",
-  attribute: "#0550ae",
-  operator: "#cf222e",
-  cursor: "#1f2328",
-  error: "#cf222e",
-  border: "#d0d7de",
-};
+export interface SyntaxStyle {
+  color: string;
+  italic?: boolean;
+  bold?: boolean;
+  underline?: boolean;
+}
 
-function createHighlightStyle(colors: typeof catppuccinMocha) {
+export type SyntaxValue = string | SyntaxStyle;
+
+export interface ThemeUI {
+  chrome: string;
+  panel: string;
+  editor: string;
+  border: string;
+  text: string;
+  textMuted: string;
+  lineNumber: string;
+  lineNumberActive: string;
+  selection: string;
+  activeLine: string;
+  hover: string;
+  selected: string;
+  accent: string;
+  cursor: string;
+  searchMatch: string;
+  searchMatchActive: string;
+  error: string;
+  warning: string;
+  success: string;
+}
+
+export interface ThemeData {
+  name: string;
+  type: ThemeType;
+  ui: ThemeUI;
+  syntax: Record<string, SyntaxValue>;
+}
+
+const COLOR_RE = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+function isColor(v: unknown): v is string {
+  return typeof v === "string" && COLOR_RE.test(v);
+}
+
+function parseSyntax(v: unknown, warnings: string[], key: string): SyntaxValue | null {
+  if (isColor(v)) return v;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    if (!isColor(o.color)) {
+      warnings.push(`syntax.${key}: invalid color, ignored`);
+      return null;
+    }
+    const s: SyntaxStyle = { color: o.color };
+    if (typeof o.italic === "boolean") s.italic = o.italic;
+    if (typeof o.bold === "boolean") s.bold = o.bold;
+    if (typeof o.underline === "boolean") s.underline = o.underline;
+    return s;
+  }
+  warnings.push(`syntax.${key}: invalid value, ignored`);
+  return null;
+}
+
+export function validateTheme(raw: unknown): { theme: ThemeData; warnings: string[] } {
+  const warnings: string[] = [];
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const type: ThemeType = r.type === "light" ? "light" : "dark";
+  const base = type === "light" ? (lightJson as ThemeData) : (darkJson as ThemeData);
+  const name = typeof r.name === "string" ? r.name.slice(0, 40) : base.name;
+
+  const ui = { ...base.ui } as ThemeUI;
+  const ru = (r.ui && typeof r.ui === "object" ? r.ui : {}) as Record<string, unknown>;
+  for (const key of Object.keys(base.ui) as (keyof ThemeUI)[]) {
+    if (key in ru) {
+      if (isColor(ru[key])) ui[key] = ru[key] as string;
+      else warnings.push(`ui.${key}: invalid color, ignored`);
+    }
+  }
+
+  const syntax: Record<string, SyntaxValue> = { ...base.syntax };
+  const rs = (r.syntax && typeof r.syntax === "object" ? r.syntax : {}) as Record<string, unknown>;
+  for (const key of Object.keys(base.syntax)) {
+    if (key in rs) {
+      const parsed = parseSyntax(rs[key], warnings, key);
+      if (parsed) syntax[key] = parsed;
+    }
+  }
+
+  return { theme: { name, type, ui, syntax }, warnings };
+}
+
+const builtins: ThemeData[] = [
+  validateTheme(darkJson).theme,
+  validateTheme(lightJson).theme,
+];
+
+export const themes = builtins;
+export type ThemeName = string;
+
+export function getThemeData(name: ThemeName): ThemeData {
+  return builtins.find((x) => x.name === name) ?? builtins[0];
+}
+
+export function getThemeType(name: ThemeName): ThemeType {
+  return getThemeData(name).type;
+}
+
+function styleFor(v: SyntaxValue | undefined): { color?: string; fontStyle?: string; fontWeight?: string; textDecoration?: string } {
+  if (!v) return {};
+  if (typeof v === "string") return { color: v };
+  const out: { color: string; fontStyle?: string; fontWeight?: string; textDecoration?: string } = { color: v.color };
+  if (v.italic) out.fontStyle = "italic";
+  if (v.bold) out.fontWeight = "bold";
+  if (v.underline) out.textDecoration = "underline";
+  return out;
+}
+
+export function buildHighlightStyle(theme: ThemeData): HighlightStyle {
+  const s = theme.syntax;
   return HighlightStyle.define([
-    { tag: t.keyword, color: colors.keyword },
-    { tag: [t.controlKeyword, t.moduleKeyword], color: colors.keyword },
-    { tag: [t.operator, t.operatorKeyword], color: colors.operator },
-    { tag: [t.string, t.special(t.string)], color: colors.string },
-    { tag: [t.number, t.float, t.integer], color: colors.number },
-    { tag: [t.bool, t.null], color: colors.constant },
-    { tag: [t.function(t.variableName), t.function(t.propertyName)], color: colors.function },
-    { tag: [t.className, t.typeName, t.typeOperator], color: colors.type },
-    { tag: [t.definition(t.typeName), t.definition(t.className)], color: colors.type },
-    { tag: [t.variableName, t.propertyName, t.definition(t.variableName)], color: colors.variable },
-    { tag: [t.labelName, t.namespace], color: colors.variable },
-    { tag: [t.tagName], color: colors.tag },
-    { tag: [t.attributeName], color: colors.attribute },
-    { tag: [t.comment, t.lineComment, t.blockComment], color: colors.comment },
-    { tag: [t.punctuation, t.bracket, t.separator], color: colors.fg },
-    { tag: [t.angleBracket], color: colors.tag },
-    { tag: [t.self], color: colors.keyword },
-    { tag: [t.constant(t.name), t.definition(t.constant(t.name))], color: colors.constant },
-    { tag: [t.invalid], color: colors.error },
+    { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], ...styleFor(s.comment) },
+    { tag: [t.keyword, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.operatorKeyword, t.modifier, t.self], ...styleFor(s.keyword) },
+    { tag: [t.operator, t.arithmeticOperator, t.logicOperator, t.compareOperator, t.updateOperator, t.definitionOperator, t.typeOperator, t.controlOperator, t.derefOperator], ...styleFor(s.operator) },
+    { tag: [t.string, t.special(t.string), t.docString, t.character, t.attributeValue], ...styleFor(s.string) },
+    { tag: [t.number, t.integer, t.float], ...styleFor(s.number) },
+    { tag: [t.bool, t.null, t.atom, t.constant(t.variableName), t.unit, t.color], ...styleFor(s.constant) },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.function(t.variableName))], ...styleFor(s.function) },
+    { tag: [t.variableName, t.definition(t.variableName), t.local(t.variableName), t.special(t.variableName)], ...styleFor(s.variable) },
+    { tag: [t.propertyName, t.definition(t.propertyName)], ...styleFor(s.property) },
+    { tag: [t.typeName, t.className, t.namespace, t.macroName, t.labelName], ...styleFor(s.type) },
+    { tag: [t.tagName], ...styleFor(s.tag) },
+    { tag: [t.attributeName], ...styleFor(s.attribute) },
+    { tag: [t.punctuation, t.separator, t.bracket, t.angleBracket, t.squareBracket, t.paren, t.brace], ...styleFor(s.punctuation) },
+    { tag: [t.documentMeta, t.meta, t.processingInstruction, t.annotation], ...styleFor(s.meta) },
+    { tag: [t.regexp, t.escape], ...styleFor(s.regexp) },
+    { tag: [t.heading, t.heading1, t.heading2, t.heading3, t.heading4, t.heading5, t.heading6], ...styleFor(s.heading) },
+    { tag: [t.link, t.url], ...styleFor(s.link) },
+    { tag: [t.emphasis], ...styleFor(s.emphasis) },
+    { tag: [t.strong], ...styleFor(s.strong) },
+    { tag: [t.quote], ...styleFor(s.quote) },
+    { tag: [t.invalid], ...styleFor(s.invalid) },
   ]);
 }
 
-function createThemeExtension(colors: typeof catppuccinMocha): Extension {
-  const highlightStyle = createHighlightStyle(colors);
+export function buildEditorTheme(theme: ThemeData): Extension {
+  const u = theme.ui;
   return [
     EditorView.theme(
       {
-        "&": {
-          color: colors.fg,
-          backgroundColor: colors.bg,
-        },
-        ".cm-content": {
-          caretColor: colors.cursor,
-        },
-        "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
-          backgroundColor: colors.selection,
-        },
-        ".cm-gutters": {
-          backgroundColor: colors.sidebar,
-          color: colors.comment,
-          borderRight: `1px solid ${colors.border}`,
-        },
-        ".cm-activeLineGutter": {
-          backgroundColor: colors.line,
-        },
-        ".cm-activeLine": {
-          backgroundColor: colors.line,
-        },
-        ".cm-cursor": {
-          borderLeftColor: colors.cursor,
-        },
-        ".cm-matchingBracket, .cm-nonmatchingBracket": {
-          outline: `1px solid ${colors.operator}`,
-        },
-        ".cm-foldGutter": {
-          backgroundColor: colors.sidebar,
-          color: colors.comment,
-        },
-        ".cm-tooltip": {
-          backgroundColor: colors.sidebar,
-          border: `1px solid ${colors.border}`,
-          color: colors.fg,
-        },
-        ".cm-tooltip-autocomplete ul li[aria-selected]": {
-          backgroundColor: colors.line,
-          color: colors.fg,
-        },
-        ".cm-panel.cm-search": {
-          backgroundColor: colors.sidebar,
-          borderTop: `1px solid ${colors.border}`,
-        },
-        ".cm-search label input": {
-          backgroundColor: colors.line,
-          border: `1px solid ${colors.border}`,
-          color: colors.fg,
-        },
-        ".cm-button": {
-          backgroundColor: colors.line,
-          border: `1px solid ${colors.border}`,
-          color: colors.fg,
-        },
-        ".cm-button:hover": {
-          backgroundColor: colors.selection,
-        },
-        ".cm-panels-top .cm-panel, .cm-panels-bottom .cm-panel": {
-          backgroundColor: colors.sidebar,
-          border: `1px solid ${colors.border}`,
-        },
-        ".cm-selectionMatch": {
-          backgroundColor: colors.selection,
-        },
-        ".cm-searchMatch": {
-          backgroundColor: colors.selection,
-          outline: `1px solid ${colors.operator}`,
-        },
-        ".cm-diagnostic-error": {
-          color: colors.error,
-        },
-        ".cm-diagnostic-warning": {
-          color: colors.operator,
-        },
-        ".cm-lineNumbers .cm-gutterElement": {
-          color: colors.comment,
-        },
-        "&.cm-focused": {
-          outline: "none",
-        },
+        "&": { color: u.text, backgroundColor: u.editor },
+        ".cm-content": { caretColor: u.cursor },
+        "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": { backgroundColor: u.selection },
+        ".cm-gutters": { backgroundColor: u.editor, color: u.lineNumber, borderRight: "none" },
+        ".cm-activeLineGutter": { backgroundColor: u.activeLine, color: u.lineNumberActive },
+        ".cm-activeLine": { backgroundColor: u.activeLine },
+        ".cm-cursor": { borderLeftColor: u.cursor },
+        ".cm-matchingBracket, .cm-nonmatchingBracket": { outline: `1px solid ${u.accent}` },
+        ".cm-foldPlaceholder": { backgroundColor: u.hover, color: u.textMuted, border: "none" },
+        ".cm-tooltip": { backgroundColor: u.panel, border: `1px solid ${u.border}`, color: u.text },
+        ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: u.selected, color: u.text },
+        ".cm-panel.cm-search": { backgroundColor: u.panel, borderTop: `1px solid ${u.border}` },
+        ".cm-search label input": { backgroundColor: u.hover, border: `1px solid ${u.border}`, color: u.text },
+        ".cm-button": { backgroundColor: u.hover, border: `1px solid ${u.border}`, color: u.text },
+        ".cm-button:hover": { backgroundColor: u.selected },
+        ".cm-panels-top .cm-panel, .cm-panels-bottom .cm-panel": { backgroundColor: u.panel, border: `1px solid ${u.border}` },
+        ".cm-selectionMatch": { backgroundColor: u.hover },
+        ".cm-searchMatch": { backgroundColor: u.searchMatch, outline: `1px solid ${u.accent}` },
+        ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: u.searchMatchActive },
+        ".cm-diagnostic-error": { color: u.error },
+        ".cm-diagnostic-warning": { color: u.warning },
+        ".cm-lineNumbers .cm-gutterElement": { color: u.lineNumber },
+        "&.cm-focused": { outline: "none" },
       },
-      { dark: colors.bg === catppuccinMocha.bg },
+      { dark: theme.type === "dark" },
     ),
-    syntaxHighlighting(highlightStyle),
+    syntaxHighlighting(buildHighlightStyle(theme)),
   ] as Extension;
 }
 
-export const catppuccinMochaTheme = createThemeExtension(catppuccinMocha);
-export const githubLightTheme = createThemeExtension(githubLight);
-
 export const themeCompartment = new Compartment();
 
-export type ThemeName = "catppuccin-mocha" | "github-light";
-
-export function getTheme(theme: ThemeName) {
-  return theme === "catppuccin-mocha" ? catppuccinMochaTheme : githubLightTheme;
-}
-
-export function getThemeColors(theme: ThemeName) {
-  return theme === "catppuccin-mocha" ? catppuccinMocha : githubLight;
+export function getTheme(name: ThemeName): Extension {
+  return buildEditorTheme(getThemeData(name));
 }
 
 export function getInitialTheme(): ThemeName {
-  if (typeof localStorage !== "undefined") {
-    const stored = localStorage.getItem("theme") as ThemeName | null;
-    if (stored) return stored;
-  }
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "catppuccin-mocha" : "github-light";
+  const stored = localStorage.getItem("theme");
+  if (stored && builtins.some((b) => b.name === stored)) return stored;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? builtins[0].name : builtins[1].name;
 }
 
-export function setTheme(theme: ThemeName) {
-  localStorage.setItem("theme", theme);
+export function setThemeName(name: ThemeName) {
+  localStorage.setItem("theme", name);
+  const type = getThemeType(name);
+  if (type === "dark") localStorage.setItem("themeDark", name);
+  else localStorage.setItem("themeLight", name);
+}
+
+export function toggleThemeName(current: ThemeName): ThemeName {
+  const type = getThemeType(current);
+  if (type === "dark") {
+    const last = localStorage.getItem("themeLight");
+    return last && builtins.some((b) => b.name === last) ? last : builtins[1].name;
+  }
+  const last = localStorage.getItem("themeDark");
+  return last && builtins.some((b) => b.name === last) ? last : builtins[0].name;
+}
+
+export function applyThemeVars(name: ThemeName) {
+  const u = getThemeData(name).ui;
+  const root = document.documentElement;
+  const set = (k: string, v: string) => root.style.setProperty(k, v);
+  set("--chrome", u.chrome);
+  set("--panel", u.panel);
+  set("--editor", u.editor);
+  set("--border", u.border);
+  set("--text", u.text);
+  set("--text-muted", u.textMuted);
+  set("--line-number", u.lineNumber);
+  set("--line-number-active", u.lineNumberActive);
+  set("--selection", u.selection);
+  set("--active-line", u.activeLine);
+  set("--hover", u.hover);
+  set("--selected", u.selected);
+  set("--accent", u.accent);
+  set("--cursor", u.cursor);
+  set("--error", u.error);
+  set("--warning", u.warning);
+  set("--success", u.success);
+  set("--search-match", u.searchMatch);
+  set("--search-match-active", u.searchMatchActive);
+  root.setAttribute("data-theme", getThemeData(name).type);
 }

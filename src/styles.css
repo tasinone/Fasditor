@@ -14,8 +14,8 @@ html,
 body {
   height: 100%;
   width: 100%;
-  background-color: var(--bg);
-  color: var(--fg);
+  background-color: var(--editor);
+  color: var(--text);
   font-family: var(--font-ui);
   font-size: var(--font-size-ui);
   line-height: 1.5;
@@ -29,7 +29,7 @@ body {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  background-color: var(--sidebar);
+  background-color: var(--chrome);
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
@@ -56,7 +56,7 @@ body {
 .menu-button {
   background: transparent;
   border: none;
-  color: var(--fg);
+  color: var(--text);
   font-size: var(--font-size-ui);
   padding: 0 10px;
   height: 100%;
@@ -66,7 +66,7 @@ body {
 
 .menu-button:hover,
 .menu-button.open {
-  background-color: var(--line);
+  background-color: var(--hover);
 }
 
 .tb-drag {
@@ -88,12 +88,12 @@ body {
   height: 32px;
   background: transparent;
   border: none;
-  color: var(--fg);
+  color: var(--text);
   cursor: pointer;
 }
 
 .tb-button:hover {
-  background-color: var(--line);
+  background-color: var(--hover);
 }
 
 .tb-button svg {
@@ -110,7 +110,7 @@ body {
 .dropdown {
   position: fixed;
   z-index: 1000;
-  background-color: var(--sidebar);
+  background-color: var(--panel);
   border: 1px solid var(--border);
   border-radius: 4px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
@@ -147,7 +147,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--fg);
+  color: var(--text);
 }
 
 .menu-check svg {
@@ -162,7 +162,7 @@ body {
 
 .menu-shortcut {
   margin-left: 24px;
-  color: var(--comment);
+  color: var(--text-muted);
   font-size: 12px;
 }
 
@@ -173,7 +173,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--comment);
+  color: var(--text-muted);
 }
 
 .menu-arrow svg {
@@ -203,7 +203,7 @@ body {
   max-width: 640px;
   max-height: 70vh;
   overflow-y: auto;
-  background-color: var(--sidebar);
+  background-color: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
@@ -228,7 +228,7 @@ body {
   font-size: 12px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: var(--comment);
+  color: var(--text-muted);
   margin-bottom: 4px;
 }
 
@@ -239,7 +239,7 @@ body {
 }
 
 .shortcut-keys {
-  color: var(--comment);
+  color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -254,14 +254,14 @@ body {
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  background-color: var(--sidebar);
+  background-color: var(--panel);
   border-top: 1px solid var(--border);
   z-index: 1500;
   user-select: none;
 }
 
 .prompt-label {
-  color: var(--comment);
+  color: var(--text-muted);
   font-size: var(--font-size-ui);
   white-space: nowrap;
   flex-shrink: 0;
@@ -270,10 +270,10 @@ body {
 .prompt-input {
   flex: 1;
   height: 24px;
-  background-color: var(--bg);
+  background-color: var(--editor);
   border: 1px solid var(--border);
   border-radius: 3px;
-  color: var(--fg);
+  color: var(--text);
   font-family: var(--font-ui);
   font-size: var(--font-size-ui);
   padding: 0 8px;
@@ -281,7 +281,7 @@ body {
 }
 
 .prompt-input:focus {
-  border-color: var(--keyword);
+  border-color: var(--accent);
 }
 
 .prompt-msg {
@@ -313,7 +313,7 @@ body {
   align-items: center;
   height: 32px;
   flex-shrink: 0;
-  background-color: var(--sidebar);
+  background-color: var(--panel);
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
@@ -327,13 +327,13 @@ body {
   flex-shrink: 0;
   background: transparent;
   border: none;
-  color: var(--comment);
+  color: var(--text-muted);
   cursor: pointer;
 }
 
 .tab-arrow:hover:not(.disabled) {
-  background-color: var(--line);
-  color: var(--fg);
+  background-color: var(--hover);
+  color: var(--text);
 }
 
 .tab-arrow.disabled {
@@ -371,19 +371,19 @@ body {
   padding: 0 8px 0 12px;
   height: 32px;
   border-right: 1px solid var(--border);
-  color: var(--comment);
+  color: var(--text-muted);
   cursor: pointer;
   position: relative;
   white-space: nowrap;
 }
 
 .tab:hover {
-  background-color: var(--line);
+  background-color: var(--hover);
 }
 
 .tab.active {
-  background-color: var(--bg);
-  color: var(--fg);
+  background-color: var(--editor);
+  color: var(--text);
 }
 
 .tab.active::before {
@@ -393,7 +393,7 @@ body {
   left: 0;
   right: 0;
   height: 2px;
-  background-color: var(--keyword);
+  background-color: var(--accent);
 }
 
 .tab-name {
@@ -402,7 +402,7 @@ body {
 
 .tab-parent {
   font-size: var(--font-size-ui);
-  color: var(--comment);
+  color: var(--text-muted);
   opacity: 0.7;
 }
 
@@ -415,13 +415,13 @@ body {
   flex-shrink: 0;
   background: transparent;
   border: none;
-  color: var(--comment);
+  color: var(--text-muted);
   cursor: pointer;
   padding: 0;
 }
 
 .tab-close:hover {
-  color: var(--fg);
+  color: var(--text);
 }
 
 .tab-close svg {
@@ -435,7 +435,7 @@ body {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background-color: var(--fg);
+  background-color: var(--text);
 }
 
 .tab.dirty .tab-close .tab-dirty-dot {
@@ -476,14 +476,14 @@ body {
   height: 32px;
   background: transparent;
   border: none;
-  color: var(--comment);
+  color: var(--text-muted);
   cursor: pointer;
   margin-right: 2px;
 }
 
 .tab-action:hover:not(:disabled) {
-  background-color: var(--line);
-  color: var(--fg);
+  background-color: var(--hover);
+  color: var(--text);
 }
 
 .tab-action:disabled {
@@ -493,7 +493,7 @@ body {
 
 #sidebar {
   width: 240px;
-  background-color: var(--sidebar);
+  background-color: var(--panel);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -503,7 +503,7 @@ body {
 
 #sidebar-resizer { position: relative; width: 0; flex: 0 0 0; z-index: 20; touch-action: none; }
 #sidebar-resizer::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; }
-#sidebar-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: var(--keyword); opacity: 0; transition: opacity .15s .1s; pointer-events: none; }
+#sidebar-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: var(--accent); opacity: 0; transition: opacity .15s .1s; pointer-events: none; }
 #sidebar-resizer:hover::after, #sidebar-resizer.dragging::after { opacity: 1; }
 
 #sidebar-header {
@@ -514,7 +514,7 @@ body {
   font-size: var(--font-size-ui);
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: var(--comment);
+  color: var(--text-muted);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -542,15 +542,15 @@ body {
   height: 20px;
   background: transparent;
   border: none;
-  color: var(--comment);
+  color: var(--text-muted);
   cursor: pointer;
   border-radius: 3px;
   padding: 0;
 }
 
 #sidebar-actions button:hover {
-  background-color: var(--line);
-  color: var(--fg);
+  background-color: var(--hover);
+  color: var(--text);
 }
 
 #sidebar-actions svg {
@@ -570,7 +570,7 @@ body {
   display: none;
   align-items: center;
   justify-content: center;
-  color: var(--comment);
+  color: var(--text-muted);
   font-size: var(--font-size-ui);
   user-select: none;
   text-align: center;
@@ -591,7 +591,7 @@ body {
 }
 
 .tree-row:hover {
-  background-color: var(--line);
+  background-color: var(--hover);
 }
 
 .tree-row.selected {
@@ -599,7 +599,7 @@ body {
 }
 
 .tree-row.selected .tree-name {
-  color: var(--fg);
+  color: var(--text);
 }
 
 .tree-chevron {
@@ -609,7 +609,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--comment);
+  color: var(--text-muted);
 }
 
 .tree-name {
@@ -651,7 +651,7 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  color: var(--comment);
+  color: var(--text-muted);
   user-select: none;
 }
 
@@ -680,17 +680,17 @@ kbd {
   justify-content: center;
   min-width: 20px;
   padding: 1px 6px;
-  background-color: var(--line);
+  background-color: var(--hover);
   border: 1px solid var(--border);
   border-radius: 3px;
   font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--fg);
+  color: var(--text);
 }
 
 .cm-editor {
   height: 100%;
-  background-color: var(--bg) !important;
+  background-color: var(--editor) !important;
 }
 
 .cm-content {
@@ -699,7 +699,7 @@ kbd {
 
 .cm-gutters {
   font-family: var(--font-mono);
-  background-color: var(--sidebar) !important;
+  background-color: var(--editor) !important;
 }
 
 .cm-lineNumbers .cm-gutterElement {
@@ -716,7 +716,7 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--comment);
+  color: var(--text-muted);
   opacity: 0;
   transition: opacity 0.15s ease;
 }
@@ -752,15 +752,15 @@ kbd {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--fg) 15%, transparent);
+  background: color-mix(in srgb, var(--text) 15%, transparent);
   border-radius: 3px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--fg) 35%, transparent);
+  background: color-mix(in srgb, var(--text) 35%, transparent);
 }
-#statusbar { flex: 0 0 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 14px; background-color: var(--sidebar); border-top: 1px solid var(--border); font-size: 12px; color: var(--comment); user-select: none; }
+#statusbar { flex: 0 0 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 14px; background-color: var(--chrome); border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted); user-select: none; }
 .status-group { display: flex; align-items: center; gap: 14px; }
-.status-item { font-size: 12px; color: var(--comment); background: transparent; border: none; padding: 0 4px; height: 20px; display: inline-flex; align-items: center; border-radius: 3px; }
+.status-item { font-size: 12px; color: var(--text-muted); background: transparent; border: none; padding: 0 4px; height: 20px; display: inline-flex; align-items: center; border-radius: 3px; }
 .status-item.clickable { cursor: pointer; }
-.status-item.clickable:hover { background-color: var(--line); color: var(--fg); }
+.status-item.clickable:hover { background-color: var(--hover); color: var(--text); }

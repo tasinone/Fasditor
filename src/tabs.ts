@@ -21,6 +21,11 @@ import { themeCompartment, getTheme, type ThemeName } from "./theme";
 import { createChevronElement } from "./chevron";
 import { getLanguageFromPath, loadLanguageExtension } from "./lang";
 import { detectIndent, DEFAULT_INDENT, DEFAULT_INDENT_SIZE } from "./indent";
+import { notifyStatusbar, refreshStatusbar } from "./statusbar";
+
+function defaultLineEnding(): string {
+  return navigator.userAgent.includes("Windows") ? "\r\n" : "\n";
+}
 import { xIcon } from "./icons";
 import { enableTabDrag } from "./tab-drag";
 
@@ -32,6 +37,7 @@ export interface Tab {
   dirty: boolean;
   languageCompartment: Compartment;
   indentCompartment: Compartment;
+  lineEnding: string;
 }
 
 export interface EditorGroup {
@@ -153,6 +159,7 @@ function buildTabState(tab: Tab, doc: string): EditorState {
           tab.dirty = true;
           refreshTabDirty(tab);
         }
+        notifyStatusbar();
       }),
     ],
   });
@@ -167,6 +174,7 @@ function createTabShell(path: string | null, name: string, doc: string): Tab {
     dirty: false,
     languageCompartment: new Compartment(),
     indentCompartment: new Compartment(),
+    lineEnding: defaultLineEnding(),
   };
   tab.state = buildTabState(tab, doc);
   return tab;
@@ -249,6 +257,7 @@ export function activateTab(group: EditorGroup, tabId: string) {
   updateTabBarActive(group);
   scrollActiveIntoView(group);
   updateWindowTitle();
+  refreshStatusbar();
 }
 
 function setTabLanguage(group: EditorGroup, tab: Tab, ext: Extension) {
@@ -272,6 +281,7 @@ async function addTab(group: EditorGroup, path: string | null, name: string, doc
     if (ext) setTabLanguage(group, tab, ext);
   }
   if (path) applyIndent(tab, doc, group);
+  if (path) tab.lineEnding = doc.includes("\r\n") ? "\r\n" : "\n";
   return tab;
 }
 
@@ -450,7 +460,8 @@ export async function openFiles() {
 }
 
 async function writeTab(group: EditorGroup, tab: Tab, path: string) {
-  const doc = tab.id === group.activeTabId ? group.view.state.doc.toString() : tab.state.doc.toString();
+  const state = tab.id === group.activeTabId ? group.view.state : tab.state;
+  const doc = state.doc.sliceString(0, state.doc.length, tab.lineEnding);
   await invoke("write_file", { path, contents: doc });
   tab.dirty = false;
   renderTabBar(group);
@@ -584,6 +595,7 @@ export async function revertActive() {
   if (!tab || !tab.path) return;
   try {
     const contents = await invoke<string>("read_file", { path: tab.path });
+    tab.lineEnding = contents.includes("\r\n") ? "\r\n" : "\n";
     tab.state = buildTabState(tab, contents);
     tab.dirty = false;
     group.view.setState(tab.state);
@@ -610,6 +622,13 @@ export function setThemeSetting(theme: ThemeName) {
   localStorage.setItem("theme", theme);
   const group = activeGroup();
   if (group) reapplyGlobals(group);
+  refreshStatusbar();
+}
+
+export function markTabDirty(tab: Tab) {
+  tab.dirty = true;
+  refreshTabDirty(tab);
+  refreshStatusbar();
 }
 
 export function setEditorFontSize(size: number) {

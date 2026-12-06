@@ -1,5 +1,14 @@
 import type { Extension } from "@codemirror/state";
 
+export const LANG_NAMES: Record<string, string> = {
+  javascript: "JavaScript",
+  typescript: "TypeScript",
+  json: "JSON",
+  html: "HTML",
+  css: "CSS",
+  python: "Python",
+};
+
 export function getLanguageFromPath(path: string | null): string | null {
   if (!path) return null;
   const ext = path.split(".").pop()?.toLowerCase();

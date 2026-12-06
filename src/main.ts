@@ -25,6 +25,7 @@ import { initTitlebar } from "./titlebar";
 import { showPromptBar, isValidName } from "./prompt-bar";
 import { showContextMenu, type MenuItem } from "./menus";
 import { initZoom } from "./zoom";
+import { initStatusbar } from "./statusbar";
 
 import "./fonts.css";
 
@@ -616,6 +617,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   initTitlebar();
   initZoom();
+  initStatusbar();
   setSidebarVisible(false);
 
   updateSidebarHeader();

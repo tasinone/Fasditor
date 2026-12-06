@@ -14,8 +14,8 @@
     "windows": [
       {
         "title": "Fasditor",
-        "width": 1200,
-        "height": 800,
+        "width": 1250,
+        "height": 780,
         "decorations": false,
         "zoomHotkeysEnabled": false
       }

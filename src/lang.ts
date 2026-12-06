@@ -7,6 +7,7 @@ export const LANG_NAMES: Record<string, string> = {
   html: "HTML",
   css: "CSS",
   python: "Python",
+  markdown: "Markdown",
 };
 
 export function getLanguageFromPath(path: string | null): string | null {
@@ -28,6 +29,9 @@ export function getLanguageFromPath(path: string | null): string | null {
       return "css";
     case "py":
       return "python";
+    case "md":
+    case "markdown":
+      return "markdown";
     default:
       return null;
   }
@@ -59,6 +63,10 @@ export async function loadLanguageExtension(lang: string | null): Promise<Extens
     case "python": {
       const { python } = await import("@codemirror/lang-python");
       return python();
+    }
+    case "markdown": {
+      const { markdown } = await import("@codemirror/lang-markdown");
+      return markdown();
     }
     default:
       return null;

@@ -38,7 +38,7 @@
     "punctuation": "#9399b2",
     "meta": "#fab387",
     "regexp": "#f5c2e7",
-    "heading": { "color": "#f38ba8", "bold": true },
+    "heading": { "color": "#89b4fa", "bold": true },
     "link": { "color": "#89b4fa", "underline": true },
     "emphasis": { "color": "#f38ba8", "italic": true },
     "strong": { "color": "#fab387", "bold": true },

@@ -78,14 +78,19 @@ function loadWordWrap(): boolean {
   return stored === "true";
 }
 
+const fontThemeCache = new Map<number, Extension>();
 export function fontTheme(size: number): Extension {
+  const cached = fontThemeCache.get(size);
+  if (cached) return cached;
   const lineHeightPx = Math.round(size * 1.4);
-  return EditorView.theme({
+  const ext = EditorView.theme({
     ".cm-scroller": {
       fontSize: `${size}px`,
       lineHeight: `${lineHeightPx}px`,
     },
   });
+  fontThemeCache.set(size, ext);
+  return ext;
 }
 
 export const settings: Settings = {
@@ -110,8 +115,10 @@ export function activeGroup(): EditorGroup | null {
   return groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
 }
 
+let baseExtCache: Extension[] | null = null;
 function baseExtensions(): Extension[] {
-  return [
+  if (baseExtCache) return baseExtCache;
+  baseExtCache = [
     keymap.of([indentWithTab]),
     fontCompartment.of(fontTheme(settings.editorFontSize)),
     lineNumbers(),
@@ -137,6 +144,7 @@ function baseExtensions(): Extension[] {
     ]),
     foldGutter({ markerDOM: (open: boolean) => createChevronElement(open) }),
   ];
+  return baseExtCache;
 }
 
 function buildTabState(tab: Tab, doc: string): EditorState {

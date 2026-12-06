@@ -129,7 +129,7 @@ export function buildHighlightStyle(theme: ThemeData): HighlightStyle {
     { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], ...styleFor(s.comment) },
     { tag: [t.keyword, t.controlKeyword, t.definitionKeyword, t.moduleKeyword, t.operatorKeyword, t.modifier, t.self], ...styleFor(s.keyword) },
     { tag: [t.operator, t.arithmeticOperator, t.logicOperator, t.compareOperator, t.updateOperator, t.definitionOperator, t.typeOperator, t.controlOperator, t.derefOperator], ...styleFor(s.operator) },
-    { tag: [t.string, t.special(t.string), t.docString, t.character, t.attributeValue], ...styleFor(s.string) },
+    { tag: [t.string, t.special(t.string), t.docString, t.character, t.attributeValue, t.monospace], ...styleFor(s.string) },
     { tag: [t.number, t.integer, t.float], ...styleFor(s.number) },
     { tag: [t.bool, t.null, t.atom, t.constant(t.variableName), t.unit, t.color], ...styleFor(s.constant) },
     { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.function(t.variableName))], ...styleFor(s.function) },
@@ -138,7 +138,7 @@ export function buildHighlightStyle(theme: ThemeData): HighlightStyle {
     { tag: [t.typeName, t.className, t.namespace, t.macroName, t.labelName], ...styleFor(s.type) },
     { tag: [t.tagName], ...styleFor(s.tag) },
     { tag: [t.attributeName], ...styleFor(s.attribute) },
-    { tag: [t.punctuation, t.separator, t.bracket, t.angleBracket, t.squareBracket, t.paren, t.brace], ...styleFor(s.punctuation) },
+    { tag: [t.punctuation, t.separator, t.bracket, t.angleBracket, t.squareBracket, t.paren, t.brace, t.contentSeparator], ...styleFor(s.punctuation) },
     { tag: [t.documentMeta, t.meta, t.processingInstruction, t.annotation], ...styleFor(s.meta) },
     { tag: [t.regexp, t.escape], ...styleFor(s.regexp) },
     { tag: [t.heading, t.heading1, t.heading2, t.heading3, t.heading4, t.heading5, t.heading6], ...styleFor(s.heading) },
@@ -187,8 +187,13 @@ export function buildEditorTheme(theme: ThemeData): Extension {
 
 export const themeCompartment = new Compartment();
 
+const themeCache = new Map<string, Extension>();
 export function getTheme(name: ThemeName): Extension {
-  return buildEditorTheme(getThemeData(name));
+  const cached = themeCache.get(name);
+  if (cached) return cached;
+  const ext = buildEditorTheme(getThemeData(name));
+  themeCache.set(name, ext);
+  return ext;
 }
 
 export function getInitialTheme(): ThemeName {

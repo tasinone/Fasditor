@@ -176,7 +176,7 @@ export function buildEditorTheme(theme: ThemeData): Extension {
         ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: u.searchMatchActive },
         ".cm-diagnostic-error": { color: u.error },
         ".cm-diagnostic-warning": { color: u.warning },
-        ".cm-lineNumbers .cm-gutterElement": { color: u.lineNumber },
+        ".cm-lineNumbers .cm-gutterElement": { color: u.lineNumber, padding: "0 12px 0 20px", textAlign: "right" },
         "&.cm-focused": { outline: "none" },
       },
       { dark: theme.type === "dark" },

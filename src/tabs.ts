@@ -129,12 +129,17 @@ export function activeGroup(): EditorGroup | null {
 }
 
 let baseExtCache: Extension[] | null = null;
+
+function formatLineNumber(n: number): string {
+  return String(n).padStart(2, "\u00A0");
+}
+
 function baseExtensions(): Extension[] {
   if (baseExtCache) return baseExtCache;
   baseExtCache = [
     keymap.of([indentWithTab]),
     fontCompartment.of(fontTheme(settings.editorFontSize)),
-    lineNumbers(),
+    lineNumbers({ formatNumber: formatLineNumber }),
     highlightActiveLineGutter(),
     highlightSpecialChars(),
     history(),

@@ -702,10 +702,6 @@ kbd {
   background-color: var(--editor) !important;
 }
 
-.cm-lineNumbers .cm-gutterElement {
-  padding: 0 12px;
-}
-
 .cm-foldGutter {
   width: 20px;
 }

@@ -300,6 +300,20 @@ body {
   flex-shrink: 0;
 }
 
+.search-count {
+  color: var(--text-muted);
+  font-size: 12px;
+  min-width: 44px;
+  text-align: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.prompt-icon-btn.active {
+  background-color: var(--selected);
+  color: var(--text);
+}
+
 #workspace {
   flex: 1;
   display: flex;

@@ -6,12 +6,6 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { EditorView } from "@codemirror/view";
 import { undo, redo } from "@codemirror/commands";
 import {
-  openSearchPanel,
-  findNext,
-  findPrevious,
-  replaceNext,
-  replaceAll,
-  selectMatches,
   getSearchQuery,
   setSearchQuery,
   SearchQuery,
@@ -20,6 +14,7 @@ import {
   gotoLine,
 } from "@codemirror/search";
 import { activeGroup, hasUnsaved } from "./tabs";
+import { openFindBar, openReplaceBar, findNextCmd, findPreviousCmd, replaceNextCmd, replaceAllCmd, selectMatchesCmd } from "./prompt-bar";
 import {
   newFile as tNewFile,
   openFiles as tOpenFiles,
@@ -126,48 +121,40 @@ export async function pasteClipboard() {
 }
 
 export function findInFile() {
-  const v = view();
-  if (v) openSearchPanel(v);
-  focusEditor();
+  openFindBar();
 }
 
 export function findNextMatch() {
   const v = view();
-  if (v) findNext(v);
+  if (v) findNextCmd(v);
   focusEditor();
 }
 
 export function findPrevMatch() {
   const v = view();
-  if (v) findPrevious(v);
+  if (v) findPreviousCmd(v);
   focusEditor();
 }
 
 export function replaceInFile() {
-  const v = view();
-  if (!v) return;
-  openSearchPanel(v);
-  setTimeout(() => {
-    const input = document.querySelector('.cm-search input[name="replace"]') as HTMLInputElement | null;
-    input?.focus();
-  }, 0);
+  openReplaceBar();
 }
 
 export function replaceNextMatch() {
   const v = view();
-  if (v) replaceNext(v);
+  if (v) replaceNextCmd(v);
   focusEditor();
 }
 
 export function replaceAllMatches() {
   const v = view();
-  if (v) replaceAll(v);
+  if (v) replaceAllCmd(v);
   focusEditor();
 }
 
 export function selectAllMatches() {
   const v = view();
-  if (v) selectMatches(v);
+  if (v) selectMatchesCmd(v);
   focusEditor();
 }
 

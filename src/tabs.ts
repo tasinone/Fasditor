@@ -16,7 +16,8 @@ import {
 import { history, defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } from "@codemirror/language";
 import { closeBrackets, completionKeymap, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { createSearchPanel } from "./prompt-bar";
 import { themeCompartment, getTheme, getInitialTheme, setThemeName, type ThemeName } from "./theme";
 import { chevronRight, chevronDown } from "./icons";
 
@@ -159,6 +160,7 @@ function baseExtensions(): Extension[] {
     crosshairCursor(),
     highlightActiveLine(),
     highlightSelectionMatches(),
+    search({ createPanel: createSearchPanel }),
     keymap.of([
       ...defaultKeymap,
       ...historyKeymap,

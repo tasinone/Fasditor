@@ -1,4 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { EditorView, Panel, ViewUpdate } from "@codemirror/view";
+import {
+  SearchQuery,
+  findNext,
+  findPrevious,
+  replaceNext,
+  replaceAll,
+  selectMatches,
+  getSearchQuery,
+  setSearchQuery,
+  closeSearchPanel,
+  openSearchPanel,
+  searchPanelOpen,
+} from "@codemirror/search";
+import { activeGroup } from "./tabs";
+import { moveDown, moveUp, matchCase, wholeWord, regexIcon, replace as replaceIcon, replaceAll as replaceAllIcon } from "./icons";
+
+export const findNextCmd = findNext;
+export const findPreviousCmd = findPrevious;
+export const replaceNextCmd = replaceNext;
+export const replaceAllCmd = replaceAll;
+export const selectMatchesCmd = selectMatches;
 
 export interface PromptOptions {
   label: string;
@@ -20,6 +42,7 @@ export function closePromptBar() {
 
 export function showPromptBar(opts: PromptOptions) {
   closePromptBar();
+  closeSearchBarIfOpen();
 
   const bar = document.createElement("div");
   bar.className = "prompt-bar";
@@ -114,4 +137,231 @@ export async function isValidName(name: string, targetDir: string): Promise<stri
   const exists = await invoke<boolean>("path_exists", { path });
   if (exists) return "Already exists";
   return null;
+}
+
+interface SearchPanelRefs {
+  find: HTMLInputElement;
+  repl: HTMLInputElement;
+  count: HTMLElement;
+  caseBtn: HTMLButtonElement;
+  reBtn: HTMLButtonElement;
+  wordBtn: HTMLButtonElement;
+}
+
+function searchButton(icon: string, name: string, onclick: () => void): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.className = "icon-btn prompt-icon-btn";
+  b.name = name;
+  b.type = "button";
+  b.title = name;
+  b.setAttribute("aria-label", name);
+  b.innerHTML = icon;
+  b.addEventListener("click", (e) => {
+    e.preventDefault();
+    onclick();
+  });
+  return b;
+}
+
+function makeSearchQuery(refs: SearchPanelRefs): SearchQuery {
+  return new SearchQuery({
+    search: refs.find.value,
+    caseSensitive: refs.caseBtn.classList.contains("active"),
+    regexp: refs.reBtn.classList.contains("active"),
+    wholeWord: refs.wordBtn.classList.contains("active"),
+    replace: refs.repl.value,
+  });
+}
+
+function commitSearch(view: EditorView, refs: SearchPanelRefs) {
+  const query = makeSearchQuery(refs);
+  const cur = getSearchQuery(view.state);
+  if (!query.eq(cur)) view.dispatch({ effects: setSearchQuery.of(query) });
+  updateSearchCount(view, refs);
+}
+
+function updateSearchCount(view: EditorView, refs: SearchPanelRefs) {
+  const q = getSearchQuery(view.state);
+  if (!q.valid) {
+    refs.count.textContent = "0/0";
+    return;
+  }
+  const ranges: { from: number; to: number }[] = [];
+  const cursor = q.getCursor(view.state);
+  let r: IteratorResult<{ from: number; to: number }>;
+  while (!(r = cursor.next()).done) {
+    ranges.push(r.value);
+    if (ranges.length > 100000) break;
+  }
+  if (ranges.length === 0) {
+    refs.count.textContent = "0/0";
+    return;
+  }
+  const head = view.state.selection.main.head;
+  let idx = ranges.findIndex((x) => x.from <= head && head <= x.to);
+  if (idx < 0) {
+    idx = ranges.findIndex((x) => x.from >= head);
+    if (idx < 0) idx = ranges.length - 1;
+  }
+  refs.count.textContent = `${idx + 1}/${ranges.length}`;
+}
+
+export function createSearchPanel(view: EditorView): Panel {
+  const dom = document.createElement("div");
+  dom.className = "prompt-bar";
+  dom.style.position = "";
+  dom.style.height = "auto";
+
+  const find = document.createElement("input");
+  find.className = "prompt-input";
+  find.type = "text";
+  find.placeholder = "Find";
+  find.setAttribute("aria-label", "Find");
+  find.setAttribute("main-field", "true");
+
+  const count = document.createElement("span");
+  count.className = "search-count";
+  count.textContent = "0/0";
+
+  const refs: SearchPanelRefs = { find, repl: null as unknown as HTMLInputElement, count, caseBtn: null as unknown as HTMLButtonElement, reBtn: null as unknown as HTMLButtonElement, wordBtn: null as unknown as HTMLButtonElement };
+
+  const caseBtn = searchButton(matchCase, "match case", () => {
+    caseBtn.classList.toggle("active");
+    commitSearch(view, refs);
+  });
+  const reBtn = searchButton(regexIcon, "regexp", () => {
+    reBtn.classList.toggle("active");
+    commitSearch(view, refs);
+  });
+  const wordBtn = searchButton(wholeWord, "by word", () => {
+    wordBtn.classList.toggle("active");
+    commitSearch(view, refs);
+  });
+  const prevBtn = searchButton(moveUp, "previous", () => {
+    commitSearch(view, refs);
+    findPrevious(view);
+    updateSearchCount(view, refs);
+  });
+  const nextBtn = searchButton(moveDown, "next", () => {
+    commitSearch(view, refs);
+    findNext(view);
+    updateSearchCount(view, refs);
+  });
+
+  const repl = document.createElement("input");
+  repl.className = "prompt-input";
+  repl.type = "text";
+  repl.placeholder = "Replace";
+  repl.setAttribute("aria-label", "Replace");
+
+  const replaceBtn = searchButton(replaceIcon, "replace", () => {
+    commitSearch(view, refs);
+    replaceNext(view);
+    updateSearchCount(view, refs);
+  });
+  const replaceAllBtn = searchButton(replaceAllIcon, "replace all", () => {
+    commitSearch(view, refs);
+    replaceAll(view);
+    updateSearchCount(view, refs);
+  });
+
+  dom.append(caseBtn, reBtn, wordBtn, find, count, prevBtn, nextBtn, repl, replaceBtn, replaceAllBtn);
+
+  refs.repl = repl;
+  refs.caseBtn = caseBtn;
+  refs.reBtn = reBtn;
+  refs.wordBtn = wordBtn;
+
+  const commitBound = () => commitSearch(view, refs);
+  find.addEventListener("input", commitBound);
+  repl.addEventListener("input", commitBound);
+  find.addEventListener("change", commitBound);
+  repl.addEventListener("change", commitBound);
+
+  dom.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Enter") {
+      const inFind = document.activeElement === find;
+      const inRepl = document.activeElement === repl;
+      e.preventDefault();
+      commitSearch(view, refs);
+      if (inFind) {
+        if (e.shiftKey) findPrevious(view);
+        else findNext(view);
+      } else if (inRepl) {
+        replaceNext(view);
+      }
+      updateSearchCount(view, refs);
+    } else if (e.altKey && (e.key === "c" || e.key === "C")) {
+      e.preventDefault();
+      caseBtn.click();
+    } else if (e.altKey && (e.key === "r" || e.key === "R")) {
+      e.preventDefault();
+      reBtn.click();
+    } else if (e.altKey && (e.key === "w" || e.key === "W")) {
+      e.preventDefault();
+      wordBtn.click();
+    }
+  });
+
+  const initial = getSearchQuery(view.state);
+  find.value = initial.search;
+  repl.value = initial.replace;
+  caseBtn.classList.toggle("active", initial.caseSensitive);
+  reBtn.classList.toggle("active", initial.regexp);
+  wordBtn.classList.toggle("active", initial.wholeWord);
+  updateSearchCount(view, refs);
+
+  return {
+    dom,
+    top: false,
+    mount() {
+      find.focus();
+      find.select();
+    },
+    update(update: ViewUpdate) {
+      for (const tr of update.transactions) {
+        for (const eff of tr.effects) {
+          if (eff.is(setSearchQuery)) {
+            const q = eff.value as SearchQuery;
+            if (document.activeElement !== find) find.value = q.search;
+            if (document.activeElement !== repl) repl.value = q.replace;
+            caseBtn.classList.toggle("active", q.caseSensitive);
+            reBtn.classList.toggle("active", q.regexp);
+            wordBtn.classList.toggle("active", q.wholeWord);
+          }
+        }
+      }
+      if (update.selectionSet || update.docChanged) updateSearchCount(view, refs);
+    },
+    destroy() {
+      find.removeEventListener("input", commitBound);
+      repl.removeEventListener("input", commitBound);
+    },
+  };
+}
+
+export function openFindBar() {
+  closePromptBar();
+  const v = activeGroup()?.view;
+  if (!v) return;
+  openSearchPanel(v);
+}
+
+export function openReplaceBar() {
+  closePromptBar();
+  const v = activeGroup()?.view;
+  if (!v) return;
+  openSearchPanel(v);
+  requestAnimationFrame(() => {
+    const bar = document.querySelector(".prompt-bar");
+    const input = bar?.querySelector<HTMLInputElement>('input[aria-label="Replace"]');
+    input?.focus();
+    input?.select();
+  });
+}
+
+export function closeSearchBarIfOpen() {
+  const v = activeGroup()?.view;
+  if (!v) return;
+  if (searchPanelOpen(v.state)) closeSearchPanel(v);
 }

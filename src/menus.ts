@@ -1,4 +1,4 @@
-﻿import { activeGroup, settings, nextTab, groups } from "./tabs";
+import { activeGroup, settings, nextTab } from "./tabs";
 import { themes } from "./theme";
 import { isLiveRunning } from "./live";
 import { actions } from "./actions";
@@ -71,11 +71,6 @@ export const menus: Menu[] = [
       { separator: true },
       { label: "Replace Next", shortcut: "Ctrl+Shift+1", action: actions.replaceNext },
       { label: "Replace All", shortcut: "Ctrl+Alt+Enter", action: actions.replaceAll },
-      { separator: true },
-      { label: "Split Right", shortcut: "Ctrl+\\", action: actions.splitRight },
-      { label: "Focus Group 1", shortcut: "Ctrl+1", action: actions.focusGroup1 },
-      { label: "Focus Group 2", shortcut: "Ctrl+2", action: actions.focusGroup2 },
-      { label: "Focus Group 3", shortcut: "Ctrl+3", action: actions.focusGroup3 },
       { label: "Select All Matches", shortcut: "Alt+Enter", action: actions.selectAllMatches },
       { separator: true },
       { label: "Toggle Match Case", shortcut: "Alt+C", action: actions.toggleCase },
@@ -116,11 +111,6 @@ export const menus: Menu[] = [
       { label: "Terminal", shortcut: "Ctrl+`", action: actions.openTerminal },
       { separator: true },
       { label: () => (isLiveRunning() ? "Stop Live Server" : "Start Live Server"), action: actions.toggleLive },
-      { separator: true },
-      { label: "Split Right", shortcut: "Ctrl+\\", action: actions.splitRight },
-      { label: "Focus Group 1", shortcut: "Ctrl+1", action: actions.focusGroup1, enabled: () => groups.length >= 1 },
-      { label: "Focus Group 2", shortcut: "Ctrl+2", action: actions.focusGroup2, enabled: () => groups.length >= 2 },
-      { label: "Focus Group 3", shortcut: "Ctrl+3", action: actions.focusGroup3, enabled: () => groups.length >= 3 },
     ],
   },
   {
@@ -287,7 +277,6 @@ function matches(e: KeyboardEvent, spec: string): boolean {
   if (/^[a-zA-Z]$/.test(s.key)) return e.code === `Key${s.key.toUpperCase()}`;
   if (/^[0-9]$/.test(s.key)) return e.code === `Digit${s.key}`;
   if (s.key === "`") return e.code === "Backquote";
-  if (s.key === "\\") return e.code === "Backslash" || e.key === "\\";
   if (s.key === "Enter") return e.key === "Enter";
   return e.key === s.key;
 }

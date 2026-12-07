@@ -1,4 +1,4 @@
-﻿import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { exit } from "@tauri-apps/api/app";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -19,12 +19,7 @@ import {
   selectSelectionMatches,
   gotoLine,
 } from "@codemirror/search";
-import {
-  activeGroup,
-  splitRight,
-  focusGroupByIndex,
-  hasUnsaved,
-} from "./tabs";
+import { activeGroup, hasUnsaved } from "./tabs";
 import {
   newFile as tNewFile,
   openFiles as tOpenFiles,
@@ -293,10 +288,6 @@ export const actions = {
   zoomOut,
   zoomReset,
   toggleLive,
-  splitRight,
-  focusGroup1: () => focusGroupByIndex(1),
-  focusGroup2: () => focusGroupByIndex(2),
-  focusGroup3: () => focusGroupByIndex(3),
   license: openLicense,
   about: showAbout,
 };

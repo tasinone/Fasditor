@@ -1,4 +1,4 @@
-﻿:root {
+:root {
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --font-ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-size-ui: 13px;
@@ -300,48 +300,15 @@ body {
   width: 100%;
 }
 
-#groups {
+#main {
   flex: 1;
-  display: flex;
-  flex-direction: row;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.group {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  flex: 1 1 0;
-  overflow: hidden;
 }
 
-.group.active .tabbar {
-  box-shadow: inset 0 2px 0 var(--accent);
-}
-
-.group-divider { position: relative; width: 0; flex: 0 0 0; z-index: 20; touch-action: none; }
-.group-divider::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; }
-.group-divider::after { content: ""; position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: var(--accent); opacity: 0; transition: opacity .15s .1s; pointer-events: none; }
-.group-divider:hover::after, .group-divider.dragging::after { opacity: 1; }
-
-.notice {
-  position: fixed;
-  left: 12px;
-  bottom: 42px;
-  z-index: 1200;
-  padding: 6px 10px;
-  background-color: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-  color: var(--text);
-  font-size: var(--font-size-ui);
-}
-
-.tabbar {
+#tabbar {
   display: flex;
   align-items: center;
   height: 32px;
@@ -350,8 +317,6 @@ body {
   border-bottom: 1px solid var(--border);
   user-select: none;
 }
-
-#tabbar { display: none; }
 
 .tab-arrow {
   display: none;
@@ -383,7 +348,7 @@ body {
   display: block;
 }
 
-.tab-strip {
+#tab-strip {
   flex: 1;
   display: flex;
   align-items: stretch;
@@ -392,34 +357,6 @@ body {
   white-space: nowrap;
   scrollbar-width: none;
   -ms-overflow-style: none;
-}
-
-.tab-strip::-webkit-scrollbar {
-  display: none;
-}
-
-.empty-state {
-  flex: 1;
-  display: none;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted);
-  user-select: none;
-}
-
-.editor-area {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.editor-host {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
 }
 
 #tab-strip::-webkit-scrollbar {
@@ -521,14 +458,6 @@ body {
   opacity: 0.9;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
   z-index: 10;
-}
-
-.tab-actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  height: 32px;
-  border-left: 1px solid var(--border);
 }
 
 #tab-actions {

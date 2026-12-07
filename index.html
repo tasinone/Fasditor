@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -24,26 +24,26 @@
         <div id="sidebar-empty">NO FOLDER OPENED</div>
       </aside>
       <div id="sidebar-resizer"></div>
-      <div id="groups"></div>
-    </div>
-    <div id="statusbar"></div>
-    <div id="notice" class="notice" style="display: none"></div>
-
-    <div id="tpl-tab-left" style="display: none"></div>
-    <div id="tpl-tab-right" style="display: none"></div>
-    <div id="tpl-empty" style="display: none">
-      <div class="empty-shortcuts">
-        <div><span>New File</span><span class="empty-keys"><kbd>Ctrl</kbd><kbd>N</kbd></span></div>
-        <div><span>Open File</span><span class="empty-keys"><kbd>Ctrl</kbd><kbd>O</kbd></span></div>
-        <div><span>Open Folder</span><span class="empty-keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>O</kbd></span></div>
+      <div id="main">
+        <div id="tabbar">
+          <button id="tab-left" class="tab-arrow" aria-label="Scroll tabs left"></button>
+          <button id="tab-right" class="tab-arrow" aria-label="Scroll tabs right"></button>
+          <div id="tab-strip"></div>
+          <div id="tab-actions">
+            <button id="tab-play" class="tab-action" aria-label="Live server"></button>
+            <button id="tab-terminal" class="tab-action" aria-label="Terminal"></button>
+          </div>
+        </div>
+        <div id="editor"></div>
+        <div id="empty-state">
+          <div class="empty-shortcuts">
+            <div><span>New File</span><span class="empty-keys"><kbd>Ctrl</kbd><kbd>N</kbd></span></div>
+            <div><span>Open File</span><span class="empty-keys"><kbd>Ctrl</kbd><kbd>O</kbd></span></div>
+            <div><span>Open Folder</span><span class="empty-keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>O</kbd></span></div>
+          </div>
+        </div>
       </div>
     </div>
-
-    <!-- Cluster template: moved into the right-most group's tab bar -->
-    <div id="tab-actions" class="tab-actions" style="display: none">
-      <button id="tab-play" class="tab-action" aria-label="Live server"></button>
-      <button id="tab-terminal" class="tab-action" aria-label="Terminal"></button>
-      <button id="tab-split" class="tab-action" aria-label="Split Right"></button>
-    </div>
+    <div id="statusbar"></div>
   </body>
 </html>

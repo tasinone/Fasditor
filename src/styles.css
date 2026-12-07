@@ -58,15 +58,24 @@ body {
   border: none;
   color: var(--text);
   font-size: var(--font-size-ui);
-  padding: 0 10px;
-  height: 100%;
+  padding: 0 8px;
+  height: 22px;
+  margin: 0 1px;
+  display: inline-flex;
+  align-items: center;
   cursor: pointer;
-  border-radius: 0;
+  border-radius: 5px;
 }
 
 .menu-button:hover,
 .menu-button.open {
   background-color: var(--hover);
+}
+
+#tb-sidebar svg {
+  width: 16px;
+  height: 16px;
+  display: block;
 }
 
 .tb-drag {
@@ -341,8 +350,7 @@ body {
   cursor: default;
 }
 
-.tab-arrow svg,
-.tab-action svg {
+.tab-arrow svg {
   width: 14px;
   height: 14px;
   display: block;
@@ -465,30 +473,38 @@ body {
   align-items: center;
   flex-shrink: 0;
   height: 32px;
+  padding: 0 5px;
   border-left: 1px solid var(--border);
 }
 
-.tab-action {
+.icon-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 32px;
+  width: 22px;
+  height: 22px;
   background: transparent;
   border: none;
   color: var(--text-muted);
   cursor: pointer;
-  margin-right: 2px;
+  border-radius: 3px;
+  padding: 0;
 }
 
-.tab-action:hover:not(:disabled) {
+.icon-btn:hover:not(:disabled) {
   background-color: var(--hover);
   color: var(--text);
 }
 
-.tab-action:disabled {
+.icon-btn:disabled {
   opacity: 0.3;
   cursor: default;
+}
+
+.icon-btn svg {
+  width: 16px;
+  height: 16px;
+  display: block;
 }
 
 #sidebar {
@@ -530,33 +546,8 @@ body {
 #sidebar-actions {
   display: none;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
-}
-
-#sidebar-actions button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  cursor: pointer;
-  border-radius: 3px;
-  padding: 0;
-}
-
-#sidebar-actions button:hover {
-  background-color: var(--hover);
-  color: var(--text);
-}
-
-#sidebar-actions svg {
-  width: 14px;
-  height: 14px;
-  display: block;
 }
 
 #tree {

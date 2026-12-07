@@ -97,7 +97,7 @@ export function initTitlebar() {
     return b;
   };
 
-  mkBtn("tb-sidebar", panelLeft, "Toggle Sidebar (Ctrl+B)", toggleSidebar);
+  mkBtn("tb-sidebar", panelLeft, "Toggle Sidebar (Ctrl+B)", toggleSidebar).className = "menu-button";
   mkBtn("tb-min", minus, "Minimize", () => void win().minimize().catch(() => {}));
   mkBtn("tb-max", square, "Maximize", () => void win().toggleMaximize().catch(() => {}));
   mkBtn("tb-close", xIcon, "Close", () => void requestClose());

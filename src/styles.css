@@ -703,16 +703,10 @@ kbd {
 }
 
 .cm-foldGutter {
-  width: 20px;
+  width: 12px;
 }
 
 .cm-fold-chevron {
-  width: 14px;
-  height: 14px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted);
   opacity: 0;
   transition: opacity 0.15s ease;
 }

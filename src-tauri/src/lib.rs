@@ -1,5 +1,8 @@
 use std::fs;
 use tauri::command;
+use tauri::Manager;
+
+mod live;
 
 #[command]
 fn read_file(path: &str) -> Result<String, String> {
@@ -207,10 +210,11 @@ fn new_window() -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(live::LiveState::new(None))
         .invoke_handler(tauri::generate_handler![
             read_file,
             write_file,
@@ -222,8 +226,29 @@ pub fn run() {
             reveal_in_file_manager,
             list_dir,
             open_terminal,
-            new_window
+            new_window,
+            live::live_server_start,
+            live::live_server_stop,
+            live::live_server_reload,
+            live::live_server_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<live::LiveState>() {
+                live::stop(state.inner());
+            }
+        }
+        tauri::RunEvent::WindowEvent {
+            event: tauri::WindowEvent::CloseRequested { .. },
+            ..
+        } => {
+            if let Some(state) = app_handle.try_state::<live::LiveState>() {
+                live::stop(state.inner());
+            }
+        }
+        _ => {}
+    });
 }

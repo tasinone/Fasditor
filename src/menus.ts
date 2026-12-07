@@ -1,10 +1,11 @@
 import { activeGroup, settings, nextTab } from "./tabs";
 import { themes } from "./theme";
+import { isLiveRunning } from "./live";
 import { actions } from "./actions";
 import { check, chevronRight } from "./icons";
 
 export interface MenuItem {
-  label?: string;
+  label?: string | (() => string);
   shortcut?: string;
   action?: () => void;
   enabled?: () => boolean;
@@ -108,6 +109,8 @@ export const menus: Menu[] = [
       { label: "Reset Zoom", shortcut: "Ctrl+0", action: actions.zoomReset, handledByEditor: true },
       { separator: true },
       { label: "Terminal", shortcut: "Ctrl+`", action: actions.openTerminal },
+      { separator: true },
+      { label: () => (isLiveRunning() ? "Stop Live Server" : "Start Live Server"), action: actions.toggleLive },
     ],
   },
   {
@@ -163,7 +166,7 @@ function buildDropdown(items: MenuItem[], depth: number): HTMLElement {
 
     const label = document.createElement("span");
     label.className = "menu-label";
-    label.textContent = item.label ?? "";
+    label.textContent = typeof item.label === "function" ? item.label() : (item.label ?? "");
     row.appendChild(label);
 
     if (item.shortcut) {

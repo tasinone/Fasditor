@@ -35,6 +35,7 @@ import {
 import { openFolder, closeFolder, openTerminalHere, applyThemeColors } from "./main";
 import { showAbout } from "./modals";
 import { zoomIn, zoomOut, zoomReset } from "./zoom";
+import { toggleLive } from "./live";
 import { themeCompartment, getTheme, type ThemeName } from "./theme";
 
 const appWindow = getCurrentWindow();
@@ -286,6 +287,7 @@ export const actions = {
   zoomIn,
   zoomOut,
   zoomReset,
+  toggleLive,
   license: openLicense,
   about: showAbout,
 };

@@ -102,6 +102,19 @@ export const settings: Settings = {
 const groups: EditorGroup[] = [];
 export let activeGroupId: string | null = null;
 let folderOpen = false;
+let projectFolder: string | null = null;
+
+export function setProjectFolder(p: string | null) {
+  projectFolder = p;
+}
+export function getProjectFolder(): string | null {
+  return projectFolder;
+}
+
+let savedHook: ((path: string) => void) | null = null;
+export function setSavedHook(fn: ((path: string) => void) | null) {
+  savedHook = fn;
+}
 
 export function setFolderOpen(v: boolean) {
   folderOpen = v;
@@ -468,6 +481,7 @@ async function writeTab(group: EditorGroup, tab: Tab, path: string) {
   tab.dirty = false;
   renderTabBar(group);
   updateWindowTitle();
+  if (savedHook) savedHook(path);
 }
 
 export async function saveActive() {

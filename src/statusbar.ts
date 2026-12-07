@@ -1,4 +1,5 @@
 import { activeGroup, markTabDirty } from "./tabs";
+import { stopLive } from "./live";
 import { showPromptBar } from "./prompt-bar";
 import { LANG_NAMES, getLanguageFromPath } from "./lang";
 import { indentUnit } from "@codemirror/language";
@@ -94,6 +95,12 @@ export function initStatusbar() {
   left.className = "status-item clickable";
   left.addEventListener("click", goToLine);
   l.appendChild(left);
+  const live = document.createElement("button");
+  live.id = "status-live";
+  live.className = "status-item clickable";
+  live.style.display = "none";
+  live.addEventListener("click", () => void stopLive());
+  l.appendChild(live);
 
   const r = document.createElement("div");
   r.className = "status-group";

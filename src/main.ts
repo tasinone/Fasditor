@@ -17,6 +17,8 @@ import {
   hasUnsaved,
   setFolderOpen,
   setThemeSetting,
+  setProjectFolder,
+  setSavedHook,
   renameTabPaths,
   detachTabsUnder,
 } from "./tabs";
@@ -27,6 +29,7 @@ import { showPromptBar, isValidName } from "./prompt-bar";
 import { showContextMenu, type MenuItem } from "./menus";
 import { initZoom } from "./zoom";
 import { initStatusbar } from "./statusbar";
+import { initLive, toggleLive, reloadLive } from "./live";
 
 import "./fonts.css";
 
@@ -285,6 +288,7 @@ export async function openFolder() {
   const path = Array.isArray(selected) ? selected[0] : selected;
   currentFolderPath = path;
   selectedPath = null;
+  setProjectFolder(path);
   setFolderOpen(true);
   try {
     await renderTree(path);
@@ -500,6 +504,7 @@ export function closeFolder() {
   treeCache.clear();
   updateSidebarHeader();
   setSidebarVisible(false);
+  setProjectFolder(null);
   setFolderOpen(false);
 }
 
@@ -579,12 +584,14 @@ window.addEventListener("DOMContentLoaded", () => {
   rightEl.innerHTML = tabRight;
   const playEl = document.getElementById("tab-play")!;
   playEl.innerHTML = play;
-  playEl.title = "Coming soon: live preview";
+  playEl.title = "Live server";
+  playEl.addEventListener("click", () => void toggleLive());
   const termEl = document.getElementById("tab-terminal")!;
   termEl.innerHTML = squareTerminal;
-  termEl.title = "Open terminal here (Ctrl+`)";
+  termEl.title = "Terminal";
   createGroup(editorEl, stripEl, leftEl, rightEl);
   newFile();
+  setSavedHook((p) => reloadLive(p));
 
   termEl.addEventListener("click", () => void openTerminalHere());
 
@@ -598,6 +605,7 @@ window.addEventListener("DOMContentLoaded", () => {
   initTitlebar();
   initZoom();
   initStatusbar();
+  initLive();
   setSidebarVisible(false);
 
   window.addEventListener("keydown", (e) => {

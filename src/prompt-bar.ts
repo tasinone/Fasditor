@@ -44,6 +44,14 @@ export function showPromptBar(opts: PromptOptions) {
   const end = opts.selectEnd ?? input.value.length;
   input.focus();
   input.setSelectionRange(start, end);
+  // Re-apply after any focus() queued by the caller (e.g. menu focusEditor)
+  // so the requested selection isn't collapsed.
+  requestAnimationFrame(() => {
+    if (document.contains(input)) {
+      input.focus();
+      input.setSelectionRange(start, end);
+    }
+  });
 
   const runValidate = async (): Promise<string | null> => {
     const err = (await opts.validate?.(input.value)) ?? null;

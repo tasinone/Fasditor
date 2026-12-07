@@ -18,7 +18,14 @@ import { indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit } fr
 import { closeBrackets, completionKeymap, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { themeCompartment, getTheme, getInitialTheme, setThemeName, type ThemeName } from "./theme";
-import { createChevronElement } from "./chevron";
+import { chevronRight, chevronDown } from "./icons";
+
+function createChevronElement(open: boolean): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "cm-fold-chevron";
+  el.innerHTML = open ? chevronDown : chevronRight;
+  return el;
+}
 import { getLanguageFromPath, loadLanguageExtension } from "./lang";
 import { detectIndent, DEFAULT_INDENT, DEFAULT_INDENT_SIZE } from "./indent";
 import { notifyStatusbar, refreshStatusbar } from "./statusbar";

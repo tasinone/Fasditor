@@ -1,9 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+﻿import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   activeGroup,
   createGroup,
+  splitRight,
   settings,
   openFileInTab,
   newFile,
@@ -23,7 +24,7 @@ import {
   detachTabsUnder,
 } from "./tabs";
 import { applyThemeVars, toggleThemeName, type ThemeName } from "./theme";
-import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
+import { chevronRight, chevronDown, play, squareTerminal, splitIcon, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
 import { initTitlebar } from "./titlebar";
 import { showPromptBar, isValidName } from "./prompt-bar";
 import { showContextMenu, type MenuItem } from "./menus";
@@ -576,20 +577,18 @@ window.addEventListener("DOMContentLoaded", () => {
 
   applyThemeColors(settings.theme);
 
-  const editorEl = document.getElementById("editor")!;
-  const stripEl = document.getElementById("tab-strip")!;
-  const leftEl = document.getElementById("tab-left")!;
-  const rightEl = document.getElementById("tab-right")!;
-  leftEl.innerHTML = tabLeft;
-  rightEl.innerHTML = tabRight;
   const playEl = document.getElementById("tab-play")!;
   playEl.innerHTML = play;
   playEl.title = "Live server";
   playEl.addEventListener("click", () => void toggleLive());
+  const splitEl = document.getElementById("tab-split")!;
+  splitEl.innerHTML = splitIcon;
+  splitEl.title = "Split Right (Ctrl+\\)";
+  splitEl.addEventListener("click", () => void splitRight());
   const termEl = document.getElementById("tab-terminal")!;
   termEl.innerHTML = squareTerminal;
   termEl.title = "Terminal";
-  createGroup(editorEl, stripEl, leftEl, rightEl);
+  createGroup(null as any, null as any, null as any, null as any);
   newFile();
   setSavedHook((p) => reloadLive(p));
 

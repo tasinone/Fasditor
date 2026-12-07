@@ -1,11 +1,11 @@
-import type { EditorGroup } from "./tabs";
-import { activateTab, renderTabBar, updateArrows } from "./tabs";
+﻿import type { EditorGroup } from "./tabs";
+import { activateTab, renderTabBar, updateArrows, setActiveGroup } from "./tabs";
 
 const THRESHOLD = 5;
 const EDGE = 40;
 const TRANSITION = "transform 120ms";
 
-export function enableTabDrag(group: EditorGroup) {
+export function enableTabDrag(group: EditorGroup): () => void {
   const strip = group.tabBarEl;
   let pointerId: number | null = null;
   let startX = 0, startY = 0, lastX = 0, from = 0, to = 0;
@@ -46,6 +46,7 @@ export function enableTabDrag(group: EditorGroup) {
   }
 
   strip.addEventListener("pointerdown", (e) => {
+    setActiveGroup(group.id);
     if (e.button !== 0 || (e.target as HTMLElement).closest(".tab-close")) return;
     const tab = (e.target as HTMLElement).closest(".tab") as HTMLElement | null;
     if (!tab) return;
@@ -91,7 +92,14 @@ export function enableTabDrag(group: EditorGroup) {
 
   strip.addEventListener("pointerup", (e) => { if (e.pointerId === pointerId) cleanup(false); });
   strip.addEventListener("pointercancel", (e) => { if (e.pointerId === pointerId) cleanup(true); });
-  strip.addEventListener("click", (e) => {
+  const onClickCapture = (e: Event) => {
     if (suppressClick) { e.preventDefault(); e.stopImmediatePropagation(); suppressClick = false; }
-  }, true);
+  };
+  strip.addEventListener("click", onClickCapture, true);
+
+  return () => {
+    if (rafId) cancelAnimationFrame(rafId);
+    window.removeEventListener("keydown", onKey);
+    strip.removeEventListener("click", onClickCapture, true);
+  };
 }

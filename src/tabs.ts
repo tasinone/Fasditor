@@ -39,10 +39,6 @@ function isUnsupportedEncodingError(e: unknown): boolean {
   return String(e).includes("stream did not contain valid UTF-8");
 }
 
-function isUnsupportedEncodingText(path: string): boolean {
-  return /\.(tiff?|pdf|zip|gz|bz2|xz|7z|rar|tar|exe|dll|so|dylib|class|jar|war|wasm|avi|mkv|flac|bin|dat)$/i.test(path);
-}
-
 type MediaKind = "image" | "audio" | "video";
 
 function mediaKind(path: string): MediaKind | null {
@@ -563,15 +559,11 @@ export async function openFileInTab(path: string) {
       return;
     }
   }
-  if (isUnsupportedEncodingText(path)) {
-    await addTab(group, path, name, "", true);
-    return;
-  }
   try {
     const contents = await invoke<string>("read_file", { path });
     await addTab(group, path, name, contents);
   } catch (e) {
-    if (isUnsupportedEncodingError(e) || isUnsupportedEncodingText(path)) {
+    if (isUnsupportedEncodingError(e)) {
       await addTab(group, path, name, "", true);
       return;
     }

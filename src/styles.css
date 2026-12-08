@@ -265,7 +265,6 @@ body {
   padding: 0 12px;
   background-color: var(--panel);
   border-top: 1px solid var(--border);
-  border-bottom: none !important;
   z-index: 1500;
   user-select: none;
 }
@@ -294,11 +293,12 @@ body {
   border-color: var(--accent);
 }
 
-.prompt-msg {
-  color: var(--error);
-  font-size: var(--font-size-ui);
-  white-space: nowrap;
-  flex-shrink: 0;
+.search-panel {
+  position: static;
+  height: auto;
+  border-top: none !important;
+  border-bottom: 1px solid var(--border);
+  z-index: auto;
 }
 
 .search-count {
@@ -770,3 +770,4 @@ body {
 .status-item { font-size: 12px; color: var(--text-muted); background: transparent; border: none; padding: 0 4px; height: 20px; display: inline-flex; align-items: center; border-radius: 3px; }
 .status-item.clickable { cursor: pointer; }
 .status-item.clickable:hover { background-color: var(--hover); color: var(--text); }
+.status-msg { color: var(--error); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

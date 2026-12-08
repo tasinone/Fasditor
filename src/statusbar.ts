@@ -1,5 +1,5 @@
 import { activeGroup, markTabDirty } from "./tabs";
-import { stopLive } from "./live";
+import { openLiveUrl } from "./live";
 import { showPromptBar } from "./prompt-bar";
 import { LANG_NAMES, getLanguageFromPath } from "./lang";
 import { indentUnit } from "@codemirror/language";
@@ -7,6 +7,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 
 let left: HTMLElement;
+let msgEl: HTMLElement;
 let eol: HTMLElement;
 let indent: HTMLElement;
 let lang: HTMLElement;
@@ -57,6 +58,12 @@ export function refreshStatusbar() {
   update();
 }
 
+export function setStatusMessage(text: string) {
+  if (!msgEl) return;
+  const t = text ?? "";
+  if (msgEl.textContent !== t) msgEl.textContent = t;
+}
+
 function goToLine() {
   const g = group();
   if (!g) return;
@@ -95,12 +102,9 @@ export function initStatusbar() {
   left.className = "status-item clickable";
   left.addEventListener("click", goToLine);
   l.appendChild(left);
-  const live = document.createElement("button");
-  live.id = "status-live";
-  live.className = "status-item clickable";
-  live.style.display = "none";
-  live.addEventListener("click", () => void stopLive());
-  l.appendChild(live);
+  msgEl = document.createElement("span");
+  msgEl.className = "status-msg";
+  l.appendChild(msgEl);
 
   const r = document.createElement("div");
   r.className = "status-group";
@@ -117,6 +121,12 @@ export function initStatusbar() {
   indent.className = "status-item";
   lang = document.createElement("span");
   lang.className = "status-item";
+  const live = document.createElement("button");
+  live.id = "status-live";
+  live.className = "status-item clickable";
+  live.style.display = "none";
+  live.addEventListener("click", openLiveUrl);
+  r.appendChild(live);
   r.appendChild(eol);
   r.appendChild(indent);
   r.appendChild(lang);

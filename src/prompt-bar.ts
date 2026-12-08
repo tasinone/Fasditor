@@ -14,7 +14,8 @@ import {
   searchPanelOpen,
 } from "@codemirror/search";
 import { activeGroup } from "./tabs";
-import { moveDown, moveUp, matchCase, wholeWord, regexIcon, replace as replaceIcon, replaceAll as replaceAllIcon } from "./icons";
+import { setStatusMessage } from "./statusbar";
+import { moveDown, moveUp, matchCase, wholeWord, regexIcon, replace as replaceIcon, replaceAll as replaceAllIcon, xIcon } from "./icons";
 
 export const findNextCmd = findNext;
 export const findPreviousCmd = findPrevious;
@@ -55,12 +56,8 @@ export function showPromptBar(opts: PromptOptions) {
   input.className = "prompt-input";
   input.value = opts.value ?? "";
 
-  const msg = document.createElement("span");
-  msg.className = "prompt-msg";
-
   bar.appendChild(label);
   bar.appendChild(input);
-  bar.appendChild(msg);
   document.body.appendChild(bar);
 
   const start = opts.selectStart ?? 0;
@@ -78,7 +75,7 @@ export function showPromptBar(opts: PromptOptions) {
 
   const runValidate = async (): Promise<string | null> => {
     const err = (await opts.validate?.(input.value)) ?? null;
-    msg.textContent = err ?? "";
+    setStatusMessage(err ?? "");
     return err;
   };
   void runValidate();
@@ -86,6 +83,7 @@ export function showPromptBar(opts: PromptOptions) {
 
   const close = (refocus: boolean) => {
     bar.remove();
+    setStatusMessage("");
     document.removeEventListener("keydown", onKey);
     if (currentCleanup === cleanup) currentCleanup = null;
     if (refocus) input.blur();
@@ -112,6 +110,7 @@ export function showPromptBar(opts: PromptOptions) {
 
   const cleanup = () => {
     bar.remove();
+    setStatusMessage("");
     document.removeEventListener("keydown", onKey);
   };
   currentCleanup = cleanup;
@@ -208,9 +207,7 @@ function updateSearchCount(view: EditorView, refs: SearchPanelRefs) {
 
 export function createSearchPanel(view: EditorView): Panel {
   const dom = document.createElement("div");
-  dom.className = "prompt-bar";
-  dom.style.position = "";
-  dom.style.height = "auto";
+  dom.className = "prompt-bar search-panel";
 
   const find = document.createElement("input");
   find.className = "prompt-input";
@@ -265,7 +262,10 @@ export function createSearchPanel(view: EditorView): Panel {
     updateSearchCount(view, refs);
   });
 
-  dom.append(caseBtn, reBtn, wordBtn, find, count, prevBtn, nextBtn, repl, replaceBtn, replaceAllBtn);
+  const closeBtn = searchButton(xIcon, "close", () => closeSearchPanel(view));
+  closeBtn.setAttribute("title", "Close (Esc)");
+
+  dom.append(caseBtn, reBtn, wordBtn, find, count, prevBtn, nextBtn, repl, replaceBtn, replaceAllBtn, closeBtn);
 
   refs.repl = repl;
   refs.caseBtn = caseBtn;
@@ -313,7 +313,7 @@ export function createSearchPanel(view: EditorView): Panel {
 
   return {
     dom,
-    top: false,
+    top: true,
     mount() {
       find.focus();
       find.select();

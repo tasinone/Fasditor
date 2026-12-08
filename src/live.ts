@@ -84,6 +84,11 @@ export async function stopLive() {
   updateUi();
 }
 
+export function openLiveUrl() {
+  if (!running) return;
+  openUrl(`http://127.0.0.1:${port}/`).catch((e) => alert(`Failed to open browser: ${e}`));
+}
+
 export function reloadLive(savedPath: string) {
   if (!running) return;
   void invoke("live_server_reload", { savedPath }).catch(() => {});

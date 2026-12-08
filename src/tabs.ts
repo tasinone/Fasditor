@@ -34,6 +34,14 @@ import { notifyStatusbar, refreshStatusbar } from "./statusbar";
 function defaultLineEnding(): string {
   return navigator.userAgent.includes("Windows") ? "\r\n" : "\n";
 }
+
+function isUnsupportedEncodingError(e: unknown): boolean {
+  return String(e).includes("stream did not contain valid UTF-8");
+}
+
+function isUnsupportedEncodingText(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|gz|bz2|xz|7z|rar|tar|exe|dll|so|dylib|class|jar|war|wasm|mp3|mp4|mov|avi|mkv|wav|flac|ogg|bin|dat)$/i.test(path);
+}
 import { xIcon } from "./icons";
 import { enableTabDrag } from "./tab-drag";
 
@@ -46,6 +54,7 @@ export interface Tab {
   languageCompartment: Compartment;
   indentCompartment: Compartment;
   lineEnding: string;
+  unsupported: boolean;
 }
 
 export interface EditorGroup {
@@ -204,6 +213,7 @@ function createTabShell(path: string | null, name: string, doc: string): Tab {
     languageCompartment: new Compartment(),
     indentCompartment: new Compartment(),
     lineEnding: defaultLineEnding(),
+    unsupported: false,
   };
   tab.state = buildTabState(tab, doc);
   return tab;
@@ -287,6 +297,7 @@ export function activateTab(group: EditorGroup, tabId: string) {
   scrollActiveIntoView(group);
   updateWindowTitle();
   refreshStatusbar();
+  updateEmptyState(group);
 }
 
 function setTabLanguage(group: EditorGroup, tab: Tab, ext: Extension) {
@@ -298,18 +309,19 @@ function setTabLanguage(group: EditorGroup, tab: Tab, ext: Extension) {
   }
 }
 
-async function addTab(group: EditorGroup, path: string | null, name: string, doc: string): Promise<Tab> {
+async function addTab(group: EditorGroup, path: string | null, name: string, doc: string, unsupported = false): Promise<Tab> {
   const tab = createTabShell(path, name, doc);
+  tab.unsupported = unsupported;
   group.tabs.push(tab);
   renderTabBar(group);
   activateTab(group, tab.id);
   updateArrows(group);
   const lang = getLanguageFromPath(path);
-  if (lang) {
+  if (lang && !unsupported) {
     const ext = await loadLanguageExtension(lang);
     if (ext) setTabLanguage(group, tab, ext);
   }
-  if (path) applyIndent(tab, doc, group);
+  if (path && !unsupported) applyIndent(tab, doc, group);
   if (path) tab.lineEnding = doc.includes("\r\n") ? "\r\n" : "\n";
   return tab;
 }
@@ -352,9 +364,13 @@ export function renderTabBar(group: EditorGroup) {
 
 function updateEmptyState(group: EditorGroup) {
   const empty = group.tabs.length === 0;
-  if (group.editorEl) group.editorEl.style.display = empty ? "none" : "";
+  const activeTab = group.tabs.find((t) => t.id === group.activeTabId);
+  const unsupported = !!activeTab?.unsupported;
+  if (group.editorEl) group.editorEl.style.display = empty || unsupported ? "none" : "";
   const el = document.getElementById("empty-state");
   if (el) el.style.display = empty ? "flex" : "none";
+  const unsupportedEl = document.getElementById("unsupported-state");
+  if (unsupportedEl) unsupportedEl.style.display = unsupported ? "flex" : "none";
   const tabbar = document.getElementById("tabbar");
   if (tabbar) tabbar.style.display = empty ? "none" : "";
 
@@ -469,9 +485,21 @@ export async function openFileInTab(path: string) {
     activateTab(group, existing.id);
     return;
   }
-  const contents = await invoke<string>("read_file", { path });
   const name = path.split(/[\\/]/).pop()!;
-  await addTab(group, path, name, contents);
+  if (isUnsupportedEncodingText(path)) {
+    await addTab(group, path, name, "", true);
+    return;
+  }
+  try {
+    const contents = await invoke<string>("read_file", { path });
+    await addTab(group, path, name, contents);
+  } catch (e) {
+    if (isUnsupportedEncodingError(e) || isUnsupportedEncodingText(path)) {
+      await addTab(group, path, name, "", true);
+      return;
+    }
+    throw e;
+  }
 }
 
 export function newFile() {
@@ -489,6 +517,7 @@ export async function openFiles() {
 }
 
 async function writeTab(group: EditorGroup, tab: Tab, path: string) {
+  if (tab.unsupported) return;
   const state = tab.id === group.activeTabId ? group.view.state : tab.state;
   const doc = state.doc.sliceString(0, state.doc.length, tab.lineEnding);
   await invoke("write_file", { path, contents: doc });
@@ -502,7 +531,7 @@ export async function saveActive() {
   const group = activeGroup();
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
-  if (!tab) return;
+  if (!tab || tab.unsupported) return;
   if (!tab.path) {
     await saveAs();
     return;
@@ -518,7 +547,7 @@ export async function saveAs() {
   const group = activeGroup();
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
-  if (!tab) return;
+  if (!tab || tab.unsupported) return;
   const selected = await save({ filters: [{ name: "All Files", extensions: ["*"] }] });
   if (!selected) return;
   tab.path = selected;
@@ -542,7 +571,7 @@ export async function saveAll() {
   const group = activeGroup();
   if (!group) return;
   for (const tab of [...group.tabs]) {
-    if (!tab.dirty) continue;
+    if (!tab.dirty || tab.unsupported) continue;
     if (!tab.path) {
       activateTab(group, tab.id);
       await saveAs();
@@ -622,11 +651,12 @@ export async function revertActive() {
   const group = activeGroup();
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
-  if (!tab || !tab.path) return;
+  if (!tab || !tab.path || tab.unsupported) return;
   try {
     const contents = await invoke<string>("read_file", { path: tab.path });
     tab.lineEnding = contents.includes("\r\n") ? "\r\n" : "\n";
     tab.state = buildTabState(tab, contents);
+    tab.unsupported = false;
     tab.dirty = false;
     group.view.setState(tab.state);
     reapplyGlobals(group);
@@ -639,6 +669,11 @@ export async function revertActive() {
     }
     applyIndent(tab, contents, group);
   } catch (e) {
+    if (isUnsupportedEncodingError(e)) {
+      tab.unsupported = true;
+      updateEmptyState(group);
+      return;
+    }
     alert(`Failed to revert file: ${e}`);
   }
 }

@@ -650,7 +650,8 @@ body {
   min-width: 0;
 }
 
-#empty-state {
+#empty-state,
+#unsupported-state {
   flex: 1;
   display: none;
   flex-direction: column;
@@ -670,27 +671,12 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: 120px;
   font-size: 14px;
 }
 
 .empty-keys {
-  display: flex;
-  gap: 4px;
-}
-
-kbd {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 20px;
-  padding: 1px 6px;
-  background-color: var(--hover);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--text);
+  font-family: monospace;
 }
 
 .cm-editor {

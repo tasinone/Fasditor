@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use tauri::command;
 use tauri::Manager;
 
@@ -40,6 +41,71 @@ fn create_file(path: &str) -> Result<(), String> {
 #[command]
 fn path_exists(path: &str) -> bool {
     fs::metadata(path).is_ok()
+}
+
+fn themes_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let parent = base.parent().ok_or("Invalid app data directory")?;
+    Ok(parent.join("fasditor").join("themes"))
+}
+
+#[derive(serde::Serialize)]
+struct ThemeFile {
+    file_name: String,
+    contents: String,
+}
+
+#[command]
+fn ensure_themes_dir(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = themes_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[command]
+fn list_theme_files(app: tauri::AppHandle) -> Result<Vec<ThemeFile>, String> {
+    let dir = themes_dir(&app)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if !is_json {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if metadata.len() > 64 * 1024 {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
+
+    let mut out = Vec::new();
+    for path in paths {
+        if out.len() >= 100 {
+            break;
+        }
+        if let Ok(contents) = fs::read_to_string(&path) {
+            out.push(ThemeFile {
+                file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                contents,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[command]
@@ -229,6 +295,8 @@ pub fn run() {
             create_dir,
             create_file,
             path_exists,
+            ensure_themes_dir,
+            list_theme_files,
             rename_path,
             delete_to_trash,
             reveal_in_file_manager,

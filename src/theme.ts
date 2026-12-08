@@ -1,4 +1,5 @@
 import { EditorView } from "@codemirror/view";
+import { invoke } from "@tauri-apps/api/core";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
 import { Compartment, type Extension } from "@codemirror/state";
@@ -105,7 +106,36 @@ const builtins: ThemeData[] = [
 export const themes = builtins;
 export type ThemeName = string;
 
+export interface UserThemeEntry {
+  key: string;
+  fileName: string;
+  displayName: string;
+  data: ThemeData;
+}
+
+const USER_THEME_PREFIX = "user:";
+let userThemes: UserThemeEntry[] = [];
+let userThemesPromise: Promise<{ entries: UserThemeEntry[]; notices: string[] }> | null = null;
+
+export function userThemeKey(fileName: string): string {
+  return `${USER_THEME_PREFIX}${fileName}`;
+}
+
+export function getUserThemes(): UserThemeEntry[] {
+  return [...userThemes];
+}
+
+function findUserThemeEntry(name: ThemeName): UserThemeEntry | undefined {
+  if (name.startsWith(USER_THEME_PREFIX)) {
+    const fileName = name.slice(USER_THEME_PREFIX.length);
+    return userThemes.find((e) => e.fileName === fileName);
+  }
+  return userThemes.find((e) => e.data.name === name || e.displayName === name);
+}
+
 export function getThemeData(name: ThemeName): ThemeData {
+  const user = findUserThemeEntry(name);
+  if (user) return user.data;
   return builtins.find((x) => x.name === name) ?? builtins[0];
 }
 
@@ -199,27 +229,152 @@ export function getTheme(name: ThemeName): Extension {
   return ext;
 }
 
-export function getInitialTheme(): ThemeName {
-  const stored = localStorage.getItem("theme");
-  if (stored && builtins.some((b) => b.name === stored)) return stored;
+function osDefaultTheme(): ThemeName {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? builtins[0].name : builtins[1].name;
 }
 
+function themeKeyExists(key: string): boolean {
+  if (key.startsWith(USER_THEME_PREFIX)) return !!findUserThemeEntry(key);
+  return builtins.some((b) => b.name === key) || !!findUserThemeEntry(key);
+}
+
+export function getInitialTheme(): ThemeName {
+  const file = localStorage.getItem("themeFile");
+  if (file) return userThemeKey(file);
+  const stored = localStorage.getItem("theme");
+  if (stored && builtins.some((b) => b.name === stored)) return stored;
+  return osDefaultTheme();
+}
+
 export function setThemeName(name: ThemeName) {
-  localStorage.setItem("theme", name);
-  const type = getThemeType(name);
-  if (type === "dark") localStorage.setItem("themeDark", name);
-  else localStorage.setItem("themeLight", name);
+  const entry = findUserThemeEntry(name);
+  const key = entry ? entry.key : name;
+  const data = entry ? entry.data : getThemeData(key);
+  localStorage.setItem("theme", data.name);
+  if (entry) localStorage.setItem("themeFile", entry.fileName);
+  else localStorage.removeItem("themeFile");
+  if (data.type === "dark") localStorage.setItem("themeDark", key);
+  else localStorage.setItem("themeLight", key);
 }
 
 export function toggleThemeName(current: ThemeName): ThemeName {
   const type = getThemeType(current);
   if (type === "dark") {
     const last = localStorage.getItem("themeLight");
-    return last && builtins.some((b) => b.name === last) ? last : builtins[1].name;
+    return last && themeKeyExists(last) ? last : builtins[1].name;
   }
   const last = localStorage.getItem("themeDark");
-  return last && builtins.some((b) => b.name === last) ? last : builtins[0].name;
+  return last && themeKeyExists(last) ? last : builtins[0].name;
+}
+
+export async function resolveToggleTheme(current: ThemeName): Promise<ThemeName> {
+  const type = getThemeType(current);
+  const oppositeKey = localStorage.getItem(type === "dark" ? "themeLight" : "themeDark");
+  if (oppositeKey?.startsWith(USER_THEME_PREFIX) && !findUserThemeEntry(oppositeKey)) {
+    await loadUserThemes();
+  }
+  return toggleThemeName(current);
+}
+
+interface ThemeFilePayload {
+  file_name: string;
+  contents: string;
+}
+
+export async function loadUserThemes(): Promise<{ entries: UserThemeEntry[]; notices: string[] }> {
+  if (userThemesPromise) return userThemesPromise;
+  userThemesPromise = (async () => {
+    const notices: string[] = [];
+    try {
+      await invoke("ensure_themes_dir");
+      const files = await invoke<ThemeFilePayload[]>("list_theme_files");
+      const parsed: { data: ThemeData; fileName: string }[] = [];
+
+      for (const file of files) {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(file.contents) as unknown;
+        } catch (e) {
+          const notice = `Theme ${file.file_name}: ${e instanceof Error ? e.message : String(e)}`;
+          console.warn(notice);
+          notices.push(notice);
+          continue;
+        }
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          const notice = `Theme ${file.file_name}: invalid type`;
+          console.warn(notice);
+          notices.push(notice);
+          continue;
+        }
+        const rec = raw as Record<string, unknown>;
+        if (rec.type !== "dark" && rec.type !== "light") {
+          const notice = `Theme ${file.file_name}: invalid type`;
+          console.warn(notice);
+          notices.push(notice);
+          continue;
+        }
+        if (typeof rec.name !== "string" || !rec.name.trim()) {
+          const notice = `Theme ${file.file_name}: invalid name`;
+          console.warn(notice);
+          notices.push(notice);
+          continue;
+        }
+        const { theme, warnings } = validateTheme(raw);
+        for (const warning of warnings) {
+          const notice = `Theme ${file.file_name}: ${warning}`;
+          console.warn(notice);
+          notices.push(notice);
+        }
+        parsed.push({ data: theme, fileName: file.file_name });
+      }
+
+      parsed.sort((a, b) => a.data.name.localeCompare(b.data.name) || a.fileName.localeCompare(b.fileName));
+      const counts = new Map<string, number>(builtins.map((b) => [b.name, 1]));
+      userThemes = parsed.map(({ data, fileName }) => {
+        const count = (counts.get(data.name) ?? 0) + 1;
+        counts.set(data.name, count);
+        return {
+          key: userThemeKey(fileName),
+          fileName,
+          data,
+          displayName: count === 1 ? data.name : `${data.name} (${count})`,
+        };
+      });
+
+      for (const key of [...themeCache.keys()]) {
+        if (key.startsWith(USER_THEME_PREFIX)) themeCache.delete(key);
+      }
+      return { entries: userThemes, notices };
+    } catch (e) {
+      const notice = `Failed to load user themes: ${String(e)}`;
+      console.warn(notice);
+      return { entries: userThemes, notices: [notice] };
+    } finally {
+      userThemesPromise = null;
+    }
+  })();
+  return userThemesPromise;
+}
+
+export async function initSavedUserTheme(): Promise<{ theme: ThemeName; notice: string | null }> {
+  const file = localStorage.getItem("themeFile");
+  if (!file) return { theme: getInitialTheme(), notice: null };
+  const { entries, notices } = await loadUserThemes();
+  if (entries.some((e) => e.fileName === file)) {
+    return { theme: userThemeKey(file), notice: notices[0] ?? null };
+  }
+  const fallback = osDefaultTheme();
+  setThemeName(fallback);
+  const invalid = notices.find((n) => n.startsWith(`Theme ${file}:`));
+  return {
+    theme: fallback,
+    notice: invalid ? `${invalid} — using ${fallback}` : `Theme ${file} not found — using ${fallback}`,
+  };
+}
+
+export async function openThemesFolder(): Promise<void> {
+  const dir = await invoke<string>("ensure_themes_dir");
+  await invoke("reveal_in_file_manager", { path: dir, select: false });
 }
 
 export function applyThemeVars(name: ThemeName) {

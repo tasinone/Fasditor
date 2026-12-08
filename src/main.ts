@@ -22,13 +22,13 @@ import {
   renameTabPaths,
   detachTabsUnder,
 } from "./tabs";
-import { applyThemeVars, toggleThemeName, type ThemeName } from "./theme";
+import { applyThemeVars, resolveToggleTheme, initSavedUserTheme, type ThemeName } from "./theme";
 import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
 import { initTitlebar } from "./titlebar";
 import { showPromptBar, isValidName } from "./prompt-bar";
 import { showContextMenu, type MenuItem } from "./menus";
 import { initZoom } from "./zoom";
-import { initStatusbar } from "./statusbar";
+import { initStatusbar, setStatusMessage } from "./statusbar";
 import { initLive, toggleLive, reloadLive } from "./live";
 
 import "./fonts.css";
@@ -529,7 +529,16 @@ export async function openTerminalHere() {
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
+window.addEventListener("DOMContentLoaded", async () => {
+  let startupNotice: string | null = null;
+  try {
+    const init = await initSavedUserTheme();
+    settings.theme = init.theme;
+    startupNotice = init.notice;
+  } catch {
+    startupNotice = null;
+  }
+
   sidebarEl = document.getElementById("sidebar")!;
   treeEl = document.getElementById("tree")!;
   sidebarTitleEl = document.getElementById("sidebar-title")!;
@@ -605,15 +614,18 @@ window.addEventListener("DOMContentLoaded", () => {
   initTitlebar();
   initZoom();
   initStatusbar();
+  if (startupNotice) setStatusMessage(startupNotice);
   initLive();
   setSidebarVisible(false);
 
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "t") {
       e.preventDefault();
-      const next = toggleThemeName(settings.theme);
-      setThemeSetting(next);
-      applyThemeColors(next);
+      void (async () => {
+        const next = await resolveToggleTheme(settings.theme);
+        setThemeSetting(next);
+        applyThemeColors(next);
+      })();
     }
   });
 

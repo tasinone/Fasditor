@@ -1,5 +1,6 @@
 import { activeGroup, settings, nextTab } from "./tabs";
-import { themes } from "./theme";
+import { themes, getUserThemes, loadUserThemes, openThemesFolder } from "./theme";
+import { setStatusMessage } from "./statusbar";
 import { actions } from "./actions";
 import { check, chevronRight } from "./icons";
 
@@ -10,7 +11,7 @@ export interface MenuItem {
   enabled?: () => boolean;
   checked?: () => boolean;
   type?: "checkbox" | "radio";
-  submenu?: MenuItem[];
+  submenu?: MenuItem[] | (() => MenuItem[] | Promise<MenuItem[]>);
   separator?: boolean;
   handledByEditor?: boolean;
 }
@@ -24,6 +25,30 @@ const isUntitled = () => {
   const t = g?.tabs.find((x) => x.id === g.activeTabId);
   return !t || !t.path;
 };
+
+function appearanceItems(): MenuItem[] {
+  return [
+    ...themes.map((th) => ({
+      label: th.name,
+      type: "radio" as const,
+      checked: () => settings.theme === th.name,
+      action: () => actions.setTheme(th.name),
+    })),
+    ...getUserThemes().map((entry) => ({
+      label: entry.displayName,
+      type: "radio" as const,
+      checked: () => settings.theme === entry.key,
+      action: () => actions.setTheme(entry.key),
+    })),
+    { separator: true },
+    {
+      label: "Open Themes Folder",
+      action: () => {
+        void openThemesFolder().catch((e) => setStatusMessage(`Failed to open themes folder: ${String(e)}`));
+      },
+    },
+  ];
+}
 
 export const menus: Menu[] = [
   {
@@ -83,12 +108,13 @@ export const menus: Menu[] = [
     items: [
       {
         label: "Appearance",
-        submenu: themes.map((th) => ({
-          label: th.name,
-          type: "radio" as const,
-          checked: () => settings.theme === th.name,
-          action: () => actions.setTheme(th.name),
-        })),
+        submenu: async () => {
+          const { notices } = await loadUserThemes();
+          if (notices.length > 0) {
+            setStatusMessage(notices.length > 1 ? `${notices[0]} (+${notices.length - 1} more)` : notices[0]);
+          }
+          return appearanceItems();
+        },
       },
       {
         label: "Word Wrap",
@@ -118,12 +144,14 @@ export const menus: Menu[] = [
 let openButton: HTMLElement | null = null;
 let dropdown: HTMLElement | null = null;
 let subStack: HTMLElement[] = [];
+let submenuToken = 0;
 
 function focusEditor() {
   activeGroup()?.view.focus();
 }
 
 function closeMenus() {
+  submenuToken++;
   dropdown?.remove();
   dropdown = null;
   subStack.forEach((s) => s.remove());
@@ -173,17 +201,35 @@ function buildDropdown(items: MenuItem[], depth: number): HTMLElement {
       arrow.className = "menu-arrow";
       arrow.innerHTML = chevronRight;
       row.appendChild(arrow);
-      const openSub = () => {
+      const openSub = async () => {
         if (isDisabled(item)) return;
         while (subStack.length > depth) subStack.pop()!.remove();
-        const sub = buildDropdown(item.submenu!, depth + 1);
+        const token = ++submenuToken;
+        const produced = typeof item.submenu === "function" ? item.submenu() : item.submenu!;
+        if (produced instanceof Promise) {
+          const sub = buildDropdown([], depth + 1);
+          document.body.appendChild(sub);
+          const r = row.getBoundingClientRect();
+          sub.style.left = `${r.right}px`;
+          sub.style.top = `${r.top}px`;
+          subStack.push(sub);
+          const items = await produced;
+          if (token !== submenuToken || !document.body.contains(sub)) return;
+          const fresh = buildDropdown(items, depth + 1);
+          sub.replaceChildren(...Array.from(fresh.childNodes));
+          const rr = row.getBoundingClientRect();
+          sub.style.left = `${rr.right}px`;
+          sub.style.top = `${rr.top}px`;
+          return;
+        }
+        const sub = buildDropdown(produced, depth + 1);
         document.body.appendChild(sub);
         const r = row.getBoundingClientRect();
         sub.style.left = `${r.right}px`;
         sub.style.top = `${r.top}px`;
         subStack.push(sub);
       };
-      row.addEventListener("mouseenter", openSub);
+      row.addEventListener("mouseenter", () => void openSub());
     } else {
       row.addEventListener("mouseenter", () => {
         while (subStack.length > depth) subStack.pop()!.remove();

@@ -661,6 +661,30 @@ body {
   user-select: none;
 }
 
+#media-state {
+  flex: 1;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  background-color: var(--editor);
+  user-select: none;
+}
+
+#media-state img,
+#media-state video {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+#media-state img {
+  object-fit: contain;
+}
+
+#media-state audio {
+  width: min(480px, 90%);
+}
+
 .empty-shortcuts {
   display: flex;
   flex-direction: column;

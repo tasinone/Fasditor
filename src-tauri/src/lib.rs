@@ -10,6 +10,13 @@ fn read_file(path: &str) -> Result<String, String> {
 }
 
 #[command]
+fn read_file_bytes(path: &str) -> Result<String, String> {
+    use base64::{engine::general_purpose, Engine as _};
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    Ok(general_purpose::STANDARD.encode(bytes))
+}
+
+#[command]
 fn write_file(path: &str, contents: &str) -> Result<(), String> {
     fs::write(path, contents).map_err(|e| e.to_string())
 }
@@ -217,6 +224,7 @@ pub fn run() {
         .manage(live::LiveState::new(None))
         .invoke_handler(tauri::generate_handler![
             read_file,
+            read_file_bytes,
             write_file,
             create_dir,
             create_file,

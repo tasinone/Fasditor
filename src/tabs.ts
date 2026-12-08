@@ -40,7 +40,46 @@ function isUnsupportedEncodingError(e: unknown): boolean {
 }
 
 function isUnsupportedEncodingText(path: string): boolean {
-  return /\.(png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|gz|bz2|xz|7z|rar|tar|exe|dll|so|dylib|class|jar|war|wasm|mp3|mp4|mov|avi|mkv|wav|flac|ogg|bin|dat)$/i.test(path);
+  return /\.(tiff?|pdf|zip|gz|bz2|xz|7z|rar|tar|exe|dll|so|dylib|class|jar|war|wasm|avi|mkv|flac|bin|dat)$/i.test(path);
+}
+
+type MediaKind = "image" | "audio" | "video";
+
+function mediaKind(path: string): MediaKind | null {
+  const ext = path.split(".").pop()!.toLowerCase();
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "svg"].includes(ext)) return "image";
+  if (["mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus"].includes(ext)) return "audio";
+  if (["mp4", "webm", "ogv", "mov", "m4v"].includes(ext)) return "video";
+  return null;
+}
+
+function mediaMime(path: string): string {
+  const ext = path.split(".").pop()!.toLowerCase();
+  switch (ext) {
+    case "png": return "image/png";
+    case "jpg":
+    case "jpeg": return "image/jpeg";
+    case "gif": return "image/gif";
+    case "webp": return "image/webp";
+    case "bmp": return "image/bmp";
+    case "ico": return "image/x-icon";
+    case "avif": return "image/avif";
+    case "svg": return "image/svg+xml";
+    case "mp3": return "audio/mpeg";
+    case "wav": return "audio/wav";
+    case "ogg":
+    case "oga": return "audio/ogg";
+    case "ogv": return "video/ogg";
+    case "flac": return "audio/flac";
+    case "m4a": return "audio/mp4";
+    case "aac": return "audio/aac";
+    case "opus": return "audio/opus";
+    case "mp4":
+    case "m4v": return "video/mp4";
+    case "webm": return "video/webm";
+    case "mov": return "video/quicktime";
+    default: return "application/octet-stream";
+  }
 }
 import { xIcon } from "./icons";
 import { enableTabDrag } from "./tab-drag";
@@ -55,6 +94,7 @@ export interface Tab {
   indentCompartment: Compartment;
   lineEnding: string;
   unsupported: boolean;
+  media: { kind: "image" | "audio" | "video"; src: string } | null;
 }
 
 export interface EditorGroup {
@@ -214,6 +254,7 @@ function createTabShell(path: string | null, name: string, doc: string): Tab {
     indentCompartment: new Compartment(),
     lineEnding: defaultLineEnding(),
     unsupported: false,
+    media: null,
   };
   tab.state = buildTabState(tab, doc);
   return tab;
@@ -309,19 +350,20 @@ function setTabLanguage(group: EditorGroup, tab: Tab, ext: Extension) {
   }
 }
 
-async function addTab(group: EditorGroup, path: string | null, name: string, doc: string, unsupported = false): Promise<Tab> {
+async function addTab(group: EditorGroup, path: string | null, name: string, doc: string, unsupported = false, media: { kind: MediaKind; src: string } | null = null): Promise<Tab> {
   const tab = createTabShell(path, name, doc);
   tab.unsupported = unsupported;
+  tab.media = media;
   group.tabs.push(tab);
   renderTabBar(group);
   activateTab(group, tab.id);
   updateArrows(group);
   const lang = getLanguageFromPath(path);
-  if (lang && !unsupported) {
+  if (lang && !unsupported && !media) {
     const ext = await loadLanguageExtension(lang);
     if (ext) setTabLanguage(group, tab, ext);
   }
-  if (path && !unsupported) applyIndent(tab, doc, group);
+  if (path && !unsupported && !media) applyIndent(tab, doc, group);
   if (path) tab.lineEnding = doc.includes("\r\n") ? "\r\n" : "\n";
   return tab;
 }
@@ -366,11 +408,34 @@ function updateEmptyState(group: EditorGroup) {
   const empty = group.tabs.length === 0;
   const activeTab = group.tabs.find((t) => t.id === group.activeTabId);
   const unsupported = !!activeTab?.unsupported;
-  if (group.editorEl) group.editorEl.style.display = empty || unsupported ? "none" : "";
+  const media = activeTab?.media ?? null;
+  if (group.editorEl) group.editorEl.style.display = empty || unsupported || media ? "none" : "";
   const el = document.getElementById("empty-state");
   if (el) el.style.display = empty ? "flex" : "none";
   const unsupportedEl = document.getElementById("unsupported-state");
   if (unsupportedEl) unsupportedEl.style.display = unsupported ? "flex" : "none";
+  const mediaEl = document.getElementById("media-state");
+  if (mediaEl) {
+    mediaEl.style.display = media ? "flex" : "none";
+    if (media) {
+      const targets: Record<MediaKind, string> = { image: "img", audio: "audio", video: "video" };
+      for (const kind of ["image", "audio", "video"] as MediaKind[]) {
+        const node = mediaEl.querySelector(targets[kind]) as HTMLMediaElement | null;
+        if (!node) continue;
+        if (kind === media.kind) {
+          node.style.display = "";
+          if (node.getAttribute("src") !== media.src) node.setAttribute("src", media.src);
+        } else {
+          try { node.pause(); } catch { /* noop */ }
+          node.style.display = "none";
+        }
+      }
+    } else {
+      mediaEl.querySelectorAll("video, audio").forEach((n) => {
+        try { (n as HTMLMediaElement).pause(); } catch { /* noop */ }
+      });
+    }
+  }
   const tabbar = document.getElementById("tabbar");
   if (tabbar) tabbar.style.display = empty ? "none" : "";
 
@@ -486,6 +551,18 @@ export async function openFileInTab(path: string) {
     return;
   }
   const name = path.split(/[\\/]/).pop()!;
+  const kind = mediaKind(path);
+  if (kind) {
+    try {
+      const b64 = await invoke<string>("read_file_bytes", { path });
+      const src = `data:${mediaMime(path)};base64,${b64}`;
+      await addTab(group, path, name, "", false, { kind, src });
+      return;
+    } catch {
+      await addTab(group, path, name, "", true);
+      return;
+    }
+  }
   if (isUnsupportedEncodingText(path)) {
     await addTab(group, path, name, "", true);
     return;
@@ -517,7 +594,7 @@ export async function openFiles() {
 }
 
 async function writeTab(group: EditorGroup, tab: Tab, path: string) {
-  if (tab.unsupported) return;
+  if (tab.unsupported || tab.media) return;
   const state = tab.id === group.activeTabId ? group.view.state : tab.state;
   const doc = state.doc.sliceString(0, state.doc.length, tab.lineEnding);
   await invoke("write_file", { path, contents: doc });
@@ -531,7 +608,7 @@ export async function saveActive() {
   const group = activeGroup();
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
-  if (!tab || tab.unsupported) return;
+  if (!tab || tab.unsupported || tab.media) return;
   if (!tab.path) {
     await saveAs();
     return;
@@ -547,7 +624,7 @@ export async function saveAs() {
   const group = activeGroup();
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
-  if (!tab || tab.unsupported) return;
+  if (!tab || tab.unsupported || tab.media) return;
   const selected = await save({ filters: [{ name: "All Files", extensions: ["*"] }] });
   if (!selected) return;
   tab.path = selected;
@@ -571,7 +648,7 @@ export async function saveAll() {
   const group = activeGroup();
   if (!group) return;
   for (const tab of [...group.tabs]) {
-    if (!tab.dirty || tab.unsupported) continue;
+    if (!tab.dirty || tab.unsupported || tab.media) continue;
     if (!tab.path) {
       activateTab(group, tab.id);
       await saveAs();
@@ -651,7 +728,7 @@ export async function revertActive() {
   const group = activeGroup();
   if (!group) return;
   const tab = group.tabs.find((t) => t.id === group.activeTabId);
-  if (!tab || !tab.path || tab.unsupported) return;
+  if (!tab || !tab.path || tab.unsupported || tab.media) return;
   try {
     const contents = await invoke<string>("read_file", { path: tab.path });
     tab.lineEnding = contents.includes("\r\n") ? "\r\n" : "\n";

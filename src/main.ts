@@ -4,6 +4,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   activeGroup,
   createGroup,
+  getGroupCount,
+  MAX_EDITOR_GROUPS,
   settings,
   openFileInTab,
   newFile,
@@ -21,9 +23,10 @@ import {
   setSavedHook,
   renameTabPaths,
   detachTabsUnder,
+  type EditorGroup,
 } from "./tabs";
 import { applyThemeVars, resolveToggleTheme, initSavedUserTheme, type ThemeName } from "./theme";
-import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
+import { chevronRight, chevronDown, tabLeft, tabRight, play, squareTerminal, columns2, filePlusCorner, folderPlusCorner, copyMinus } from "./icons";
 import { initTitlebar } from "./titlebar";
 import { showPromptBar, isValidName } from "./prompt-bar";
 import { showContextMenu, type MenuItem } from "./menus";
@@ -529,6 +532,105 @@ export async function openTerminalHere() {
   }
 }
 
+function createPane(insertAfter?: HTMLElement | null): EditorGroup | null {
+  if (getGroupCount() >= MAX_EDITOR_GROUPS) return null;
+  const panesEl = document.getElementById("panes")!;
+
+  const pane = document.createElement("section");
+  pane.className = "pane";
+
+  const tabbar = document.createElement("div");
+  tabbar.className = "tabbar";
+
+  const left = document.createElement("button");
+  left.className = "tab-arrow";
+  left.setAttribute("aria-label", "Scroll tabs left");
+  left.innerHTML = tabLeft;
+
+  const right = document.createElement("button");
+  right.className = "tab-arrow";
+  right.setAttribute("aria-label", "Scroll tabs right");
+  right.innerHTML = tabRight;
+
+  const strip = document.createElement("div");
+  strip.className = "tab-strip";
+
+  const actions = document.createElement("div");
+  actions.className = "tab-actions";
+
+  const playBtn = document.createElement("button");
+  playBtn.className = "icon-btn";
+  playBtn.dataset.livePlay = "";
+  playBtn.setAttribute("aria-label", "Live server");
+  playBtn.title = "Live server";
+  playBtn.innerHTML = play;
+  playBtn.addEventListener("click", () => void toggleLive());
+
+  const terminalBtn = document.createElement("button");
+  terminalBtn.className = "icon-btn";
+  terminalBtn.setAttribute("aria-label", "Terminal");
+  terminalBtn.title = "Terminal";
+  terminalBtn.innerHTML = squareTerminal;
+  terminalBtn.addEventListener("click", () => void openTerminalHere());
+
+  const splitBtn = document.createElement("button");
+  splitBtn.className = "icon-btn";
+  splitBtn.setAttribute("aria-label", "Split Editor Right");
+  splitBtn.title = "Split Editor Right";
+  splitBtn.innerHTML = columns2;
+  let createdGroup: EditorGroup | null = null;
+  splitBtn.addEventListener("click", () => splitEditor(createdGroup));
+
+  actions.append(playBtn, terminalBtn, splitBtn);
+  tabbar.append(left, right, strip, actions);
+
+  const editor = document.createElement("div");
+  editor.className = "editor";
+
+  const empty = document.createElement("div");
+  empty.className = "empty-state";
+  empty.innerHTML = `<div class="empty-shortcuts">
+    <div><span>New File</span><span class="empty-keys">Ctrl + N</span></div>
+    <div><span>Open File</span><span class="empty-keys">Ctrl + O</span></div>
+    <div><span>Open Folder</span><span class="empty-keys">Ctrl +Shift + O</span></div>
+  </div>`;
+
+  const unsupported = document.createElement("div");
+  unsupported.className = "unsupported-state";
+  unsupported.innerHTML = "<span>Unsupported file type</span>";
+
+  const media = document.createElement("div");
+  media.className = "media-state";
+  media.innerHTML = `<img alt="" /><audio controls preload="metadata"></audio><video controls preload="metadata"></video>`;
+
+  pane.append(tabbar, editor, empty, unsupported, media);
+  if (insertAfter && insertAfter.parentElement === panesEl) insertAfter.after(pane);
+  else panesEl.appendChild(pane);
+
+  createdGroup = createGroup({
+    editorEl: editor,
+    stripEl: strip,
+    leftEl: left,
+    rightEl: right,
+    tabbarEl: tabbar,
+    emptyEl: empty,
+    unsupportedEl: unsupported,
+    mediaEl: media,
+    paneEl: pane,
+    splitEl: splitBtn,
+  });
+  initLive();
+  return createdGroup;
+}
+
+function splitEditor(source?: EditorGroup | null) {
+  if (getGroupCount() >= MAX_EDITOR_GROUPS) return;
+  const group = createPane(source?.paneEl ?? null);
+  if (!group) return;
+  newFile();
+  group.view.focus();
+}
+
 window.addEventListener("DOMContentLoaded", async () => {
   let startupNotice: string | null = null;
   try {
@@ -585,24 +687,9 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   applyThemeColors(settings.theme);
 
-  const editorEl = document.getElementById("editor")!;
-  const stripEl = document.getElementById("tab-strip")!;
-  const leftEl = document.getElementById("tab-left")!;
-  const rightEl = document.getElementById("tab-right")!;
-  leftEl.innerHTML = tabLeft;
-  rightEl.innerHTML = tabRight;
-  const playEl = document.getElementById("tab-play")!;
-  playEl.innerHTML = play;
-  playEl.title = "Live server";
-  playEl.addEventListener("click", () => void toggleLive());
-  const termEl = document.getElementById("tab-terminal")!;
-  termEl.innerHTML = squareTerminal;
-  termEl.title = "Terminal";
-  createGroup(editorEl, stripEl, leftEl, rightEl);
+  createPane();
   newFile();
   setSavedHook((p) => reloadLive(p));
-
-  termEl.addEventListener("click", () => void openTerminalHere());
 
   document.getElementById("sb-newfile")!.innerHTML = filePlusCorner;
   document.getElementById("sb-newfolder")!.innerHTML = folderPlusCorner;

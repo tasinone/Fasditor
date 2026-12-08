@@ -23,8 +23,7 @@ function liveRoot(): string | null {
 }
 
 function updateUi() {
-  const playBtn = document.getElementById("tab-play");
-  if (playBtn) {
+  for (const playBtn of document.querySelectorAll<HTMLButtonElement>("[data-live-play]")) {
     playBtn.innerHTML = running ? square : play;
     playBtn.style.color = running ? "var(--accent)" : "";
     playBtn.title = running

@@ -102,7 +102,29 @@ export interface EditorGroup {
   editorEl: HTMLElement;
   leftArrowEl: HTMLElement;
   rightArrowEl: HTMLElement;
+  tabbarEl: HTMLElement;
+  emptyEl: HTMLElement;
+  unsupportedEl: HTMLElement;
+  mediaEl: HTMLElement;
+  paneEl: HTMLElement;
+  splitEl?: HTMLButtonElement;
+  resizeObserver?: ResizeObserver;
 }
+
+export interface PaneElements {
+  editorEl: HTMLElement;
+  stripEl: HTMLElement;
+  leftEl: HTMLElement;
+  rightEl: HTMLElement;
+  tabbarEl: HTMLElement;
+  emptyEl: HTMLElement;
+  unsupportedEl: HTMLElement;
+  mediaEl: HTMLElement;
+  paneEl: HTMLElement;
+  splitEl?: HTMLButtonElement;
+}
+
+export const MAX_EDITOR_GROUPS = 3;
 
 export interface Settings {
   theme: ThemeName;
@@ -179,6 +201,63 @@ let tabCounter = 0;
 
 export function activeGroup(): EditorGroup | null {
   return groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
+}
+
+export function getGroupCount(): number {
+  return groups.length;
+}
+
+function updatePaneActiveClasses() {
+  for (const g of groups) g.paneEl.classList.toggle("active-pane", g.id === activeGroupId);
+}
+
+export function updateSplitButtons() {
+  const disabled = groups.length >= MAX_EDITOR_GROUPS;
+  for (const g of groups) {
+    if (!g.splitEl) continue;
+    g.splitEl.disabled = disabled;
+    g.splitEl.title = disabled ? "Maximum 3 columns" : "Split Editor Right";
+  }
+}
+
+export function setActiveGroup(group: EditorGroup) {
+  if (!groups.includes(group)) return;
+  if (activeGroupId === group.id) {
+    updatePaneActiveClasses();
+    return;
+  }
+  const current = groups.find((g) => g.id === activeGroupId);
+  if (current) {
+    const tab = current.tabs.find((t) => t.id === current.activeTabId);
+    if (tab) tab.state = current.view.state;
+  }
+  activeGroupId = group.id;
+  updatePaneActiveClasses();
+  updateWindowTitle();
+  refreshStatusbar();
+  updateEmptyState(group);
+}
+
+function removeGroup(group: EditorGroup) {
+  const idx = groups.indexOf(group);
+  if (idx < 0) return;
+  const wasActive = activeGroupId === group.id;
+  groups.splice(idx, 1);
+  group.resizeObserver?.disconnect();
+  group.view.destroy();
+  group.paneEl.remove();
+  if (wasActive) {
+    const next = groups[Math.min(idx, groups.length - 1)];
+    activeGroupId = next?.id ?? null;
+  }
+  updatePaneActiveClasses();
+  updateSplitButtons();
+  if (wasActive) {
+    const next = activeGroup();
+    if (next?.activeTabId) activateTab(next, next.activeTabId);
+    updateWindowTitle();
+    refreshStatusbar();
+  }
 }
 
 let baseExtCache: Extension[] | null = null;
@@ -323,6 +402,7 @@ function updateTabBarActive(group: EditorGroup) {
 }
 
 export function activateTab(group: EditorGroup, tabId: string) {
+  setActiveGroup(group);
   const current = group.tabs.find((t) => t.id === group.activeTabId);
   if (current) current.state = group.view.state;
   group.activeTabId = tabId;
@@ -406,11 +486,9 @@ function updateEmptyState(group: EditorGroup) {
   const unsupported = !!activeTab?.unsupported;
   const media = activeTab?.media ?? null;
   if (group.editorEl) group.editorEl.style.display = empty || unsupported || media ? "none" : "";
-  const el = document.getElementById("empty-state");
-  if (el) el.style.display = empty ? "flex" : "none";
-  const unsupportedEl = document.getElementById("unsupported-state");
-  if (unsupportedEl) unsupportedEl.style.display = unsupported ? "flex" : "none";
-  const mediaEl = document.getElementById("media-state");
+  if (group.emptyEl) group.emptyEl.style.display = empty ? "flex" : "none";
+  if (group.unsupportedEl) group.unsupportedEl.style.display = unsupported ? "flex" : "none";
+  const mediaEl = group.mediaEl;
   if (mediaEl) {
     mediaEl.style.display = media ? "flex" : "none";
     if (media) {
@@ -432,8 +510,7 @@ function updateEmptyState(group: EditorGroup) {
       });
     }
   }
-  const tabbar = document.getElementById("tabbar");
-  if (tabbar) tabbar.style.display = empty ? "none" : "";
+  if (group.tabbarEl) group.tabbarEl.style.display = empty ? "none" : "";
 
   const tree = document.getElementById("tree");
   const sidebarEmpty = document.getElementById("sidebar-empty");
@@ -453,12 +530,8 @@ export function updateArrows(group: EditorGroup) {
   }
 }
 
-export function createGroup(
-  editorEl: HTMLElement,
-  stripEl: HTMLElement,
-  leftEl: HTMLElement,
-  rightEl: HTMLElement,
-): EditorGroup {
+export function createGroup(els: PaneElements): EditorGroup {
+  const { editorEl, stripEl, leftEl, rightEl } = els;
   const group: EditorGroup = {
     id: `group-${++groupCounter}`,
     tabs: [],
@@ -468,6 +541,12 @@ export function createGroup(
     editorEl,
     leftArrowEl: leftEl,
     rightArrowEl: rightEl,
+    tabbarEl: els.tabbarEl,
+    emptyEl: els.emptyEl,
+    unsupportedEl: els.unsupportedEl,
+    mediaEl: els.mediaEl,
+    paneEl: els.paneEl,
+    splitEl: els.splitEl,
   };
   group.view = new EditorView({
     state: EditorState.create({
@@ -481,8 +560,14 @@ export function createGroup(
   });
   groups.push(group);
   activeGroupId = group.id;
+  updatePaneActiveClasses();
+  updateSplitButtons();
+
+  els.paneEl.addEventListener("pointerdown", () => setActiveGroup(group), true);
+  group.view.dom.addEventListener("focusin", () => setActiveGroup(group));
 
   stripEl.addEventListener("click", (e) => {
+    setActiveGroup(group);
     const target = e.target as HTMLElement;
     const tabEl = target.closest(".tab") as HTMLElement | null;
     if (!tabEl) return;
@@ -495,6 +580,7 @@ export function createGroup(
   });
   stripEl.addEventListener("auxclick", (e) => {
     if (e.button !== 1) return;
+    setActiveGroup(group);
     const tabEl = (e.target as HTMLElement).closest(".tab") as HTMLElement | null;
     if (!tabEl) return;
     e.preventDefault();
@@ -527,6 +613,7 @@ export function createGroup(
   );
 
   const ro = new ResizeObserver(() => updateArrows(group));
+  group.resizeObserver = ro;
   ro.observe(stripEl);
 
   leftEl.addEventListener("click", () => stripEl.scrollBy({ left: -200, behavior: "smooth" }));
@@ -574,7 +661,15 @@ export async function openFileInTab(path: string) {
 export function newFile() {
   const group = activeGroup();
   if (!group) return;
-  const n = group.tabs.filter((t) => t.path === null).length + 1;
+  let max = 0;
+  for (const g of groups) {
+    for (const t of g.tabs) {
+      if (t.path !== null) continue;
+      const m = t.name.match(/^Untitled-(\d+)$/);
+      if (m) max = Math.max(max, parseInt(m[1], 10));
+    }
+  }
+  const n = max + 1;
   void addTab(group, null, `Untitled-${n}`, "");
 }
 
@@ -686,6 +781,15 @@ export async function closeTab(tabId: string) {
 
   const wasActive = group.activeTabId === tabId;
   group.tabs.splice(idx, 1);
+
+  if (group.tabs.length === 0 && groups.length > 1) {
+    group.activeTabId = null;
+    removeGroup(group);
+    updateWindowTitle();
+    refreshStatusbar();
+    updateSplitButtons();
+    return;
+  }
 
   if (wasActive) {
     if (group.tabs.length === 0) {

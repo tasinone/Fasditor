@@ -212,7 +212,7 @@ function baseExtensions(): Extension[] {
       ...foldKeymap,
       ...completionKeymap,
       ...closeBracketsKeymap,
-      ...searchKeymap.filter((b) => b.key !== "Mod-g" && b.mac !== "Cmd-g"),
+      ...searchKeymap.filter((b) => b.key !== "Mod-g" && b.mac !== "Cmd-g" && b.key !== "Mod-Alt-g" && b.mac !== "Cmd-Alt-g"),
     ]),
     foldGutter({ markerDOM: (open: boolean) => createChevronElement(open) }),
   ];

@@ -64,7 +64,7 @@ export function setStatusMessage(text: string) {
   if (msgEl.textContent !== t) msgEl.textContent = t;
 }
 
-function goToLine() {
+export function goToLine() {
   const g = group();
   if (!g) return;
   const st = g.view.state;

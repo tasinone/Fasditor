@@ -9,12 +9,10 @@ import {
   getSearchQuery,
   setSearchQuery,
   SearchQuery,
-  selectNextOccurrence as cmSelectNextOccurrence,
-  selectSelectionMatches,
-  gotoLine,
 } from "@codemirror/search";
 import { activeGroup, hasUnsaved } from "./tabs";
-import { openFindBar, openReplaceBar, findNextCmd, findPreviousCmd, replaceNextCmd, replaceAllCmd, selectMatchesCmd } from "./prompt-bar";
+import { openFindBar, openReplaceBar, findNextCmd, findPreviousCmd, replaceNextCmd, replaceAllCmd } from "./prompt-bar";
+import { goToLine as goToLinePrompt } from "./statusbar";
 import {
   newFile as tNewFile,
   openFiles as tOpenFiles,
@@ -152,12 +150,6 @@ export function replaceAllMatches() {
   focusEditor();
 }
 
-export function selectAllMatches() {
-  const v = view();
-  if (v) selectMatchesCmd(v);
-  focusEditor();
-}
-
 function toggleQueryFlag(flag: "caseSensitive" | "regexp" | "wholeWord") {
   const v = view();
   if (!v) return;
@@ -186,22 +178,8 @@ export function toggleWholeWord() {
   toggleQueryFlag("wholeWord");
 }
 
-export function selectNextOccurrence() {
-  const v = view();
-  if (v) cmSelectNextOccurrence(v);
-  focusEditor();
-}
-
-export function selectAllOccurrences() {
-  const v = view();
-  if (v) selectSelectionMatches(v);
-  focusEditor();
-}
-
 export function goToLine() {
-  const v = view();
-  if (v) gotoLine(v);
-  focusEditor();
+  goToLinePrompt();
 }
 
 export function setTheme(theme: ThemeName) {
@@ -261,12 +239,9 @@ export const actions = {
   replace: replaceInFile,
   replaceNext: replaceNextMatch,
   replaceAll: replaceAllMatches,
-  selectAllMatches,
   toggleCase,
   toggleRegex,
   toggleWholeWord,
-  selectNextOccurrence,
-  selectAllOccurrences,
   goToLine,
   setTheme,
   toggleWordWrap,

@@ -6,7 +6,6 @@ import {
   findPrevious,
   replaceNext,
   replaceAll,
-  selectMatches,
   getSearchQuery,
   setSearchQuery,
   closeSearchPanel,
@@ -21,7 +20,6 @@ export const findNextCmd = findNext;
 export const findPreviousCmd = findPrevious;
 export const replaceNextCmd = replaceNext;
 export const replaceAllCmd = replaceAll;
-export const selectMatchesCmd = selectMatches;
 
 export interface PromptOptions {
   label: string;
@@ -58,7 +56,8 @@ export function showPromptBar(opts: PromptOptions) {
 
   bar.appendChild(label);
   bar.appendChild(input);
-  document.body.appendChild(bar);
+  const slot = document.getElementById("prompt-slot");
+  (slot ?? document.body).appendChild(bar);
 
   const start = opts.selectStart ?? 0;
   const end = opts.selectEnd ?? input.value.length;

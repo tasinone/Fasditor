@@ -253,20 +253,21 @@ body {
   font-size: 12px;
 }
 
+.prompt-slot {
+  display: contents;
+}
+
 .prompt-bar {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 34px;
-  height: 36px !important;
+  position: static;
+  height: 36px;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 0 12px;
   background-color: var(--panel);
   border-top: 1px solid var(--border);
-  z-index: 1500;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .prompt-label {

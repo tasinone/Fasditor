@@ -766,9 +766,9 @@ body {
 *::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--text) 35%, transparent);
 }
-#statusbar { flex: 0 0 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 14px; background-color: var(--chrome); border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted); user-select: none; }
-.status-group { display: flex; align-items: center; gap: 14px; }
-.status-item { font-size: 12px; color: var(--text-muted); background: transparent; border: none; padding: 0 4px; height: 20px; display: inline-flex; align-items: center; border-radius: 3px; }
+#statusbar { flex: 0 0 32px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 14px; background-color: var(--chrome); border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted); user-select: none; overflow: hidden; }
+.status-group { display: flex; align-items: center; gap: 14px;}
+.status-item { font-size: 12px; color: var(--text-muted); background: transparent; border: none; padding: 0 4px; height: 20px; display: inline-flex; align-items: center; border-radius: 3px; white-space: nowrap;}
 .status-item.clickable { cursor: pointer; }
 .status-item.clickable:hover { background-color: var(--hover); color: var(--text); }
-.status-msg { color: var(--error); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status-msg { color: var(--error); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 1; }

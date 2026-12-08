@@ -1,6 +1,5 @@
 import { activeGroup, settings, nextTab } from "./tabs";
 import { themes } from "./theme";
-import { isLiveRunning } from "./live";
 import { actions } from "./actions";
 import { check, chevronRight } from "./icons";
 
@@ -104,8 +103,6 @@ export const menus: Menu[] = [
       { label: "Reset Zoom", shortcut: "Ctrl+0", action: actions.zoomReset, handledByEditor: true },
       { separator: true },
       { label: "Terminal", shortcut: "Ctrl+`", action: actions.openTerminal },
-      { separator: true },
-      { label: () => (isLiveRunning() ? "Stop Live Server" : "Start Live Server"), action: actions.toggleLive },
     ],
   },
   {

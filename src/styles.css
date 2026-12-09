@@ -229,18 +229,6 @@ body {
   padding: 8px 16px 16px;
 }
 
-.shortcut-group {
-  margin-top: 12px;
-}
-
-.shortcut-group h3 {
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  color: var(--text-muted);
-  margin-bottom: 4px;
-}
-
 .shortcut-row {
   display: flex;
   justify-content: space-between;

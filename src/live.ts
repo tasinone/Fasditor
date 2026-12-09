@@ -6,10 +6,6 @@ import { play, square } from "./icons";
 let running = false;
 let port = 0;
 
-export function isLiveRunning() {
-  return running;
-}
-
 function liveRoot(): string | null {
   const proj = getProjectFolder();
   if (proj) return proj;

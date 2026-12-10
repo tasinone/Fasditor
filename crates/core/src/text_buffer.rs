@@ -4,26 +4,11 @@
 //! how many lines there are, what one line says (without its line ending), and which
 //! line ending style the file mostly uses. Nothing here touches the filesystem or GPUI.
 
+use std::ops::Range;
+
 use ropey::Rope;
 
-/// The line ending style that dominates a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineEnding {
-    /// `\n`
-    Lf,
-    /// `\r\n`
-    CrLf,
-}
-
-impl LineEnding {
-    /// The literal characters this ending writes.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LineEnding::Lf => "\n",
-            LineEnding::CrLf => "\r\n",
-        }
-    }
-}
+use crate::text::{LineEnding, detect_line_ending};
 
 /// A file's text plus its detected line ending style.
 #[derive(Debug, Clone)]
@@ -70,26 +55,82 @@ impl TextBuffer {
         }
         text
     }
-}
 
-/// Pick the line ending used more often, treating a tie as LF.
-fn detect_line_ending(text: &str) -> LineEnding {
-    let mut crlf = 0usize;
-    let mut lf = 0usize;
-    let bytes = text.as_bytes();
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte == b'\n' {
-            if index > 0 && bytes[index - 1] == b'\r' {
-                crlf += 1;
-            } else {
-                lf += 1;
-            }
+    /// Total number of chars. All editor positions are char offsets into this space.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    /// The char at a position, or `None` past the end.
+    pub fn char_at(&self, index: usize) -> Option<char> {
+        if index < self.rope.len_chars() {
+            Some(self.rope.char(index))
+        } else {
+            None
         }
     }
-    if crlf > lf {
-        LineEnding::CrLf
-    } else {
-        LineEnding::Lf
+
+    /// A slice of the rope as an owned string, clamped to the buffer.
+    ///
+    /// Copies only the requested range, never the whole rope.
+    pub fn slice(&self, range: Range<usize>) -> String {
+        let (start, end) = self.clamp(range);
+        self.rope.slice(start..end).to_string()
+    }
+
+    /// Replace one char range with `text` and return what was removed.
+    ///
+    /// This is the only mutation primitive; inserts and deletes are built on it.
+    /// The range is clamped so a stale index cannot panic.
+    pub fn replace(&mut self, range: Range<usize>, text: &str) -> String {
+        let (start, end) = self.clamp(range);
+        let removed = self.rope.slice(start..end).to_string();
+        if !removed.is_empty() {
+            self.rope.remove(start..end);
+        }
+        if !text.is_empty() {
+            self.rope.insert(start, text);
+        }
+        removed
+    }
+
+    /// Zero-based line number containing a char position (positions past the end map
+    /// to the last line).
+    pub fn line_of(&self, char_index: usize) -> usize {
+        let index = char_index.min(self.rope.len_chars());
+        self.rope.char_to_line(index)
+    }
+
+    /// Char range of one line's content, excluding its `\n` or `\r\n`.
+    pub fn line_content_bounds(&self, line: usize) -> Range<usize> {
+        if line >= self.rope.len_lines() {
+            let end = self.rope.len_chars();
+            return end..end;
+        }
+        let start = self.rope.line_to_char(line);
+        let slice = self.rope.line(line);
+        let mut len = slice.len_chars();
+        if len > 0 && slice.char(len - 1) == '\n' {
+            len -= 1;
+            if len > 0 && slice.char(len - 1) == '\r' {
+                len -= 1;
+            }
+        }
+        start..start + len
+    }
+
+    /// Clamp a char range to the buffer and keep it ordered.
+    fn clamp(&self, range: Range<usize>) -> (usize, usize) {
+        let len = self.rope.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        (start, end)
+    }
+}
+
+impl std::fmt::Display for TextBuffer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.rope.to_string())
     }
 }
 

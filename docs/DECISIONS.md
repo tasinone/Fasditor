@@ -66,3 +66,41 @@ no GPUI) and `crates/app` (GPUI binary named `fasditor`).
 
 `fasditor-app` does not yet depend on `fasditor-core`; the dependency is added
 when the first shared type exists, to avoid an unused-dependency warning.
+
+## 0004 — Undo history cap: 16 MB of stored text (PROPOSAL, needs owner OK)
+
+**Date:** 2026-12-10
+**Status:** Proposed — awaiting owner confirmation
+
+### Context
+
+Undo/redo stores inverse edits (range + removed text + inserted text), never whole
+buffer copies, so a long session grows the history in proportion to what was typed
+and deleted. Priority 2 in AGENTS.md is low RAM, so the history needs a hard
+ceiling.
+
+### Proposal
+
+Cap total stored text (sum of removed + inserted bytes across all undo steps) at
+**16 MB** (`HISTORY_CAP_BYTES` in `crates/core/src/history.rs`). When the cap is
+exceeded, the **oldest** steps are dropped first; the most recent edits always
+survive. The cap is checked after every recorded edit and every redo.
+
+### Why 16 MB
+
+- Comfortably fits a normal editing session on files up to a few MB.
+- Bounds worst-case history RAM at roughly 16 MB plus per-step bookkeeping, which
+  keeps the 10 MB-file idle target (< 40 MB private) reachable.
+- Dropping oldest-first means a user never loses the ability to undo what they
+  just did, only very old work.
+
+### Alternatives considered
+
+- Limit by number of steps: simpler but unbounded in bytes (pasting large text).
+- Limit per file size: does not account for many small edits.
+
+### To confirm
+
+Say yes to adopt 16 MB, or name a different number and I will change the constant
+and its tests. Until confirmed this stays a proposal; the code currently uses
+16 MB.

@@ -20,19 +20,31 @@ Release build, `fasditor <file>`, scrolled to the top, no input.
 | Metric | 100 KB file | 10 MB file |
 |---|---|---|
 | `fasditor.exe` size | 8,059,392 bytes (7.69 MiB) | same binary |
-| Window handle appears after launch | ~56 ms | ~94 ms |
-| Idle private memory | 24.1 MB | 36.0 MB |
-| Idle working set | 32.4 MB | 45.5 MB |
-| Threads while idle | 18 | 18 |
-| Idle CPU, focused (60 s) | 0.78 % | - |
-| Idle CPU, unfocused (60 s) | 1.07 % | - |
-| Idle CPU, minimized (60 s) | 1.69 % | 1.15 % (30 s) |
+| Window handle appears | 42-71 ms | 58-72 ms |
+| **First visible text** (median of 3) | **129 ms** (72-143) | **92 ms** (88-388) |
+| Idle private memory | 24.1 MB | 36.3 MB |
+| Idle working set | 32.4 MB | 46.9 MB |
+| Idle CPU, focused (60 s) | 0.78 % | 1.35 % |
+| Idle CPU, unfocused (60 s) | 1.07 % | 2.21 % |
+| Idle CPU, minimized (60 s) | 1.69 % | 1.41 % |
 
-"Window handle appears" is when `MainWindowHandle` becomes non-zero, measured with a
-10 ms poll loop. It is an upper bound on the first frame, not the first visible
-text; the file is read on a background thread, so text appears one frame later.
-Scrolling the 10 MB file (153,578 lines) is smooth: the list renders only the ~30
-visible rows, and PageUp/PageDown/Home/End jump instantly.
+Run-to-run variance is large: repeated 10 MB runs gave 0.89-1.35 % (focused),
+1.20-2.21 % (unfocused) and 1.07-1.69 % (minimized), i.e. all three states overlap
+and **minimized is not consistently worse than focused**. The ~60 Hz repaint clock
+that drives these numbers is described under "Idle wake-ups" below.
+
+**First visible text** is the time from `Start-Process` until a screen capture of
+the client area contains a light text pixel (the code color `#E2E7F0` on the
+`#141820` editor background), polled every 5 ms. It measures real painted text, not
+just a window handle. The 10 MB window occasionally spikes to ~390 ms when the
+background read lands on a fresh page-fault; the usual case is ~90 ms. The 100 KB
+values are from the earlier run; the 10 MB idle-CPU row is the 2026-12-10 re-run.
+
+**Scroll cost (10 MB file):** 60 rapid PageDown presses (2,046 ms wall) used 4.6 %
+of one core. `uniform_list` lays out one item and draws only the visible range
+(`gpui-0.3.0/src/elements/uniform_list.rs:483-484`), so scrolling a 153,578-line
+file does the same work per frame as a 30-line file. Subjective feel: smooth and
+responsive, no stutter; Home/End jump instantly.
 
 ### Idle wake-ups: source and measured budget
 

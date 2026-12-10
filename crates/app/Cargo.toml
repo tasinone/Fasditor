@@ -9,6 +9,8 @@ name = "fasditor"
 path = "src/main.rs"
 
 [dependencies]
+fasditor-core = { path = "../core" }
+
 # Pinned exactly: GPUI is pre-1.0 and breaks between versions. See docs/DECISIONS.md.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false }

@@ -1,26 +1,21 @@
-//! Fasditor entry point. M0 step 1: one window, a solid background, clean close.
+//! Fasditor entry point. M0 step 2: open a UTF-8 file read-only, with a line-number gutter.
 
-use gpui::{
-    App, Bounds, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
-};
+mod theme_tmp;
+mod viewer;
+
+use std::path::PathBuf;
+
+// `prelude` brings `AppContext::new` and `TaskExt::detach_and_log_err` into scope.
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 // Selects the native windowing/text backend for the host OS (Win32 + DirectWrite on Windows).
 use gpui_platform::application;
-
-/// The root view. It holds no state yet, so it simply paints the window background.
-struct RootView;
-
-impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // `size_full` fills the window; `bg` is the solid paint layer behind all future UI.
-        div().size_full().bg(rgb(0x1e1e2e))
-    }
-}
+use viewer::FileView;
 
 fn main() {
-    // `application()` builds the platform app and `run` owns the event loop until quit.
+    // The first positional argument is the file to open; anything else is ignored for now.
+    let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+
     application().run(|cx: &mut App| {
-        // Center a fixed-size window on the primary display.
         let bounds = Bounds::centered(None, size(px(900.0), px(600.0)), cx);
 
         cx.open_window(
@@ -33,8 +28,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            // The closure creates the root view; GPUI keeps it alive for the window.
-            |_window, cx| cx.new(|_| RootView),
+            move |window, cx| cx.new(|cx| FileView::new(path.clone(), window, cx)),
         )
         // Opening is async; log failure instead of panicking so a bad GPU/driver cannot crash.
         .detach_and_log_err(cx);

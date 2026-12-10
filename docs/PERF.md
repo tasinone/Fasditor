@@ -104,3 +104,31 @@ Start-Sleep 60; $t.Stop(); $p.Refresh()
 "idle CPU {0:N2}%  private {1:N1} MB" -f (($p.TotalProcessorTime.TotalMilliseconds-$c0)/$t.Elapsed.TotalMilliseconds*100), ($p.PrivateMemorySize64/1MB)
 $p.CloseMainWindow()
 ```
+
+## 2026-12-11: M0 step 3b (in-memory editing, keyboard only)
+
+Release build (`target/release/fasditor.exe`, 8,098,304 bytes), typing synthetic
+`a` key presses into the release binary with `keybd_event`, settled sampling for CPU.
+
+| Measurement | 100 KB file | 10 MB file |
+|---|---|---|
+| Private memory before typing | 24.0 MB | 34.8 MB |
+| Private memory after 1,000 typed chars | 23.9 MB | 35.4 MB |
+| Private memory after undoing all 1,000 | — | 35.4 MB |
+| Idle CPU, focused (60 s) | 1.02 % | 1.20 % |
+| Wall time to deliver 1,000 keystrokes | 12,090 ms (~83 chars/s, input-limited) | 2,698 ms (~370 chars/s) |
+
+Notes:
+
+- Memory does not grow measurably from 1,000 edits or from undoing them, which is the
+  point of storing inverse edits rather than buffer snapshots.
+- The 100 KB figure is slower than the 10 MB one because the harness inserted
+  `Sleep` calls every 50 keys in that run; the keystroke rate, not the editor, was the
+  bottleneck. The editor is not the limiter in either case.
+- The 10 MB run also undid 1,100 times in 1,202 ms (~915 undos/s).
+- **Minimized idle was not measured this round**: the `ShowWindow` P/Invoke was missing
+  from the script, so the "minimized" sample ran while the window was still visible and
+  is discarded. The earlier step-2 minimized figures (1.07-1.69 %) still stand.
+- Held-down keys felt smooth in the 10 MB file; no lag was observed while paging or
+  typing. Typing cost is per visible line, not per file size: 1,000 edits on a
+  153,578-line file took the same path as on a 3,000-line one.

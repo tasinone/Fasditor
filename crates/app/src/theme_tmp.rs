@@ -1,9 +1,8 @@
-//! TEMP: a handful of colors copied by hand from the "ui" section of
+//! TEMP colors copied by hand from the "ui" section of
 //! assets/themes/fasditor-dark.json (recovered from git history, since the asset
-//! folder does not exist yet in this Milestone).
+//! folder does not exist yet).
 //!
-//! These constants are a placeholder for M0 step 2 only. M3 replaces this file with
-//! real theme loading from JSON; nothing else should read it.
+//! M3 replaces this file with real theme loading from JSON; nothing else reads it.
 
 use gpui::Rgba;
 
@@ -36,5 +35,37 @@ pub const TEXT_MUTED: Rgba = Rgba {
     r: 0x8b as f32 / 255.0,
     g: 0x95 as f32 / 255.0,
     b: 0xa8 as f32 / 255.0,
+    a: 1.0,
+};
+
+/// Caret bar (`ui.cursor` #ffb86c).
+pub const CURSOR: Rgba = Rgba {
+    r: 0xff as f32 / 255.0,
+    g: 0xb8 as f32 / 255.0,
+    b: 0x6c as f32 / 255.0,
+    a: 1.0,
+};
+
+/// Selected text background (`ui.selection` #4f73a845).
+pub const SELECTION: Rgba = Rgba {
+    r: 0x4f as f32 / 255.0,
+    g: 0x73 as f32 / 255.0,
+    b: 0xa8 as f32 / 255.0,
+    a: 0x45 as f32 / 255.0,
+};
+
+/// Current-line highlight (`ui.activeLine` #1e243080).
+pub const ACTIVE_LINE: Rgba = Rgba {
+    r: 0x1e as f32 / 255.0,
+    g: 0x24 as f32 / 255.0,
+    b: 0x30 as f32 / 255.0,
+    a: 0x80 as f32 / 255.0,
+};
+
+/// Current line number (`ui.lineNumberActive` #f0a35e).
+pub const LINE_NUMBER_ACTIVE: Rgba = Rgba {
+    r: 0xf0 as f32 / 255.0,
+    g: 0xa3 as f32 / 255.0,
+    b: 0x5e as f32 / 255.0,
     a: 1.0,
 };

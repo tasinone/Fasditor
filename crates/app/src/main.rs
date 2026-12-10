@@ -1,15 +1,83 @@
-//! Fasditor entry point. M0 step 2: open a UTF-8 file read-only, with a line-number gutter.
+//! Fasditor entry point. M0 step 3b: open a UTF-8 file and edit it in memory.
 
+mod editor;
+mod editor_element;
 mod theme_tmp;
-mod viewer;
 
 use std::path::PathBuf;
 
 // `prelude` brings `AppContext::new` and `TaskExt::detach_and_log_err` into scope.
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Context, Div, Render, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
+};
 // Selects the native windowing/text backend for the host OS (Win32 + DirectWrite on Windows).
 use gpui_platform::application;
-use viewer::FileView;
+
+use editor::{Editor, EditorStateView, LoadError};
+
+/// What the root draws: either the editor itself, or a short message.
+enum Body {
+    Editor,
+    Hint,
+    Error(String),
+    Loading,
+}
+
+/// Root view: owns the editor and shows a message when there is no document.
+/// The window title is kept in step by the editor itself, which is the view that
+/// actually re-renders on every edit.
+struct Root {
+    editor: gpui::Entity<Editor>,
+}
+
+impl Root {
+    fn new(editor: gpui::Entity<Editor>) -> Self {
+        Self { editor }
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.editor.read_with(cx, |editor, _| match editor.state() {
+            EditorStateView::Ready(_, _) => Body::Editor,
+            EditorStateView::Hint => Body::Hint,
+            EditorStateView::Loading => Body::Loading,
+            EditorStateView::Error { path, error } => {
+                let message = match error {
+                    LoadError::NotUtf8 => format!(
+                        "Can't open {}. Only UTF-8 text files are supported.",
+                        path.display()
+                    ),
+                    LoadError::Other(detail) => {
+                        format!("Can't open {}. {}", path.display(), detail)
+                    }
+                };
+                Body::Error(message)
+            }
+        });
+
+        let container = div().size_full().bg(theme_tmp::EDITOR);
+        match body {
+            Body::Editor => container.child(self.editor.clone()),
+            Body::Hint | Body::Loading => container.child(message_view("Usage: fasditor <file>")),
+            Body::Error(message) => container.child(message_view(&message)),
+        }
+    }
+}
+
+/// A centered, muted one-line message.
+fn message_view(text: &str) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .text_size(px(editor::FONT_SIZE))
+        .text_color(theme_tmp::TEXT_MUTED)
+        .child(SharedString::from(text.to_string()))
+}
 
 fn main() {
     // The first positional argument is the file to open; anything else is ignored for now.
@@ -28,7 +96,10 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| FileView::new(path.clone(), window, cx)),
+            move |window, cx| {
+                let editor = cx.new(|cx| Editor::new(path.clone(), window, cx));
+                cx.new(|_| Root::new(editor))
+            },
         )
         // Opening is async; log failure instead of panicking so a bad GPU/driver cannot crash.
         .detach_and_log_err(cx);

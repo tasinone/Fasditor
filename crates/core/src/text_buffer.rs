@@ -70,6 +70,24 @@ impl TextBuffer {
         }
     }
 
+    /// UTF-16 code-unit offset for a char offset. Used to talk to platform text
+    /// services, which count UTF-16 units rather than chars.
+    pub fn char_to_utf16(&self, char_index: usize) -> usize {
+        let index = char_index.min(self.rope.len_chars());
+        self.rope.char_to_utf16_cu(index)
+    }
+
+    /// Char offset for a UTF-16 code-unit offset, clamped to the buffer.
+    pub fn utf16_to_char(&self, utf16_index: usize) -> usize {
+        let units = utf16_index.min(self.rope.len_utf16_cu());
+        self.rope.utf16_cu_to_char(units)
+    }
+
+    /// Total length in UTF-16 code units.
+    pub fn len_utf16(&self) -> usize {
+        self.rope.len_utf16_cu()
+    }
+
     /// A slice of the rope as an owned string, clamped to the buffer.
     ///
     /// Copies only the requested range, never the whole rope.

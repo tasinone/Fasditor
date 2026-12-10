@@ -1,0 +1,583 @@
+//! Editable editor state: selection, undo history, keyboard commands and the
+//! `EntityInputHandler` that receives typed text (including IME commits).
+//!
+//! The view is just a `div` wrapping [`crate::editor_element::EditorElement`], which
+//! does the painting. This keeps all editing logic independent of drawing.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use fasditor_core::{EditKind, History, Selection, TextBuffer, edit, movement};
+use gpui::{
+    Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
+    UTF16Selection, Window, prelude::*,
+};
+
+use crate::editor_element::EditorElement;
+
+/// Code font size and line height, per the spec (14 px, whole-pixel 20 px).
+pub const FONT_SIZE: f32 = 14.0;
+pub const LINE_HEIGHT: f32 = 20.0;
+/// Caret bar width.
+pub const CARET_WIDTH: f32 = 2.0;
+/// Lines kept visible above and below the caret when scrolling it into view.
+const SCROLL_MARGIN_LINES: usize = 3;
+/// Horizontal padding inside the gutter and between gutter and code.
+pub const TEXT_PADDING: f32 = 8.0;
+
+/// Approximate advance of one monospace character at `FONT_SIZE`.
+///
+/// Used only for gutter width and horizontal scroll math; glyph positions come from
+/// the shaper. Kept in one place so it can be measured later without hunting callers.
+pub fn char_width() -> f32 {
+    FONT_SIZE * 0.6
+}
+
+/// Why a file could not be shown.
+#[derive(Debug, Clone)]
+pub enum LoadError {
+    NotUtf8,
+    Other(String),
+}
+
+/// The loaded, editable document.
+pub struct Document {
+    pub buffer: TextBuffer,
+    pub history: History,
+    pub selection: Selection,
+    /// UTF-16 range of an in-progress IME composition, when the platform marks one.
+    pub marked_utf16: Option<Range<usize>>,
+}
+
+/// Immutable copy of what the paint pass needs, taken once per frame.
+pub struct EditorState {
+    pub scroll_line: usize,
+    pub scroll_x: f32,
+}
+
+enum Loaded {
+    Hint,
+    Error { path: PathBuf, error: LoadError },
+    Loading,
+    Ready(Box<Document>),
+}
+
+pub struct Editor {
+    loaded: Loaded,
+    pub focus_handle: FocusHandle,
+    pub scroll_line: usize,
+    pub scroll_x: f32,
+    /// Viewport size in logical pixels, refreshed every paint.
+    pub viewport: (f32, f32),
+    /// Last modified flag pushed to the window title, so the platform call happens
+    /// only when the flag actually flips.
+    title_modified: Option<bool>,
+}
+
+impl Editor {
+    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let loaded = match path {
+            None => Loaded::Hint,
+            Some(path) => {
+                load_in_background(path, cx);
+                Loaded::Loading
+            }
+        };
+        Self {
+            loaded,
+            focus_handle,
+            scroll_line: 0,
+            scroll_x: 0.0,
+            viewport: (0.0, 0.0),
+            title_modified: None,
+        }
+    }
+
+    /// True when the buffer differs from the text it was loaded from (or last saved).
+    pub fn is_modified(&self) -> bool {
+        self.document()
+            .map(|document| document.history.is_modified())
+            .unwrap_or(false)
+    }
+
+    pub fn document(&self) -> Option<&Document> {
+        match &self.loaded {
+            Loaded::Ready(document) => Some(document),
+            _ => None,
+        }
+    }
+
+    fn document_mut(&mut self) -> Option<&mut Document> {
+        match &mut self.loaded {
+            Loaded::Ready(document) => Some(document),
+            _ => None,
+        }
+    }
+
+    /// What the paint pass should draw. `Ready` carries the document by reference.
+    pub fn state(&self) -> EditorStateView<'_> {
+        let state = EditorState {
+            scroll_line: self.scroll_line,
+            scroll_x: self.scroll_x,
+        };
+        match &self.loaded {
+            Loaded::Hint => EditorStateView::Hint,
+            Loaded::Error { path, error } => EditorStateView::Error { path, error },
+            Loaded::Loading => EditorStateView::Loading,
+            Loaded::Ready(document) => EditorStateView::Ready(state, document),
+        }
+    }
+
+    fn apply_read(
+        &mut self,
+        path: PathBuf,
+        result: Result<String, LoadError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loaded = match result {
+            Ok(text) => Loaded::Ready(Box::new(Document {
+                buffer: TextBuffer::from_string(text),
+                history: History::new(),
+                selection: Selection::caret(0),
+                marked_utf16: None,
+            })),
+            Err(error) => Loaded::Error { path, error },
+        };
+        self.scroll_line = 0;
+        self.scroll_x = 0.0;
+        cx.notify();
+    }
+
+    fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let before = document.selection;
+        if let Some(change) = edit::insert(&mut document.buffer, before, text) {
+            let kind = if text.chars().count() == 1 {
+                EditKind::Typing
+            } else {
+                EditKind::Other
+            };
+            let after = Selection::caret(change.end());
+            document.history.record(change, kind, before, after);
+            document.selection = after;
+            document.marked_utf16 = None;
+        }
+        cx.notify();
+    }
+
+    fn newline(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let before = document.selection;
+        let change = edit::insert_newline(&mut document.buffer, before);
+        let after = Selection::caret(change.end());
+        document
+            .history
+            .record(change, EditKind::Other, before, after);
+        document.selection = after;
+        document.marked_utf16 = None;
+        cx.notify();
+    }
+
+    fn delete_unit(&mut self, word: bool, forward: bool, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let before = document.selection;
+        let change = match (word, forward) {
+            (false, false) => edit::backspace(&mut document.buffer, before),
+            (false, true) => edit::delete(&mut document.buffer, before),
+            (true, false) => edit::delete_word_left(&mut document.buffer, before),
+            (true, true) => edit::delete_word_right(&mut document.buffer, before),
+        };
+        if let Some(change) = change {
+            let kind = match (word, forward) {
+                (false, false) => EditKind::Backspace,
+                (false, true) => EditKind::Delete,
+                _ => EditKind::Other,
+            };
+            let after = Selection::caret(change.range.start);
+            document.history.record(change, kind, before, after);
+            document.selection = after;
+        }
+        cx.notify();
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        if let Some(selection) = document.history.undo(&mut document.buffer) {
+            document.selection = selection;
+            document.marked_utf16 = None;
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        if let Some(selection) = document.history.redo(&mut document.buffer) {
+            document.selection = selection;
+            document.marked_utf16 = None;
+            cx.notify();
+        }
+    }
+
+    fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        if document.selection != next {
+            document.history.break_coalescing();
+            document.selection = next;
+            cx.notify();
+        }
+    }
+
+    fn viewport_rows(&self) -> usize {
+        (self.viewport.1 / LINE_HEIGHT).max(1.0) as usize
+    }
+
+    /// Keep the caret visible with a few lines of vertical margin, and in view
+    /// horizontally.
+    fn scroll_caret_into_view(&mut self) {
+        // Collect what we need, then drop the borrow before mutating scroll state.
+        let Some((caret_line, caret_x, gutter)) = self.document().map(|document| {
+            let caret_line = document.buffer.line_of(document.selection.head());
+            let content = document.buffer.line_content_bounds(caret_line);
+            let column_chars = document.selection.head().saturating_sub(content.start);
+            let digits = document.buffer.line_count().to_string().len().max(2);
+            let gutter = digits as f32 * char_width() + TEXT_PADDING * 2.0;
+            let caret_x = gutter + TEXT_PADDING + column_chars as f32 * char_width();
+            (caret_line, caret_x, gutter)
+        }) else {
+            return;
+        };
+
+        let visible = self.viewport_rows();
+        let margin = SCROLL_MARGIN_LINES.min(visible / 2);
+        if caret_line < self.scroll_line + margin {
+            self.scroll_line = caret_line.saturating_sub(margin);
+        } else if caret_line + margin >= self.scroll_line + visible {
+            self.scroll_line = (caret_line + margin + 1).saturating_sub(visible);
+        }
+
+        // Horizontal: keep the caret column inside the text viewport. The pixel
+        // estimate is monospace-accurate enough to decide whether to scroll; glyph
+        // placement itself comes from the shaper.
+        let width = self.viewport.0;
+        if caret_x - self.scroll_x < gutter + TEXT_PADDING {
+            self.scroll_x = (caret_x - gutter - TEXT_PADDING).max(0.0);
+        } else if caret_x + CARET_WIDTH > self.scroll_x + width && width > 0.0 {
+            self.scroll_x = caret_x + CARET_WIDTH - width;
+        }
+        if self.scroll_x < 0.0 {
+            self.scroll_x = 0.0;
+        }
+    }
+
+    /// Handle one key press. Returns true when the key was consumed.
+    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(document) = self.document() else {
+            return false;
+        };
+        let extend = event.keystroke.modifiers.shift;
+        let control = event.keystroke.modifiers.control;
+        let key = event.keystroke.key.as_str();
+        let buffer = &document.buffer;
+        let selection = document.selection;
+        let rows = self.viewport_rows();
+
+        let next = match (key, control) {
+            ("left", false) => movement::left(buffer, selection, extend),
+            ("right", false) => movement::right(buffer, selection, extend),
+            ("left", true) => movement::word_left(buffer, selection, extend),
+            ("right", true) => movement::word_right(buffer, selection, extend),
+            ("up", _) => movement::up(buffer, selection, extend),
+            ("down", _) => movement::down(buffer, selection, extend),
+            ("pageup", _) => movement::page_up(buffer, selection, extend, rows.saturating_sub(1)),
+            ("pagedown", _) => {
+                movement::page_down(buffer, selection, extend, rows.saturating_sub(1))
+            }
+            ("home", false) => movement::line_start(buffer, selection, extend),
+            ("end", false) => movement::line_end(buffer, selection, extend),
+            ("home", true) => movement::document_start(buffer, selection, extend),
+            ("end", true) => movement::document_end(buffer, selection, extend),
+            ("a", true) => movement::select_all(buffer, selection, extend),
+            _ => {
+                let mut consumed = true;
+                match (key, control) {
+                    ("backspace", false) => self.delete_unit(false, false, cx),
+                    ("backspace", true) => self.delete_unit(true, false, cx),
+                    ("delete", false) => self.delete_unit(false, true, cx),
+                    ("delete", true) => self.delete_unit(true, true, cx),
+                    ("enter", false) => self.newline(cx),
+                    ("z", true) => self.undo(cx),
+                    ("y", true) => self.redo(cx),
+                    _ => consumed = false,
+                }
+                if consumed {
+                    self.scroll_caret_into_view();
+                }
+                return consumed;
+            }
+        };
+        self.move_selection(next, cx);
+        self.scroll_caret_into_view();
+        true
+    }
+
+    /// Convert a char offset to a UTF-16 offset (O(log n) on the rope).
+    fn char_to_utf16(&self, offset: usize) -> usize {
+        match self.document() {
+            Some(document) => document.buffer.char_to_utf16(offset),
+            None => offset,
+        }
+    }
+
+    /// Convert a UTF-16 offset back to a char offset, clamped to the buffer.
+    fn utf16_to_char(&self, offset: usize) -> usize {
+        match self.document() {
+            Some(document) => document.buffer.utf16_to_char(offset),
+            None => offset,
+        }
+    }
+
+    /// Scroll from a wheel event: vertical normally, horizontal with Shift or a
+    /// horizontal wheel. Works while the caret stays put.
+    fn scroll_wheel(&mut self, delta: ScrollDelta, shift: bool, cx: &mut Context<Self>) {
+        let (dx, dy) = match delta {
+            ScrollDelta::Lines(point) => (point.x, point.y),
+            ScrollDelta::Pixels(point) => (
+                f32::from(point.x) / LINE_HEIGHT,
+                f32::from(point.y) / LINE_HEIGHT,
+            ),
+        };
+        // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
+        let horizontal = if shift { dy } else { dx };
+        if horizontal != 0.0 {
+            self.scroll_x = (self.scroll_x + horizontal * char_width() * 3.0).max(0.0);
+        }
+
+        // Vertical scrolling moves whole lines, clamped to the buffer.
+        let vertical = if shift { 0.0 } else { dy };
+        if vertical != 0.0 {
+            let last = self
+                .document()
+                .map(|d| d.buffer.line_count().saturating_sub(1))
+                .unwrap_or(0);
+            let next = (self.scroll_line as f32 + vertical).clamp(0.0, last as f32) as usize;
+            self.scroll_line = next;
+        }
+        cx.notify();
+    }
+}
+
+/// What the paint pass draws. Holds the document by reference so no buffer is copied.
+pub enum EditorStateView<'a> {
+    Hint,
+    Error {
+        path: &'a Path,
+        error: &'a LoadError,
+    },
+    Loading,
+    Ready(EditorState, &'a Document),
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // `• Fasditor` while the buffer differs from the loaded text. Done here rather
+        // than in the parent view because this render is the one that runs on edits.
+        let modified = self.is_modified();
+        if self.title_modified != Some(modified) {
+            self.title_modified = Some(modified);
+            window.set_window_title(if modified { "• Fasditor" } else { "Fasditor" });
+        }
+
+        let entity = cx.entity();
+        gpui::div()
+            .id("editor-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .on_key_down(cx.listener(|this, event, _window, cx| {
+                this.key_down(event, cx);
+            }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                let shift = event.modifiers.shift;
+                this.scroll_wheel(event.delta, shift, cx);
+            }))
+            .child(EditorElement::new(entity))
+    }
+}
+
+impl EntityInputHandler for Editor {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let start = self.utf16_to_char(range_utf16.start);
+        let end = self.utf16_to_char(range_utf16.end).max(start);
+        adjusted_range.replace(range_utf16);
+        self.document()
+            .map(|document| document.buffer.slice(start..end))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let document = self.document()?;
+        let range = document.selection.range();
+        let start = self.char_to_utf16(range.start);
+        let end = self.char_to_utf16(range.end);
+        let reversed = document.selection.head() == range.start && !document.selection.is_empty();
+        Some(UTF16Selection {
+            range: start..end,
+            reversed,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.document()?.marked_utf16.clone()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.document_mut() {
+            document.marked_utf16 = None;
+        }
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(range) = range_utf16 {
+            let start = self.utf16_to_char(range.start);
+            let end = self.utf16_to_char(range.end);
+            if let Some(document) = self.document_mut() {
+                document.selection = Selection::new(start, end);
+            }
+        }
+        if text.is_empty() {
+            self.delete_unit(false, true, cx);
+        } else {
+            self.insert_text(text, cx);
+        }
+        self.scroll_caret_into_view();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Range precedence mirrors GPUI's own input example: an explicit range, then the
+        // composition already in progress, then the selection.
+        let (start, end) = if let Some(range) = range_utf16 {
+            (
+                self.utf16_to_char(range.start),
+                self.utf16_to_char(range.end),
+            )
+        } else if let Some(range) = self.document().and_then(|d| d.marked_utf16.clone()) {
+            (
+                self.utf16_to_char(range.start),
+                self.utf16_to_char(range.end),
+            )
+        } else if let Some(document) = self.document() {
+            let range = document.selection.range();
+            (range.start, range.end)
+        } else {
+            return;
+        };
+
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let before = document.selection;
+        let change = edit::replace(&mut document.buffer, start..end, new_text);
+        let head = start + new_text.chars().count();
+        let after = Selection::caret(head);
+        document.selection = after;
+        // Each composition update is its own step, so undo never leaves a gap.
+        document
+            .history
+            .record(change, EditKind::Other, before, after);
+        document.marked_utf16 = if new_text.is_empty() {
+            None
+        } else {
+            let start16 = document.buffer.char_to_utf16(start);
+            Some(start16..start16 + new_text.encode_utf16().count())
+        };
+        cx.notify();
+        self.scroll_caret_into_view();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: gpui::Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        // Only places the IME candidate window; GPUI falls back to the element bounds.
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        // Mouse positioning is out of scope for this step.
+        None
+    }
+}
+
+/// Reads the file off the UI thread, then hands the result back to the view.
+fn load_in_background(path: PathBuf, cx: &mut Context<Editor>) {
+    cx.spawn(async move |this, cx| {
+        let read_path = path.clone();
+        let result = cx
+            .background_spawn(async move { read_text(&read_path) })
+            .await;
+        this.update(cx, |view, cx| view.apply_read(path, result, cx))
+            .ok();
+    })
+    .detach();
+}
+
+/// Reads a file as UTF-8 text, refusing anything above 100 MB.
+fn read_text(path: &Path) -> Result<String, LoadError> {
+    const LIMIT: u64 = 100 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > LIMIT
+    {
+        return Err(LoadError::Other("file is larger than 100 MB".to_string()));
+    }
+    let bytes = std::fs::read(path).map_err(|error| LoadError::Other(error.to_string()))?;
+    String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)
+}

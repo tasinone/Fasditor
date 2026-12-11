@@ -88,8 +88,10 @@ pub struct Document {
     pub buffer: TextBuffer,
     pub history: History,
     pub selection: Selection,
-    /// File this document saves to, or `None` for an untitled tab (later milestone).
+    /// File this document saves to, or `None` for an untitled tab.
     pub path: Option<PathBuf>,
+    /// Tab label: the file name, or "Untitled" / "Untitled-2" ...
+    pub title: String,
     /// Whether the file started with a UTF-8 BOM, so saving restores it exactly.
     pub has_bom: bool,
     /// Indentation style detected when the file opened; Tab uses it.
@@ -98,39 +100,11 @@ pub struct Document {
     pub language: Language,
     /// UTF-16 range of an in-progress IME composition, when the platform marks one.
     pub marked_utf16: Option<Range<usize>>,
-}
-
-/// Immutable copy of what the paint pass needs, taken once per frame.
-pub struct EditorState {
+    /// First visible line, kept per tab so switching tabs restores the view.
     pub scroll_line: usize,
+    /// Horizontal scroll offset in pixels, kept per tab like `scroll_line`.
     pub scroll_x: f32,
-}
-
-enum Loaded {
-    Hint,
-    Error { path: PathBuf, error: LoadError },
-    Loading,
-    Ready(Box<Document>),
-}
-
-pub struct Editor {
-    loaded: Loaded,
-    pub focus_handle: FocusHandle,
-    /// The embedded editor font and its measured monospace advance.
-    pub font: EditorFont,
-    /// Active theme; the paint pass reads its UI colors each frame.
-    pub theme: Arc<Theme>,
-    pub scroll_line: usize,
-    pub scroll_x: f32,
-    /// Viewport size in logical pixels, refreshed every paint.
-    pub viewport: (f32, f32),
-    /// Shaped-line cache for the visible lines, keyed by text hash + font size.
-    pub line_cache: std::collections::HashMap<u64, gpui::ShapedLine>,
-    /// Last modified flag pushed to the window title, so the platform call happens
-    /// only when the flag actually flips.
-    title_modified: Option<bool>,
-    /// True while a background save is running, so held-down Ctrl+S cannot queue
-    /// overlapping saves to the same file.
+    /// True while a background save of this tab is running.
     save_in_flight: bool,
     /// Previous syntax tree, handed to the next background parse so it only
     /// re-analyzes what changed. `None` while a parse is running.
@@ -150,6 +124,71 @@ pub struct Editor {
     pending_tree_edits: Vec<tree_sitter::InputEdit>,
 }
 
+impl Document {
+    fn blank(title: String) -> Document {
+        Document {
+            buffer: TextBuffer::from_string(String::new()),
+            history: History::new(),
+            selection: Selection::caret(0),
+            path: None,
+            title,
+            has_bom: false,
+            indent: Indent::Spaces(4),
+            language: Language::PlainText,
+            marked_utf16: None,
+            scroll_line: 0,
+            scroll_x: 0.0,
+            save_in_flight: false,
+            syntax_tree: None,
+            highlight_spans: Arc::new(Vec::new()),
+            parsed_revision: None,
+            spans_revision: None,
+            parse_in_flight: false,
+            pending_tree_edits: Vec::new(),
+        }
+    }
+}
+
+/// One tab's loading state. `path` on `Tab` covers the pre-load identity.
+enum TabState {
+    Loading,
+    Ready(Box<Document>),
+    Error { path: PathBuf, error: LoadError },
+}
+
+/// A tab: a stable id (background completions address tabs by it, since
+/// indices shift when tabs close), the path being loaded, and the state.
+struct Tab {
+    id: u64,
+    path: Option<PathBuf>,
+    state: TabState,
+}
+
+/// Immutable copy of what the paint pass needs, taken once per frame.
+pub struct EditorState {
+    pub scroll_line: usize,
+    pub scroll_x: f32,
+}
+
+pub struct Editor {
+    tabs: Vec<Tab>,
+    /// Index into `tabs`; meaningless when `tabs` is empty.
+    active: usize,
+    next_tab_id: u64,
+    pub focus_handle: FocusHandle,
+    /// The embedded editor font and its measured monospace advance.
+    pub font: EditorFont,
+    /// Active theme; the paint pass reads its UI colors each frame.
+    pub theme: Arc<Theme>,
+    /// Viewport size in logical pixels, refreshed every paint.
+    pub viewport: (f32, f32),
+    /// Shaped-line cache for the visible lines, keyed by text hash + font size.
+    pub line_cache: std::collections::HashMap<u64, gpui::ShapedLine>,
+    /// Last title pushed to the window, so the platform call happens only
+    /// when the title actually changes.
+    title_cache: Option<String>,
+}
+
 impl Editor {
     pub fn new(
         path: Option<PathBuf>,
@@ -160,31 +199,131 @@ impl Editor {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let loaded = match path {
-            None => Loaded::Hint,
-            Some(path) => {
-                load_in_background(path, cx);
-                Loaded::Loading
-            }
-        };
-        Self {
-            loaded,
+        let mut editor = Self {
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 1,
             focus_handle,
             font,
             theme,
-            syntax_tree: None,
-            highlight_spans: Arc::new(Vec::new()),
-            parsed_revision: None,
-            spans_revision: None,
-            parse_in_flight: false,
-            pending_tree_edits: Vec::new(),
-            scroll_line: 0,
-            scroll_x: 0.0,
             viewport: (0.0, 0.0),
             line_cache: std::collections::HashMap::new(),
-            title_modified: None,
-            save_in_flight: false,
+            title_cache: None,
+        };
+        if let Some(path) = path {
+            editor.open_path(path, cx);
         }
+        editor
+    }
+
+    /// Open `path` in a tab, or activate its existing tab when it is already
+    /// open (a file lives in only one tab). The new tab becomes active.
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.path.as_deref() == Some(path.as_path()))
+        {
+            self.activate_tab(index, cx);
+            return;
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab {
+            id,
+            path: Some(path.clone()),
+            state: TabState::Loading,
+        });
+        self.active = self.tabs.len() - 1;
+        load_in_background(path, id, cx);
+        cx.notify();
+    }
+
+    /// Open a new untitled tab and activate it.
+    fn new_untitled(&mut self, cx: &mut Context<Self>) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let title = self.untitled_title();
+        self.tabs.push(Tab {
+            id,
+            path: None,
+            state: TabState::Ready(Box::new(Document::blank(title))),
+        });
+        self.active = self.tabs.len() - 1;
+        self.title_cache = None;
+        self.scroll_caret_into_view();
+        cx.notify();
+    }
+
+    fn untitled_title(&self) -> String {
+        let taken: Vec<&str> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.state {
+                TabState::Ready(document) => Some(document.title.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !taken.contains(&"Untitled") {
+            return "Untitled".to_string();
+        }
+        let mut n = 2;
+        loop {
+            let candidate = format!("Untitled-{n}");
+            if !taken.contains(&candidate.as_str()) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() || index == self.active {
+            return;
+        }
+        self.active = index;
+        self.title_cache = None;
+        self.scroll_caret_into_view();
+        cx.notify();
+    }
+
+    /// Close a tab. A modified tab refuses to close until the prompt bar can
+    /// confirm (later M2 step) — user data is never silently discarded.
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let modified = match self.tabs.get(index).map(|tab| &tab.state) {
+            Some(TabState::Ready(document)) => document.history.is_modified(),
+            _ => false,
+        };
+        if modified || index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
+            self.active = self.active.min(self.tabs.len() - 1);
+        }
+        self.title_cache = None;
+        self.scroll_caret_into_view();
+        cx.notify();
+    }
+
+    fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let len = self.tabs.len() as isize;
+        let next = (self.active as isize + step).rem_euclid(len) as usize;
+        self.activate_tab(next, cx);
+    }
+
+    fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut Document> {
+        self.tabs.iter_mut().find_map(|tab| match &mut tab.state {
+            TabState::Ready(document) if tab.id == id => Some(&mut **document),
+            _ => None,
+        })
     }
 
     /// Advance width of one character in the loaded editor font.
@@ -198,68 +337,70 @@ impl Editor {
         digits as f32 * self.advance() + TEXT_PADDING * 2.0
     }
 
-    /// True when the buffer differs from the text it was loaded from (or last saved).
-    pub fn is_modified(&self) -> bool {
-        self.document()
-            .map(|document| document.history.is_modified())
-            .unwrap_or(false)
-    }
-
     pub fn document(&self) -> Option<&Document> {
-        match &self.loaded {
-            Loaded::Ready(document) => Some(document),
+        match self.tabs.get(self.active).map(|tab| &tab.state) {
+            Some(TabState::Ready(document)) => Some(document),
             _ => None,
         }
     }
 
     fn document_mut(&mut self) -> Option<&mut Document> {
-        match &mut self.loaded {
-            Loaded::Ready(document) => Some(document),
+        let active = self.active;
+        match self.tabs.get_mut(active).map(|tab| &mut tab.state) {
+            Some(TabState::Ready(document)) => Some(document),
             _ => None,
         }
     }
 
     /// What the paint pass should draw. `Ready` carries the document by reference.
     pub fn state(&self) -> EditorStateView<'_> {
-        let state = EditorState {
-            scroll_line: self.scroll_line,
-            scroll_x: self.scroll_x,
+        let Some(tab) = self.tabs.get(self.active) else {
+            return EditorStateView::Hint;
         };
-        match &self.loaded {
-            Loaded::Hint => EditorStateView::Hint,
-            Loaded::Error { path, error } => EditorStateView::Error { path, error },
-            Loaded::Loading => EditorStateView::Loading,
-            Loaded::Ready(document) => EditorStateView::Ready(state, document),
+        match &tab.state {
+            TabState::Loading => EditorStateView::Loading,
+            TabState::Error { path, error } => EditorStateView::Error { path, error },
+            TabState::Ready(document) => {
+                let state = EditorState {
+                    scroll_line: document.scroll_line,
+                    scroll_x: document.scroll_x,
+                };
+                EditorStateView::Ready(state, document)
+            }
         }
     }
 
     fn apply_read(
         &mut self,
+        tab_id: u64,
         path: PathBuf,
         result: Result<LoadedText, LoadError>,
         cx: &mut Context<Self>,
     ) {
-        self.loaded = match result {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return; // Tab closed while loading; drop the result.
+        };
+        tab.state = match result {
             Ok(loaded) => {
                 let indent = detect_indent(&loaded.text);
                 let language = Language::from_extension(
                     path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
                 );
-                Loaded::Ready(Box::new(Document {
-                    buffer: TextBuffer::from_string(loaded.text),
-                    history: History::new(),
-                    selection: Selection::caret(0),
-                    path: Some(path),
-                    has_bom: loaded.has_bom,
-                    indent,
-                    language,
-                    marked_utf16: None,
-                }))
+                let title = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let mut document = Document::blank(title);
+                document.buffer = TextBuffer::from_string(loaded.text);
+                document.path = Some(path);
+                document.has_bom = loaded.has_bom;
+                document.indent = indent;
+                document.language = language;
+                TabState::Ready(Box::new(document))
             }
-            Err(error) => Loaded::Error { path, error },
+            Err(error) => TabState::Error { path, error },
         };
-        self.scroll_line = 0;
-        self.scroll_x = 0.0;
         cx.notify();
     }
 
@@ -405,9 +546,9 @@ impl Editor {
         }
         // Span adjustment only tracks forward edits; undo drops to plain
         // until the background reparse lands.
-        self.spans_revision = None;
-        self.syntax_tree = None;
-        self.pending_tree_edits.clear();
+        document.spans_revision = None;
+        document.syntax_tree = None;
+        document.pending_tree_edits.clear();
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
@@ -419,63 +560,70 @@ impl Editor {
             document.marked_utf16 = None;
             cx.notify();
         }
-        self.spans_revision = None;
-        self.syntax_tree = None;
-        self.pending_tree_edits.clear();
+        document.spans_revision = None;
+        document.syntax_tree = None;
+        document.pending_tree_edits.clear();
     }
 
-    /// Save the document to its file in the background, so the UI thread never
-    /// blocks on disk. Untitled documents have nowhere to save yet (Save As is a
-    /// later milestone), so they are left untouched.
+    /// Save the active document to its file in the background, so the UI thread
+    /// never blocks on disk. Untitled documents have nowhere to save yet
+    /// (Save As is a later milestone), so they are left untouched.
     fn save_document(&mut self, cx: &mut Context<Self>) {
-        if self.save_in_flight {
-            return;
-        }
         let Some(document) = self.document() else {
             return;
         };
+        if document.save_in_flight {
+            return;
+        }
         let Some(path) = document.path.clone() else {
             return;
         };
         let text = document.buffer.to_string();
         let has_bom = document.has_bom;
-        self.save_in_flight = true;
+        let tab_id = self.tabs[self.active].id;
+        if let Some(document) = self.document_mut() {
+            document.save_in_flight = true;
+        }
 
         cx.spawn(async move |this, cx| {
             let written = text.clone();
             let result = cx
                 .background_spawn(async move { save_text_file(&path, &written, has_bom) })
                 .await;
-            this.update(cx, |view, cx| view.apply_save_result(text, result, cx))
-                .ok();
+            this.update(cx, |view, cx| {
+                view.apply_save_result(tab_id, text, result, cx)
+            })
+            .ok();
         })
         .detach();
     }
 
-    /// Fold a finished background save back into the document. The saved marker
+    /// Fold a finished background save back into its tab. The saved marker
     /// only advances when the buffer still holds exactly what was written, so
     /// typing during the save keeps the document marked modified. A failed save
     /// leaves the modified flag set and logs the technical detail; the short
     /// user-facing message arrives with the M3 status bar.
     fn apply_save_result(
         &mut self,
+        tab_id: u64,
         saved_text: String,
         result: Result<(), FileError>,
         cx: &mut Context<Self>,
     ) {
-        self.save_in_flight = false;
+        let Some(document) = self.tab_by_id_mut(tab_id) else {
+            return; // Tab closed while saving; the write already landed.
+        };
+        document.save_in_flight = false;
         match result {
             Ok(()) => {
-                if let Some(document) = self.document_mut()
-                    && document.buffer.to_string() == saved_text
-                {
+                if document.buffer.to_string() == saved_text {
                     document.history.mark_saved();
                 }
             }
             Err(error) => {
-                let path = self
-                    .document()
-                    .and_then(|document| document.path.as_deref())
+                let path = document
+                    .path
+                    .as_deref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
                 eprintln!("Fasditor: could not save {path}: {error}");
@@ -484,54 +632,62 @@ impl Editor {
         cx.notify();
     }
 
-    /// Start a background syntax parse when the buffer revision has moved past
-    /// the last parsed one. Called from every render — renders only happen
-    /// after edits or a finished parse, so this never polls.
+    /// Start a background syntax parse for the active tab when its buffer
+    /// revision has moved past the last parsed one. Called from every render —
+    /// renders only happen after edits or a finished parse, so this never polls.
     fn maybe_reparse(&mut self, cx: &mut Context<Self>) {
-        if self.parse_in_flight {
-            return;
-        }
         let Some(document) = self.document() else {
             return;
         };
-        if !crate::highlight::is_enabled(document.language) {
+        if document.parse_in_flight || !crate::highlight::is_enabled(document.language) {
             return;
         }
         let revision = document.history.revision();
-        if self.parsed_revision == Some(revision) {
+        if document.parsed_revision == Some(revision) {
             return;
         }
         let language = document.language;
         let text = document.buffer.to_string();
-        let tree = self.syntax_tree.take();
-        self.parse_in_flight = true;
+        let tab_id = self.tabs[self.active].id;
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let tree = document.syntax_tree.take();
+        document.parse_in_flight = true;
         cx.spawn(async move |this, cx| {
             let (tree, spans) = cx
                 .background_spawn(async move { crate::highlight::parse(language, &text, tree) })
                 .await;
-            this.update(cx, |view, cx| view.apply_parse(revision, tree, spans, cx))
-                .ok();
+            this.update(cx, |view, cx| {
+                view.apply_parse(tab_id, revision, tree, spans, cx)
+            })
+            .ok();
         })
         .detach();
     }
 
-    /// Fold a finished parse back in. Spans from a superseded revision are
-    /// dropped (the newer text re-parses on the next render); the tree is kept
-    /// either way as the incremental base.
+    /// Fold a finished parse back into its tab. Spans from a superseded
+    /// revision are kept only as adjusted approximations (the newer text
+    /// re-parses on the next render); the tree is kept either way as the
+    /// incremental base.
     fn apply_parse(
         &mut self,
+        tab_id: u64,
         revision: u64,
         tree: Option<tree_sitter::Tree>,
         spans: Vec<crate::highlight::Span>,
         cx: &mut Context<Self>,
     ) {
-        self.parse_in_flight = false;
-        self.syntax_tree = tree;
+        let Some(document) = self.tab_by_id_mut(tab_id) else {
+            return; // Tab closed while parsing; drop the result.
+        };
+        document.parse_in_flight = false;
+        document.syntax_tree = tree;
         // Edits made while this parse was running could not be applied to the
         // checked-out tree; apply them now so the stored tree matches the
         // current text before it is reused.
-        let queued = std::mem::take(&mut self.pending_tree_edits);
-        if let Some(stored) = &mut self.syntax_tree {
+        let queued = std::mem::take(&mut document.pending_tree_edits);
+        if let Some(stored) = &mut document.syntax_tree {
             for edit in &queued {
                 stored.edit(edit);
             }
@@ -549,23 +705,25 @@ impl Editor {
                 edit.new_end_byte - edit.start_byte,
             );
         }
-        self.highlight_spans = Arc::new(adjusted);
-        let current = self.document().map(|document| document.history.revision());
-        if current == Some(revision) {
-            self.parsed_revision = Some(revision);
+        document.highlight_spans = Arc::new(adjusted);
+        let current = document.history.revision();
+        if current == revision {
+            document.parsed_revision = Some(revision);
         }
-        self.spans_revision = current;
+        document.spans_revision = Some(current);
         cx.notify();
     }
 
-    /// Highlight spans valid for the current buffer text, or empty ones when
-    /// they do not describe it. Forward edits keep spans adjusted (see
-    /// `note_edit`), so they stay valid while typing; undo/redo invalidate
-    /// them until the next parse.
+    /// Highlight spans valid for the active tab's current buffer text, or
+    /// empty ones when they do not describe it. Forward edits keep spans
+    /// adjusted (see `note_edit`), so they stay valid while typing; undo/redo
+    /// invalidate them until the next parse.
     pub fn highlight_spans_if_current(&self) -> Arc<Vec<crate::highlight::Span>> {
-        let current = self.document().map(|document| document.history.revision());
-        if self.spans_revision.is_some() && self.spans_revision == current {
-            self.highlight_spans.clone()
+        let Some(document) = self.document() else {
+            return Arc::new(Vec::new());
+        };
+        if document.spans_revision == Some(document.history.revision()) {
+            document.highlight_spans.clone()
         } else {
             Arc::new(Vec::new())
         }
@@ -588,22 +746,25 @@ impl Editor {
             &info.removed,
             &info.inserted,
         );
-        if let Some(tree) = &mut self.syntax_tree {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        if let Some(tree) = &mut document.syntax_tree {
             tree.edit(&edit);
-        } else if self.parse_in_flight {
-            self.pending_tree_edits.push(edit);
+        } else if document.parse_in_flight {
+            document.pending_tree_edits.push(edit);
         }
 
-        if !self.highlight_spans.is_empty() {
+        if !document.highlight_spans.is_empty() {
             let adjusted = crate::highlight::adjust_spans(
-                &self.highlight_spans,
+                &document.highlight_spans,
                 info.start_byte,
                 info.removed.len(),
                 info.inserted.len(),
             );
-            self.highlight_spans = Arc::new(adjusted);
+            document.highlight_spans = Arc::new(adjusted);
         }
-        self.spans_revision = self.document().map(|document| document.history.revision());
+        document.spans_revision = Some(document.history.revision());
     }
 
     fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
@@ -635,7 +796,7 @@ impl Editor {
             let visible = self.viewport_rows();
             let last = document.buffer.line_count().saturating_sub(1);
             let mut longest = 0usize;
-            for line in self.scroll_line..=(self.scroll_line + visible).min(last) {
+            for line in document.scroll_line..=(document.scroll_line + visible).min(last) {
                 let bounds = document.buffer.line_content_bounds(line);
                 longest = longest.max(bounds.end - bounds.start);
             }
@@ -646,10 +807,12 @@ impl Editor {
 
         let visible = self.viewport_rows();
         let margin = SCROLL_MARGIN_LINES.min(visible / 2);
-        if caret_line < self.scroll_line + margin {
-            self.scroll_line = caret_line.saturating_sub(margin);
-        } else if caret_line + margin >= self.scroll_line + visible {
-            self.scroll_line = (caret_line + margin + 1).saturating_sub(visible);
+        if let Some(document) = self.document_mut() {
+            if caret_line < document.scroll_line + margin {
+                document.scroll_line = caret_line.saturating_sub(margin);
+            } else if caret_line + margin >= document.scroll_line + visible {
+                document.scroll_line = (caret_line + margin + 1).saturating_sub(visible);
+            }
         }
 
         self.reclamp_horizontal(caret_line, caret_col, longest_chars);
@@ -658,37 +821,38 @@ impl Editor {
     /// Clamp the current `scroll_x` and, only if the caret falls outside the text
     /// viewport, move it just far enough with ~3 chars of margin.
     fn reclamp_horizontal(&mut self, caret_line: usize, caret_col: usize, longest_chars: usize) {
-        let Some((gutter, line_count)) = self.document().map(|document| {
+        let Some((gutter, current_x)) = self.document().map(|document| {
             (
                 self.gutter_width(document.buffer.line_count()),
-                document.buffer.line_count(),
+                document.scroll_x,
             )
         }) else {
             return;
         };
-        let _ = line_count;
 
         let advance = self.advance();
         let width = self.viewport.0;
-        if width <= 0.0 {
-            self.scroll_x = 0.0;
-            return;
+        let new_x = if width <= 0.0 {
+            0.0
+        } else {
+            let text_x0 = gutter + TEXT_PADDING;
+            let longest_px = text_x0 + longest_chars as f32 * advance;
+            // Caret position in text-local pixels (independent of current scroll).
+            let caret_px = text_x0 + caret_col as f32 * advance;
+            let _ = caret_line;
+            fasditor_core::scroll_x_for_caret(
+                current_x,
+                caret_px,
+                text_x0,
+                width,
+                3.0 * advance,
+                CARET_WIDTH,
+                longest_px,
+            )
+        };
+        if let Some(document) = self.document_mut() {
+            document.scroll_x = new_x;
         }
-        let text_x0 = gutter + TEXT_PADDING;
-        let longest_px = text_x0 + longest_chars as f32 * advance;
-        // Caret position in text-local pixels (independent of current scroll).
-        let caret_px = text_x0 + caret_col as f32 * advance;
-        let _ = caret_line;
-
-        self.scroll_x = fasditor_core::scroll_x_for_caret(
-            self.scroll_x,
-            caret_px,
-            text_x0,
-            width,
-            3.0 * advance,
-            CARET_WIDTH,
-            longest_px,
-        );
     }
 
     /// `(caret column, longest visible line length in chars, caret line)`.
@@ -700,7 +864,7 @@ impl Editor {
         let visible = self.viewport_rows();
         let last = document.buffer.line_count().saturating_sub(1);
         let mut longest = 0usize;
-        for line in self.scroll_line..=(self.scroll_line + visible).min(last) {
+        for line in document.scroll_line..=(document.scroll_line + visible).min(last) {
             let bounds = document.buffer.line_content_bounds(line);
             longest = longest.max(bounds.end - bounds.start);
         }
@@ -722,7 +886,7 @@ impl Editor {
                     let visible = self.viewport_rows();
                     let last = document.buffer.line_count().saturating_sub(1);
                     let mut longest = 0usize;
-                    for line in self.scroll_line..=(self.scroll_line + visible).min(last) {
+                    for line in document.scroll_line..=(document.scroll_line + visible).min(last) {
                         let bounds = document.buffer.line_content_bounds(line);
                         longest = longest.max(bounds.end - bounds.start);
                     }
@@ -735,12 +899,30 @@ impl Editor {
 
     /// Handle one key press. Returns true when the key was consumed.
     fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        let Some(document) = self.document() else {
-            return false;
-        };
         let extend = event.keystroke.modifiers.shift;
         let control = event.keystroke.modifiers.control;
         let key = event.keystroke.key.as_str();
+        // Tab management comes first: it must work with no document ready
+        // (empty window, or the active tab still loading).
+        match (key, control) {
+            ("n", true) if !extend => {
+                self.new_untitled(cx);
+                return true;
+            }
+            ("w", true) => {
+                let active = self.active;
+                self.close_tab(active, cx);
+                return true;
+            }
+            ("tab", true) => {
+                self.cycle_tab(if extend { -1 } else { 1 }, cx);
+                return true;
+            }
+            _ => {}
+        }
+        let Some(document) = self.document() else {
+            return false;
+        };
         let buffer = &document.buffer;
         let selection = document.selection;
         let rows = self.viewport_rows();
@@ -820,30 +1002,34 @@ impl Editor {
             ),
         };
         // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
+        let advance = self.advance();
+        let width = self.viewport.0;
         let horizontal = if shift { dy } else { dx };
         if horizontal != 0.0 {
-            self.scroll_x = (self.scroll_x - horizontal * self.advance() * 3.0).max(0.0);
-            // Clamp to the actual overflow so a wheel cannot leave empty space.
-            if let Some((caret_col, longest, caret_line)) = self.caret_and_longest() {
-                let width = self.viewport.0;
-                let text_x0 = self
-                    .gutter_width(self.document().map(|d| d.buffer.line_count()).unwrap_or(1))
-                    + TEXT_PADDING;
-                let longest_px = text_x0 + longest as f32 * self.advance();
-                self.scroll_x = fasditor_core::clamp_scroll_x(self.scroll_x, longest_px, width);
-                let _ = (caret_col, caret_line);
+            let text_x0 = self
+                .gutter_width(self.document().map(|d| d.buffer.line_count()).unwrap_or(1))
+                + TEXT_PADDING;
+            let longest_px = self
+                .caret_and_longest()
+                .map(|(_, longest, _)| text_x0 + longest as f32 * advance);
+            if let Some(document) = self.document_mut() {
+                document.scroll_x = (document.scroll_x - horizontal * advance * 3.0).max(0.0);
+                // Clamp to the actual overflow so a wheel cannot leave empty space.
+                if let Some(longest_px) = longest_px {
+                    document.scroll_x =
+                        fasditor_core::clamp_scroll_x(document.scroll_x, longest_px, width);
+                }
             }
         }
 
         // Vertical scrolling moves whole lines, clamped to the buffer.
         let vertical = if shift { 0.0 } else { dy };
-        if vertical != 0.0 {
-            let last = self
-                .document()
-                .map(|d| d.buffer.line_count().saturating_sub(1))
-                .unwrap_or(0);
-            let next = (self.scroll_line as f32 - vertical).clamp(0.0, last as f32) as usize;
-            self.scroll_line = next;
+        if vertical != 0.0
+            && let Some(document) = self.document_mut()
+        {
+            let last = document.buffer.line_count().saturating_sub(1);
+            let next = (document.scroll_line as f32 - vertical).clamp(0.0, last as f32) as usize;
+            document.scroll_line = next;
         }
         cx.notify();
     }
@@ -860,30 +1046,175 @@ pub enum EditorStateView<'a> {
     Ready(EditorState, &'a Document),
 }
 
+impl Editor {
+    /// Window title for the active tab: `• name - Fasditor` while modified.
+    fn window_title(&self) -> String {
+        match self.document() {
+            Some(document) => {
+                let marker = if document.history.is_modified() {
+                    "• "
+                } else {
+                    ""
+                };
+                format!("{marker}{} - Fasditor", document.title)
+            }
+            None => "Fasditor".to_string(),
+        }
+    }
+
+    /// The tab strip: one item per tab, active tab joined to the editor
+    /// surface. Clicking activates; the × (or the • on a modified tab, which
+    /// refuses to close) is the close affordance.
+    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let accent = crate::theme::to_rgba(self.theme.ui.accent);
+
+        let mut strip = gpui::div()
+            .id("tab-strip")
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(gpui::px(30.0))
+            .bg(panel)
+            .border_b_1()
+            .border_color(border);
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let (title, modified) = match &tab.state {
+                TabState::Ready(document) => {
+                    (document.title.clone(), document.history.is_modified())
+                }
+                TabState::Loading => {
+                    let name = tab
+                        .path
+                        .as_deref()
+                        .and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("…")
+                        .to_string();
+                    (name, false)
+                }
+                TabState::Error { path, .. } => {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("…")
+                        .to_string();
+                    (name, false)
+                }
+            };
+            let is_active = index == self.active;
+            let mut item = gpui::div()
+                .id(("tab", tab.id))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h_full()
+                .flex_none()
+                .cursor_pointer()
+                .bg(if is_active { editor_bg } else { panel })
+                .text_size(gpui::px(13.0))
+                .text_color(if is_active { text } else { muted })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.activate_tab(index, cx);
+                }))
+                .child(gpui::SharedString::from(title));
+            if modified {
+                item = item.child(
+                    gpui::div()
+                        .flex_none()
+                        .text_color(accent)
+                        .child(gpui::SharedString::from("•")),
+                );
+            } else {
+                item = item.child(
+                    gpui::div()
+                        .id(("tab-close", tab.id))
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(index, cx);
+                        }))
+                        .child(gpui::SharedString::from("×")),
+                );
+            }
+            strip = strip.child(item);
+        }
+        strip
+    }
+
+    /// Centered muted one-liner for the empty / loading / error states.
+    fn message_view(&self, text: &str) -> gpui::Div {
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        gpui::div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .text_size(gpui::px(FONT_SIZE))
+            .text_color(muted)
+            .child(gpui::SharedString::from(text.to_string()))
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_reparse(cx);
-        // `• Fasditor` while the buffer differs from the loaded text. Done here rather
-        // than in the parent view because this render is the one that runs on edits.
-        let modified = self.is_modified();
-        if self.title_modified != Some(modified) {
-            self.title_modified = Some(modified);
-            window.set_window_title(if modified { "• Fasditor" } else { "Fasditor" });
+        // Title follows the active tab. Done here rather than in the parent
+        // view because this render is the one that runs on edits.
+        let title = self.window_title();
+        if self.title_cache.as_deref() != Some(title.as_str()) {
+            self.title_cache = Some(title.clone());
+            window.set_window_title(&title);
         }
 
         let entity = cx.entity();
-        gpui::div()
+        let mut root = gpui::div()
             .id("editor-root")
             .track_focus(&self.focus_handle)
             .size_full()
+            .flex()
+            .flex_col()
             .on_key_down(cx.listener(|this, event, _window, cx| {
                 this.key_down(event, cx);
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let shift = event.modifiers.shift;
                 this.scroll_wheel(event.delta, shift, cx);
-            }))
-            .child(EditorElement::new(entity))
+            }));
+
+        if !self.tabs.is_empty() {
+            root = root.child(self.tab_strip(cx));
+        }
+        let body = gpui::div().flex_1().size_full();
+        root = match self.state() {
+            EditorStateView::Ready(_, _) => root.child(body.child(EditorElement::new(entity))),
+            EditorStateView::Hint => root.child(body.child(self.message_view(
+                "No file open. Use Ctrl+N for a new tab, or open a file from the terminal.",
+            ))),
+            EditorStateView::Loading => root.child(body.child(self.message_view("Loading…"))),
+            EditorStateView::Error { path, error } => {
+                let message = match error {
+                    LoadError::NotUtf8 => format!(
+                        "Can't open {}. Only UTF-8 text files are supported.",
+                        path.display()
+                    ),
+                    LoadError::Other(detail) => {
+                        format!("Can't open {}. {}", path.display(), detail)
+                    }
+                };
+                root.child(body.child(self.message_view(&message)))
+            }
+        };
+        root
     }
 }
 
@@ -1029,14 +1360,14 @@ impl EntityInputHandler for Editor {
     }
 }
 
-/// Reads the file off the UI thread, then hands the result back to the view.
-fn load_in_background(path: PathBuf, cx: &mut Context<Editor>) {
+/// Reads the file off the UI thread, then hands the result back to its tab.
+fn load_in_background(path: PathBuf, tab_id: u64, cx: &mut Context<Editor>) {
     cx.spawn(async move |this, cx| {
         let read_path = path.clone();
         let result = cx
             .background_spawn(async move { read_text_file(&read_path).map_err(load_error_of) })
             .await;
-        this.update(cx, |view, cx| view.apply_read(path, result, cx))
+        this.update(cx, |view, cx| view.apply_read(tab_id, path, result, cx))
             .ok();
     })
     .detach();

@@ -55,6 +55,10 @@ pub struct History {
     saved_id: u64,
     stored_bytes: usize,
     cap_bytes: usize,
+    /// Monotonic counter bumped by every record/undo/redo, including edits
+    /// that coalesce into an existing step (whose id does not change). This
+    /// is what `revision()` returns; step ids above are for saved-state only.
+    rev: u64,
 }
 
 impl Default for History {
@@ -78,11 +82,13 @@ impl History {
             saved_id: 0,
             stored_bytes: 0,
             cap_bytes,
+            rev: 0,
         }
     }
 
     /// Record an applied edit with the selections around it.
     pub fn record(&mut self, change: Change, kind: EditKind, before: Selection, after: Selection) {
+        self.rev += 1;
         let kind = normalize_kind(kind, &change);
         let joins = self.should_coalesce(&change, kind);
         if joins {
@@ -120,7 +126,7 @@ impl History {
     /// Used to tell when the buffer changed since some snapshot was taken
     /// (for example the last syntax parse).
     pub fn revision(&self) -> u64 {
-        self.last_undo_id()
+        self.rev
     }
 
     /// True when the buffer differs from the last saved or loaded state.
@@ -136,6 +142,7 @@ impl History {
     /// Apply the oldest? no: the most recent undo step. Returns the selection to restore.
     pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<Selection> {
         let step = self.undo.pop()?;
+        self.rev += 1;
         for change in step.changes.iter().rev() {
             let start = change.range.start;
             let end = change.end();
@@ -151,6 +158,7 @@ impl History {
     /// Apply the most recent redo step. Returns the selection to restore.
     pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<Selection> {
         let step = self.redo.pop()?;
+        self.rev += 1;
         for change in &step.changes {
             buffer.replace(change.range.clone(), &change.inserted);
         }
@@ -257,6 +265,28 @@ mod tests {
         assert_eq!(b.to_string(), "abc");
         h.undo(&mut b);
         assert_eq!(b.to_string(), "", "one undo removes the whole run");
+    }
+
+    #[test]
+    fn revision_changes_on_coalesced_typing_and_undo_redo() {
+        // Regression: revision used to be the last step id, which does not
+        // change while typing coalesces into one step — syntax reparses
+        // keyed on it never fired during a typing burst.
+        let mut b = buffer("");
+        let mut h = History::new();
+        let r0 = h.revision();
+        type_char(&mut b, &mut h, 0, "a");
+        let r1 = h.revision();
+        type_char(&mut b, &mut h, 1, "b"); // coalesces into the same step
+        let r2 = h.revision();
+        assert_ne!(r0, r1);
+        assert_ne!(r1, r2, "coalesced typing must still bump the revision");
+        h.undo(&mut b);
+        let r3 = h.revision();
+        h.redo(&mut b);
+        let r4 = h.revision();
+        assert_ne!(r2, r3);
+        assert_ne!(r3, r4);
     }
 
     #[test]

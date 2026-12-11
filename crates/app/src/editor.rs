@@ -530,17 +530,31 @@ impl Editor {
         // Edits made while this parse was running could not be applied to the
         // checked-out tree; apply them now so the stored tree matches the
         // current text before it is reused.
+        let queued = std::mem::take(&mut self.pending_tree_edits);
         if let Some(stored) = &mut self.syntax_tree {
-            for edit in self.pending_tree_edits.drain(..) {
-                stored.edit(&edit);
+            for edit in &queued {
+                stored.edit(edit);
             }
         }
+        // Fold those edits into the returned spans too, so colours appear
+        // even when the parse finished behind the buffer. `parsed_revision`
+        // only advances when the parse was exact; otherwise the next render
+        // re-parses (the folded spans are a close approximation until then).
+        let mut adjusted = spans;
+        for edit in &queued {
+            adjusted = crate::highlight::adjust_spans(
+                &adjusted,
+                edit.start_byte,
+                edit.old_end_byte - edit.start_byte,
+                edit.new_end_byte - edit.start_byte,
+            );
+        }
+        self.highlight_spans = Arc::new(adjusted);
         let current = self.document().map(|document| document.history.revision());
         if current == Some(revision) {
-            self.highlight_spans = Arc::new(spans);
             self.parsed_revision = Some(revision);
-            self.spans_revision = Some(revision);
         }
+        self.spans_revision = current;
         cx.notify();
     }
 

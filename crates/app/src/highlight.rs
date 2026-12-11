@@ -168,7 +168,52 @@ pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<
     (old_tree, Vec::new())
 }
 
-/// Parse with one grammar and query, mapping capture names to syntax keys.
+/// Map a bundled-query capture name (nvim-tree-sitter conventions) to one of
+/// our theme's syntax keys. Captures that would paint in the plain text colour
+/// return `None` and produce no span, keeping span counts (and per-frame
+/// segmentation work) down. Unknown names also return `None`.
+#[cfg(any(
+    feature = "lang-html",
+    feature = "lang-css",
+    feature = "lang-javascript"
+))]
+fn key_for_capture(name: &str) -> Option<SyntaxKey> {
+    Some(match name {
+        "comment" => SyntaxKey::Comment,
+        "keyword"
+        | "keyword.control"
+        | "keyword.conditional"
+        | "keyword.repeat"
+        | "keyword.return"
+        | "keyword.import"
+        | "keyword.exception"
+        | "label"
+        | "charset"
+        | "import"
+        | "keyframes"
+        | "media"
+        | "supports" => SyntaxKey::Keyword,
+        "keyword.operator" | "operator" => SyntaxKey::Operator,
+        "string" | "string.special" | "string.escape" | "character" => SyntaxKey::String,
+        "number" | "number.float" => SyntaxKey::Number,
+        "constant" | "constant.builtin" | "constant.character" | "boolean" => SyntaxKey::Constant,
+        "function"
+        | "function.call"
+        | "function.method"
+        | "function.builtin"
+        | "function.constructor"
+        | "constructor"
+        | "method"
+        | "method.call" => SyntaxKey::Function,
+        "type" | "type.builtin" | "namespace" | "module" => SyntaxKey::Type,
+        "property" | "variable.member" => SyntaxKey::Property,
+        "tag" => SyntaxKey::Tag,
+        "attribute" => SyntaxKey::Attribute,
+        _ => return None,
+    })
+}
+
+/// Parse with one grammar and its bundled highlight query.
 #[cfg(any(
     feature = "lang-html",
     feature = "lang-css",
@@ -178,7 +223,6 @@ fn parse_with_query(
     language: &tree_sitter::Language,
     grammar_name: &str,
     query_source: &str,
-    capture_map: &[(&str, SyntaxKey)],
     text: &str,
     old_tree: Option<Tree>,
 ) -> (Option<Tree>, Vec<Span>) {
@@ -202,12 +246,7 @@ fn parse_with_query(
     let capture_keys: Vec<Option<SyntaxKey>> = query
         .capture_names()
         .iter()
-        .map(|name| {
-            capture_map
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, key)| *key)
-        })
+        .map(|name| key_for_capture(name))
         .collect();
 
     let mut spans = Vec::new();
@@ -230,24 +269,11 @@ fn parse_with_query(
 
 #[cfg(feature = "lang-html")]
 fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    const QUERY_SOURCE: &str = r#"
-        (tag_name) @tag
-        (attribute_name) @property
-        (quoted_attribute_value) @string
-        (attribute_value) @string
-        (comment) @comment
-    "#;
     let language = tree_sitter::Language::new(tree_sitter_html::LANGUAGE);
     parse_with_query(
         &language,
         "HTML",
-        QUERY_SOURCE,
-        &[
-            ("tag", SyntaxKey::Tag),
-            ("property", SyntaxKey::Property),
-            ("string", SyntaxKey::String),
-            ("comment", SyntaxKey::Comment),
-        ],
+        tree_sitter_html::HIGHLIGHTS_QUERY,
         text,
         old_tree,
     )
@@ -255,40 +281,11 @@ fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
 
 #[cfg(feature = "lang-css")]
 fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    const QUERY_SOURCE: &str = r#"
-        (comment) @comment
-        (tag_name) @tag
-        (class_selector (class_name (identifier) @class))
-        (id_selector (id_name) @id)
-        (pseudo_class_selector (class_name (identifier) @pseudo))
-        (attribute_name) @property
-        (property_name) @property
-        (feature_name) @property
-        (string_value) @string
-        (integer_value) @number
-        (float_value) @number
-        (color_value) @constant
-        (function_name) @function
-        (important) @keyword
-    "#;
     let language = tree_sitter::Language::new(tree_sitter_css::LANGUAGE);
     parse_with_query(
         &language,
         "CSS",
-        QUERY_SOURCE,
-        &[
-            ("comment", SyntaxKey::Comment),
-            ("tag", SyntaxKey::Tag),
-            ("class", SyntaxKey::Type),
-            ("id", SyntaxKey::Type),
-            ("pseudo", SyntaxKey::Meta),
-            ("property", SyntaxKey::Property),
-            ("string", SyntaxKey::String),
-            ("number", SyntaxKey::Number),
-            ("constant", SyntaxKey::Constant),
-            ("function", SyntaxKey::Function),
-            ("keyword", SyntaxKey::Keyword),
-        ],
+        tree_sitter_css::HIGHLIGHTS_QUERY,
         text,
         old_tree,
     )
@@ -296,51 +293,13 @@ fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
 
 #[cfg(feature = "lang-javascript")]
 fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    const QUERY_SOURCE: &str = r#"
-        (comment) @comment
-        (number) @number
-        (string) @string
-        (template_string) @string
-        (regex) @regexp
-        (true) @constant
-        (false) @constant
-        (null) @constant
-        (undefined) @constant
-        (function_declaration name: (identifier) @function)
-        (generator_function_declaration name: (identifier) @function)
-        (class_declaration name: (identifier) @type)
-        (property_identifier) @property
-        [
-          "const" "let" "var" "function" "return" "if" "else" "for" "while"
-          "do" "switch" "case" "default" "break" "continue" "new" "delete"
-          "typeof" "instanceof" "in" "of" "class" "extends" "import" "export"
-          "from" "async" "await" "yield" "static"
-        ] @keyword
-        [
-          "=>" "===" "!==" "==" "!=" "&&" "||" "!" ">" "<" ">=" "<=" "+" "-"
-          "*" "/" "%" "=" "+=" "-=" "*=" "/=" "++" "--"
-        ] @operator
-    "#;
     let language = tree_sitter::Language::new(tree_sitter_javascript::LANGUAGE);
-    parse_with_query(
-        &language,
-        "JavaScript",
-        QUERY_SOURCE,
-        &[
-            ("comment", SyntaxKey::Comment),
-            ("number", SyntaxKey::Number),
-            ("string", SyntaxKey::String),
-            ("regexp", SyntaxKey::Regexp),
-            ("constant", SyntaxKey::Constant),
-            ("function", SyntaxKey::Function),
-            ("type", SyntaxKey::Type),
-            ("property", SyntaxKey::Property),
-            ("keyword", SyntaxKey::Keyword),
-            ("operator", SyntaxKey::Operator),
-        ],
-        text,
-        old_tree,
-    )
+    let query_source = format!(
+        "{}\n{}",
+        tree_sitter_javascript::HIGHLIGHT_QUERY,
+        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
+    );
+    parse_with_query(&language, "JavaScript", &query_source, text, old_tree)
 }
 
 #[cfg(all(test, feature = "lang-html"))]
@@ -356,8 +315,9 @@ mod tests {
         let has =
             |start: usize, end: usize, key: SyntaxKey| spans.contains(&Span { start, end, key });
         assert!(has(1, 4, SyntaxKey::Tag), "opening tag name: {spans:?}");
-        assert!(has(5, 10, SyntaxKey::Property), "attribute name");
-        assert!(has(11, 14, SyntaxKey::String), "quoted attribute value");
+        assert!(has(5, 10, SyntaxKey::Attribute), "attribute name");
+        // Bundled query captures the value without its quotes.
+        assert!(has(12, 13, SyntaxKey::String), "attribute value");
         assert!(has(17, 27, SyntaxKey::Comment), "comment");
         assert!(has(29, 32, SyntaxKey::Tag), "closing tag name");
     }
@@ -561,7 +521,7 @@ mod tests {
         assert!(
             spans
                 .iter()
-                .any(|span| span.key == SyntaxKey::Property && span.start == 26),
+                .any(|span| span.key == SyntaxKey::Attribute && span.start == 26),
             "attribute span shifted by the insert: {spans:?}"
         );
     }
@@ -594,9 +554,11 @@ mod css_tests {
         let (_, spans) = parse_css(text, None);
         assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
         span_of(text, &spans, "div", SyntaxKey::Tag);
-        span_of(text, &spans, "card", SyntaxKey::Type);
+        // Bundled CSS query captures class names as @property.
+        span_of(text, &spans, "card", SyntaxKey::Property);
         span_of(text, &spans, "color", SyntaxKey::Property);
-        span_of(text, &spans, "#fff", SyntaxKey::Constant);
+        // ...and hex colours as @string.
+        span_of(text, &spans, "#fff", SyntaxKey::String);
         span_of(text, &spans, "width", SyntaxKey::Property);
         span_of(text, &spans, "10px", SyntaxKey::Number);
         span_of(text, &spans, "\"hi\"", SyntaxKey::String);
@@ -608,7 +570,8 @@ mod css_tests {
         let text = "a:hover { width: calc(100% - 10px); margin: 1.5em !important; }";
         let (_, spans) = parse_css(text, None);
         span_of(text, &spans, "a", SyntaxKey::Tag);
-        span_of(text, &spans, "hover", SyntaxKey::Meta);
+        // Bundled CSS query captures pseudo-classes as @attribute.
+        span_of(text, &spans, "hover", SyntaxKey::Attribute);
         span_of(text, &spans, "calc", SyntaxKey::Function);
         span_of(text, &spans, "1.5em", SyntaxKey::Number);
         span_of(text, &spans, "!important", SyntaxKey::Keyword);
@@ -655,11 +618,13 @@ mod js_tests {
         let text = "class Foo extends Bar {}\nconst t = `a ${x}`; const b = true; const r = /ab+/;";
         let (_, spans) = parse_javascript(text, None);
         span_of(text, &spans, "class", SyntaxKey::Keyword);
-        span_of(text, &spans, "Foo", SyntaxKey::Type);
+        // Bundled JS query captures class names as @function.
+        span_of(text, &spans, "Foo", SyntaxKey::Function);
         span_of(text, &spans, "extends", SyntaxKey::Keyword);
         span_of(text, &spans, "`a ${x}`", SyntaxKey::String);
         span_of(text, &spans, "true", SyntaxKey::Constant);
-        span_of(text, &spans, "/ab+/", SyntaxKey::Regexp);
+        // ...and regex literals as @string (no @regexp capture at this version).
+        span_of(text, &spans, "/ab+/", SyntaxKey::String);
     }
 
     #[test]

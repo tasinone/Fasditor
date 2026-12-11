@@ -195,25 +195,40 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
         | "supports" => SyntaxKey::Keyword,
         "keyword.operator" | "operator" => SyntaxKey::Operator,
         "string" | "string.special" | "string.escape" | "character" => SyntaxKey::String,
+        "string.regex" => SyntaxKey::Regexp,
         "number" | "number.float" => SyntaxKey::Number,
-        "constant" | "constant.builtin" | "constant.character" | "boolean" => SyntaxKey::Constant,
+        "constant"
+        | "constant.builtin"
+        | "constant.character"
+        | "boolean"
+        | "constant.builtin.boolean"
+        | "constant.builtin.null" => SyntaxKey::Constant,
+        // Athas paints builtin functions/variables pink (their dedicated
+        // builtin roles). Our pink slot is Tag in both shipped themes
+        // (#f38ba8 / #d20f39 — the same hexes Athas uses for builtins).
+        "function.builtin" | "variable.builtin" => SyntaxKey::Tag,
         "function"
         | "function.call"
         | "function.method"
-        | "function.builtin"
         | "function.constructor"
-        | "constructor"
         | "method"
         | "method.call" => SyntaxKey::Function,
-        "type" | "type.builtin" | "namespace" | "module" => SyntaxKey::Type,
+        "constructor" | "type" | "type.builtin" | "namespace" | "module" => SyntaxKey::Type,
         "property" | "variable.member" => SyntaxKey::Property,
+        // Athas's parameter colour (#eba0ac / #e64553) is our Invalid slot in
+        // both themes; parameters are the only capture mapped there.
+        "variable.parameter" => SyntaxKey::Invalid,
         "tag" => SyntaxKey::Tag,
         "attribute" => SyntaxKey::Attribute,
         _ => return None,
     })
 }
 
-/// Parse with one grammar and its bundled highlight query.
+/// Parse with one grammar and its bundled highlight query, optionally followed
+/// by override queries (later sources win). An override span suppresses a
+/// lower-priority span over the exact same byte range — the common case for
+/// re-colouring one token kind — and the stable sort by start then puts the
+/// winning span first for the painter's first-span-wins segmentation.
 #[cfg(any(
     feature = "lang-html",
     feature = "lang-css",
@@ -222,10 +237,11 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
 fn parse_with_query(
     language: &tree_sitter::Language,
     grammar_name: &str,
-    query_source: &str,
+    query_sources: &[&str],
     text: &str,
     old_tree: Option<Tree>,
 ) -> (Option<Tree>, Vec<Span>) {
+    use std::collections::HashSet;
     use tree_sitter::{Parser, Query, QueryCursor};
 
     let mut parser = Parser::new();
@@ -236,30 +252,36 @@ fn parse_with_query(
     let Some(tree) = parser.parse(text, old_tree.as_ref()) else {
         return (old_tree, Vec::new());
     };
-    let query = match Query::new(language, query_source) {
-        Ok(query) => query,
-        Err(error) => {
-            eprintln!("Fasditor: {grammar_name} highlight query is invalid: {error}");
-            return (Some(tree), Vec::new());
-        }
-    };
-    let capture_keys: Vec<Option<SyntaxKey>> = query
-        .capture_names()
-        .iter()
-        .map(|name| key_for_capture(name))
-        .collect();
-
-    let mut spans = Vec::new();
-    let mut cursor = QueryCursor::new();
     let root = tree.root_node();
-    for query_match in cursor.matches(&query, root, text.as_bytes()) {
-        for capture in query_match.captures {
-            if let Some(key) = capture_keys[capture.index as usize] {
-                spans.push(Span {
-                    start: capture.node.start_byte(),
-                    end: capture.node.end_byte(),
-                    key,
-                });
+    let mut spans: Vec<Span> = Vec::new();
+    let mut taken: HashSet<(usize, usize)> = HashSet::new();
+    // Highest priority (last source) first, so its spans claim their ranges.
+    for query_source in query_sources.iter().rev() {
+        let query = match Query::new(language, query_source) {
+            Ok(query) => query,
+            Err(error) => {
+                eprintln!("Fasditor: {grammar_name} highlight query is invalid: {error}");
+                continue;
+            }
+        };
+        let capture_keys: Vec<Option<SyntaxKey>> = query
+            .capture_names()
+            .iter()
+            .map(|name| key_for_capture(name))
+            .collect();
+        let mut cursor = QueryCursor::new();
+        for query_match in cursor.matches(&query, root, text.as_bytes()) {
+            for capture in query_match.captures {
+                if let Some(key) = capture_keys[capture.index as usize] {
+                    let span = Span {
+                        start: capture.node.start_byte(),
+                        end: capture.node.end_byte(),
+                        key,
+                    };
+                    if taken.insert((span.start, span.end)) {
+                        spans.push(span);
+                    }
+                }
             }
         }
     }
@@ -273,7 +295,7 @@ fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
     parse_with_query(
         &language,
         "HTML",
-        tree_sitter_html::HIGHLIGHTS_QUERY,
+        &[tree_sitter_html::HIGHLIGHTS_QUERY],
         text,
         old_tree,
     )
@@ -281,11 +303,17 @@ fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
 
 #[cfg(feature = "lang-css")]
 fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // Overrides matching Athas: function names paint as builtins (pink), and
+    // the universal selector as a constant (peach) instead of bundled @tag.
+    const OVERRIDE: &str = r#"
+        (function_name) @function.builtin
+        (universal_selector) @constant
+    "#;
     let language = tree_sitter::Language::new(tree_sitter_css::LANGUAGE);
     parse_with_query(
         &language,
         "CSS",
-        tree_sitter_css::HIGHLIGHTS_QUERY,
+        &[tree_sitter_css::HIGHLIGHTS_QUERY, OVERRIDE],
         text,
         old_tree,
     )
@@ -293,13 +321,36 @@ fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
 
 #[cfg(feature = "lang-javascript")]
 fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // Override matching Athas: colour formal parameters (the bundled query
+    // leaves them plain) and namespace imports as types.
+    const OVERRIDE: &str = r#"
+        (formal_parameters
+          [
+            (identifier) @variable.parameter
+            (assignment_pattern left: (identifier) @variable.parameter)
+            (rest_pattern (identifier) @variable.parameter)
+            (array_pattern (identifier) @variable.parameter)
+            (object_pattern
+              [
+                (pair_pattern value: (identifier) @variable.parameter)
+                (shorthand_property_identifier_pattern) @variable.parameter
+              ])
+          ])
+        (arrow_function parameter: (identifier) @variable.parameter)
+        (namespace_import (identifier) @namespace)
+    "#;
     let language = tree_sitter::Language::new(tree_sitter_javascript::LANGUAGE);
-    let query_source = format!(
-        "{}\n{}",
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
-    );
-    parse_with_query(&language, "JavaScript", &query_source, text, old_tree)
+    parse_with_query(
+        &language,
+        "JavaScript",
+        &[
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+            OVERRIDE,
+        ],
+        text,
+        old_tree,
+    )
 }
 
 #[cfg(all(test, feature = "lang-html"))]
@@ -572,9 +623,20 @@ mod css_tests {
         span_of(text, &spans, "a", SyntaxKey::Tag);
         // Bundled CSS query captures pseudo-classes as @attribute.
         span_of(text, &spans, "hover", SyntaxKey::Attribute);
-        span_of(text, &spans, "calc", SyntaxKey::Function);
+        // CSS override: function names paint as builtins (pink), like Athas.
+        span_of(text, &spans, "calc", SyntaxKey::Tag);
         span_of(text, &spans, "1.5em", SyntaxKey::Number);
         span_of(text, &spans, "!important", SyntaxKey::Keyword);
+    }
+
+    #[test]
+    fn css_overrides_match_athas_for_functions_and_universal() {
+        let text = "* { color: rgba(15, 23, 42, 0.75); }";
+        let (_, spans) = parse_css(text, None);
+        // Universal selector: peach constant, not bundled @tag pink.
+        span_of(text, &spans, "*", SyntaxKey::Constant);
+        // Function name: pink builtin, not bundled @function blue.
+        span_of(text, &spans, "rgba", SyntaxKey::Tag);
     }
 
     #[test]
@@ -618,13 +680,24 @@ mod js_tests {
         let text = "class Foo extends Bar {}\nconst t = `a ${x}`; const b = true; const r = /ab+/;";
         let (_, spans) = parse_javascript(text, None);
         span_of(text, &spans, "class", SyntaxKey::Keyword);
-        // Bundled JS query captures class names as @function.
-        span_of(text, &spans, "Foo", SyntaxKey::Function);
+        // Bundled JS query captures class names as @constructor → Type (yellow).
+        span_of(text, &spans, "Foo", SyntaxKey::Type);
         span_of(text, &spans, "extends", SyntaxKey::Keyword);
         span_of(text, &spans, "`a ${x}`", SyntaxKey::String);
         span_of(text, &spans, "true", SyntaxKey::Constant);
         // ...and regex literals as @string (no @regexp capture at this version).
         span_of(text, &spans, "/ab+/", SyntaxKey::String);
+    }
+
+    #[test]
+    fn js_builtins_and_parameters_match_athas() {
+        let text = "function f(alpha) { return document.title + this.x; }";
+        let (_, spans) = parse_javascript(text, None);
+        // @variable.builtin (via #match? globals and `this`) paints pink.
+        span_of(text, &spans, "document", SyntaxKey::Tag);
+        span_of(text, &spans, "this", SyntaxKey::Tag);
+        // Parameters take Athas's parameter colour via the Invalid slot.
+        span_of(text, &spans, "alpha", SyntaxKey::Invalid);
     }
 
     #[test]

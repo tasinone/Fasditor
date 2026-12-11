@@ -14,3 +14,12 @@ fasditor-core = { path = "../core" }
 # Pinned exactly: GPUI is pre-1.0 and breaks between versions. See docs/DECISIONS.md.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false }
+
+# Syntax highlighting grammars, one feature per language (AGENTS.md section 3).
+# Grammar crates must all accept the same tree-sitter major version.
+tree-sitter = "0.23"
+tree-sitter-html = { version = "0.23", optional = true }
+
+[features]
+default = ["lang-html"]
+lang-html = ["dep:tree-sitter-html"]

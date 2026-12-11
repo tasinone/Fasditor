@@ -41,6 +41,9 @@ struct Row {
     key: u64,
     number: String,
     text: String,
+    /// Highlight segments covering `text`: (byte length, syntax kind);
+    /// `None` is unhighlighted base text. Empty for a plain line.
+    runs: Vec<(usize, Option<fasditor_core::SyntaxKey>)>,
     is_active: bool,
     caret_col: Option<usize>,
     selection: Option<SelectionPart>,
@@ -133,6 +136,7 @@ impl Element for EditorElement {
         let (rows, gutter, scroll_x, font_error) = {
             let editor = self.editor.read(cx);
             let font_error = editor.font.error.clone();
+            let spans = editor.highlight_spans_if_current();
             let EditorStateView::Ready(state, document) = editor.state() else {
                 return;
             };
@@ -179,10 +183,19 @@ impl Element for EditorElement {
                     }
                 };
 
+                // Highlight segments for this line (byte lengths, clamped to
+                // char boundaries of the actual line text).
+                let runs = crate::highlight::line_runs(
+                    &spans,
+                    &text,
+                    document.buffer.byte_of_char(content.start),
+                );
+
                 rows.push(Row {
-                    key: line_key(&text, f32::from(font_size)),
+                    key: line_key(&text, f32::from(font_size), &runs),
                     number: (line + 1).to_string(),
                     text,
+                    runs,
                     is_active: line == caret_line && caret_empty,
                     caret_col,
                     selection: selection_part,
@@ -195,16 +208,6 @@ impl Element for EditorElement {
 
         // Cache shaped lines so an idle repaint shapes nothing.
         let shaped_lines: Vec<gpui::ShapedLine> = {
-            let runs = |len: usize, color: gpui::Hsla| {
-                [TextRun {
-                    len,
-                    font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }]
-            };
             let mut cache = std::mem::take(
                 &mut self
                     .editor
@@ -216,10 +219,48 @@ impl Element for EditorElement {
                     shaped.push(line.clone());
                     continue;
                 }
+                let text_runs: Vec<TextRun> = if row.runs.is_empty() {
+                    vec![TextRun {
+                        len: row.text.len(),
+                        font: font.clone(),
+                        color: text_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }]
+                } else {
+                    row.runs
+                        .iter()
+                        .map(|(len, key)| {
+                            let (run_font, color) = match key {
+                                Some(key) => {
+                                    let syntax = theme.syntax_color(*key);
+                                    let mut run_font = font.clone();
+                                    if syntax.bold {
+                                        run_font.weight = gpui::FontWeight::BOLD;
+                                    }
+                                    if syntax.italic {
+                                        run_font.style = gpui::FontStyle::Italic;
+                                    }
+                                    (run_font, crate::theme::to_rgba(syntax.color).into())
+                                }
+                                None => (font.clone(), text_color.into()),
+                            };
+                            TextRun {
+                                len: *len,
+                                font: run_font,
+                                color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }
+                        })
+                        .collect()
+                };
                 let line = window.text_system().shape_line(
                     SharedString::from(row.text.clone()),
                     font_size,
-                    &runs(row.text.len(), text_color.into()),
+                    &text_runs,
                     None,
                 );
                 cache.insert(row.key, line.clone());

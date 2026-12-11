@@ -56,6 +56,13 @@ impl TextBuffer {
         text
     }
 
+    /// Byte offset of a char position, clamped to the buffer. Used to hand
+    /// byte ranges to tree-sitter, which counts bytes.
+    pub fn byte_of_char(&self, char_index: usize) -> usize {
+        let index = char_index.min(self.rope.len_chars());
+        self.rope.char_to_byte(index)
+    }
+
     /// Total number of chars. All editor positions are char offsets into this space.
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
@@ -213,5 +220,18 @@ mod tests {
     fn line_ending_strings() {
         assert_eq!(LineEnding::Lf.as_str(), "\n");
         assert_eq!(LineEnding::CrLf.as_str(), "\r\n");
+    }
+
+    #[test]
+    fn byte_of_char_counts_utf8_bytes() {
+        // 'é' is 2 bytes, '世' is 3 bytes.
+        let buffer = TextBuffer::from_string("aé世b".to_string());
+        assert_eq!(buffer.byte_of_char(0), 0);
+        assert_eq!(buffer.byte_of_char(1), 1);
+        assert_eq!(buffer.byte_of_char(2), 3);
+        assert_eq!(buffer.byte_of_char(3), 6);
+        assert_eq!(buffer.byte_of_char(4), 7);
+        // Past the end clamps to the total byte length.
+        assert_eq!(buffer.byte_of_char(99), 7);
     }
 }

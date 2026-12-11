@@ -115,6 +115,14 @@ impl History {
         self.open_step = None;
     }
 
+    /// A token that changes on every recorded edit, undo and redo.
+    ///
+    /// Used to tell when the buffer changed since some snapshot was taken
+    /// (for example the last syntax parse).
+    pub fn revision(&self) -> u64 {
+        self.last_undo_id()
+    }
+
     /// True when the buffer differs from the last saved or loaded state.
     pub fn is_modified(&self) -> bool {
         self.last_undo_id() != self.saved_id

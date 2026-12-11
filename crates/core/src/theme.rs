@@ -127,6 +127,34 @@ pub struct SyntaxColors {
     pub invalid: SyntaxColor,
 }
 
+/// One syntax token kind, mirroring the `syntax` keys of a theme file.
+///
+/// Highlighting maps tree-sitter captures onto these keys (see `Theme::syntax`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxKey {
+    Comment,
+    Keyword,
+    Operator,
+    String,
+    Number,
+    Constant,
+    Function,
+    Variable,
+    Property,
+    Type,
+    Tag,
+    Attribute,
+    Punctuation,
+    Meta,
+    Regexp,
+    Heading,
+    Link,
+    Emphasis,
+    Strong,
+    Quote,
+    Invalid,
+}
+
 /// A parsed, validated theme.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theme {
@@ -134,6 +162,35 @@ pub struct Theme {
     pub kind: ThemeKind,
     pub ui: UiColors,
     pub syntax: SyntaxColors,
+}
+
+impl Theme {
+    /// The color for one syntax token kind.
+    pub fn syntax_color(&self, key: SyntaxKey) -> SyntaxColor {
+        match key {
+            SyntaxKey::Comment => self.syntax.comment,
+            SyntaxKey::Keyword => self.syntax.keyword,
+            SyntaxKey::Operator => self.syntax.operator,
+            SyntaxKey::String => self.syntax.string,
+            SyntaxKey::Number => self.syntax.number,
+            SyntaxKey::Constant => self.syntax.constant,
+            SyntaxKey::Function => self.syntax.function,
+            SyntaxKey::Variable => self.syntax.variable,
+            SyntaxKey::Property => self.syntax.property,
+            SyntaxKey::Type => self.syntax.type_color,
+            SyntaxKey::Tag => self.syntax.tag,
+            SyntaxKey::Attribute => self.syntax.attribute,
+            SyntaxKey::Punctuation => self.syntax.punctuation,
+            SyntaxKey::Meta => self.syntax.meta,
+            SyntaxKey::Regexp => self.syntax.regexp,
+            SyntaxKey::Heading => self.syntax.heading,
+            SyntaxKey::Link => self.syntax.link,
+            SyntaxKey::Emphasis => self.syntax.emphasis,
+            SyntaxKey::Strong => self.syntax.strong,
+            SyntaxKey::Quote => self.syntax.quote,
+            SyntaxKey::Invalid => self.syntax.invalid,
+        }
+    }
 }
 
 /// Why a theme file could not be used.

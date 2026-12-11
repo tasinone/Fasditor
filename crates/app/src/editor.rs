@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    EditKind, FileError, History, Indent, LoadedText, Selection, TextBuffer, Theme, detect_indent,
-    edit, movement, normalize_line_endings, read_text_file, save_text_file,
+    EditKind, FileError, History, Indent, Language, LoadedText, Selection, TextBuffer, Theme,
+    detect_indent, edit, movement, normalize_line_endings, read_text_file, save_text_file,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta,
@@ -30,12 +30,22 @@ const SCROLL_MARGIN_LINES: usize = 3;
 /// Horizontal padding inside the gutter and between gutter and code.
 pub const TEXT_PADDING: f32 = 8.0;
 
-/// Hash of a line's text combined with the font size, used as the cache key.
-pub fn line_key(text: &str, font_size: f32) -> u64 {
+/// Hash of a line's text, font size and highlight runs, used as the cache key.
+/// Runs are `(byte length, syntax kind)` segments covering the line; `None`
+/// means unhighlighted base text.
+pub fn line_key(
+    text: &str,
+    font_size: f32,
+    runs: &[(usize, Option<fasditor_core::SyntaxKey>)],
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     font_size.to_bits().hash(&mut hasher);
+    for (len, key) in runs {
+        len.hash(&mut hasher);
+        key.map(|key| key as u8).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -57,6 +67,8 @@ pub struct Document {
     pub has_bom: bool,
     /// Indentation style detected when the file opened; Tab uses it.
     pub indent: Indent,
+    /// Language detected from the file extension; drives syntax highlighting.
+    pub language: Language,
     /// UTF-16 range of an in-progress IME composition, when the platform marks one.
     pub marked_utf16: Option<Range<usize>>,
 }
@@ -93,6 +105,15 @@ pub struct Editor {
     /// True while a background save is running, so held-down Ctrl+S cannot queue
     /// overlapping saves to the same file.
     save_in_flight: bool,
+    /// Previous syntax tree, handed to the next background parse so it only
+    /// re-analyzes what changed. `None` while a parse is running.
+    syntax_tree: Option<tree_sitter::Tree>,
+    /// Highlight spans for `parsed_revision`, read by the paint pass.
+    pub highlight_spans: Arc<Vec<crate::highlight::Span>>,
+    /// Buffer revision the current spans were parsed from.
+    parsed_revision: Option<u64>,
+    /// True while a background parse is running.
+    parse_in_flight: bool,
 }
 
 impl Editor {
@@ -117,6 +138,10 @@ impl Editor {
             focus_handle,
             font,
             theme,
+            syntax_tree: None,
+            highlight_spans: Arc::new(Vec::new()),
+            parsed_revision: None,
+            parse_in_flight: false,
             scroll_line: 0,
             scroll_x: 0.0,
             viewport: (0.0, 0.0),
@@ -181,6 +206,9 @@ impl Editor {
         self.loaded = match result {
             Ok(loaded) => {
                 let indent = detect_indent(&loaded.text);
+                let language = Language::from_extension(
+                    path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
+                );
                 Loaded::Ready(Box::new(Document {
                     buffer: TextBuffer::from_string(loaded.text),
                     history: History::new(),
@@ -188,6 +216,7 @@ impl Editor {
                     path: Some(path),
                     has_bom: loaded.has_bom,
                     indent,
+                    language,
                     marked_utf16: None,
                 }))
             }
@@ -401,6 +430,69 @@ impl Editor {
             }
         }
         cx.notify();
+    }
+
+    /// Start a background syntax parse when the buffer revision has moved past
+    /// the last parsed one. Called from every render — renders only happen
+    /// after edits or a finished parse, so this never polls.
+    fn maybe_reparse(&mut self, cx: &mut Context<Self>) {
+        if self.parse_in_flight {
+            return;
+        }
+        let Some(document) = self.document() else {
+            return;
+        };
+        if !crate::highlight::is_enabled(document.language) {
+            return;
+        }
+        let revision = document.history.revision();
+        if self.parsed_revision == Some(revision) {
+            return;
+        }
+        let language = document.language;
+        let text = document.buffer.to_string();
+        let tree = self.syntax_tree.take();
+        self.parse_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let (tree, spans) = cx
+                .background_spawn(async move { crate::highlight::parse(language, &text, tree) })
+                .await;
+            this.update(cx, |view, cx| view.apply_parse(revision, tree, spans, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Fold a finished parse back in. Spans from a superseded revision are
+    /// dropped (the newer text re-parses on the next render); the tree is kept
+    /// either way as the incremental base.
+    fn apply_parse(
+        &mut self,
+        revision: u64,
+        tree: Option<tree_sitter::Tree>,
+        spans: Vec<crate::highlight::Span>,
+        cx: &mut Context<Self>,
+    ) {
+        self.parse_in_flight = false;
+        self.syntax_tree = tree;
+        let current = self.document().map(|document| document.history.revision());
+        if current == Some(revision) {
+            self.highlight_spans = Arc::new(spans);
+            self.parsed_revision = Some(revision);
+        }
+        cx.notify();
+    }
+
+    /// Highlight spans valid for the current buffer text, or empty ones when
+    /// the last parse is stale. Spans from an older revision must never be
+    /// painted on newer text: their byte offsets can land mid-character.
+    pub fn highlight_spans_if_current(&self) -> Arc<Vec<crate::highlight::Span>> {
+        let current = self.document().map(|document| document.history.revision());
+        if self.parsed_revision.is_some() && self.parsed_revision == current {
+            self.highlight_spans.clone()
+        } else {
+            Arc::new(Vec::new())
+        }
     }
 
     fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
@@ -655,6 +747,7 @@ pub enum EditorStateView<'a> {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.maybe_reparse(cx);
         // `• Fasditor` while the buffer differs from the loaded text. Done here rather
         // than in the parent view because this render is the one that runs on edits.
         let modified = self.is_modified();

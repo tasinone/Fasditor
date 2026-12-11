@@ -3,6 +3,7 @@
 mod editor;
 mod editor_element;
 mod font;
+mod highlight;
 mod theme;
 
 use std::path::PathBuf;

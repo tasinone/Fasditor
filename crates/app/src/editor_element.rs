@@ -1,18 +1,19 @@
 //! Custom element that paints the editor: gutter, visible lines, selection,
 //! active-line highlight and the caret.
 //!
-//! Each frame first extracts the visible rows as owned data (releasing the borrow on
-//! the app context), then shapes and paints them. Only visible lines are shaped, and
-//! shaping goes through GPUI's line cache, so scrolling reuses shaped text and an edit
-//! only re-shapes the lines whose text changed. Nothing scales with file size.
+//! Only the lines inside the viewport are shaped, and shaped lines are cached per
+//! (text hash, font size) so idle repaints do no shaping at all and an edit only
+//! re-shapes the lines whose text actually changed. The gutter is fixed on the left:
+//! text, selection and caret are clipped to the area to its right, and the gutter
+//! background plus numbers are painted last so scrolled text can never show through.
 
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    Window, fill, point, px, relative, size,
+    InspectorElementId, LayoutId, Pixels, SharedString, Style, TextAlign, TextRun, Window, fill,
+    point, px, relative, size,
 };
 
-use crate::editor::{CARET_WIDTH, Editor, EditorStateView, LINE_HEIGHT, TEXT_PADDING, char_width};
+use crate::editor::{CARET_WIDTH, Editor, EditorStateView, LINE_HEIGHT, TEXT_PADDING, line_key};
 use crate::theme_tmp::{
     ACTIVE_LINE, CURSOR, EDITOR, LINE_NUMBER, LINE_NUMBER_ACTIVE, SELECTION, TEXT,
 };
@@ -37,6 +38,8 @@ enum SelectionPart {
 
 /// One visible row, fully owned so painting needs no borrow of the document.
 struct Row {
+    /// Cache key for the shaped line.
+    key: u64,
     number: String,
     text: String,
     is_active: bool,
@@ -80,7 +83,7 @@ impl Element for EditorElement {
     ) -> Self::PrepaintState {
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.editor.update(cx, |editor, _cx| {
-            editor.viewport = (width, height);
+            editor.on_resize(width, height);
         });
     }
 
@@ -103,15 +106,19 @@ impl Element for EditorElement {
 
         window.paint_quad(fill(bounds, EDITOR));
 
-        // Font information is window-only, so gather it before touching the editor.
         let mut text_style = window.text_style();
         text_style.color = TEXT.into();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
-        let font = text_style.font();
+        let mut font = text_style.font();
+
+        let advance = self.editor.read(cx).advance();
+        let font_family = self.editor.read(cx).font.family.clone();
+        font.family = font_family;
 
         // Extract this frame's rows as owned data, then drop the borrow on `cx`.
-        let (rows, gutter, scroll_x) = {
+        let (rows, gutter, scroll_x, font_error) = {
             let editor = self.editor.read(cx);
+            let font_error = editor.font.error.clone();
             let EditorStateView::Ready(state, document) = editor.state() else {
                 return;
             };
@@ -159,6 +166,7 @@ impl Element for EditorElement {
                 };
 
                 rows.push(Row {
+                    key: line_key(&text, f32::from(font_size)),
                     number: (line + 1).to_string(),
                     text,
                     is_active: line == caret_line && caret_empty,
@@ -167,27 +175,111 @@ impl Element for EditorElement {
                 });
             }
 
-            let digits = line_count.to_string().len().max(2);
-            let gutter = px(digits as f32 * char_width() + TEXT_PADDING * 2.0);
-            (rows, gutter, state.scroll_x)
+            let gutter = editor.gutter_width(line_count);
+            (rows, px(gutter), state.scroll_x, font_error)
+        };
+
+        // Cache shaped lines so an idle repaint shapes nothing.
+        let shaped_lines: Vec<gpui::ShapedLine> = {
+            let runs = |len: usize, color: gpui::Hsla| {
+                [TextRun {
+                    len,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+            let mut cache = std::mem::take(&mut self.editor.update(cx, |editor, _| {
+                std::mem::take(&mut editor.line_cache)
+            }));
+            let mut shaped = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Some(line) = cache.get(&row.key) {
+                    shaped.push(line.clone());
+                    continue;
+                }
+                let line = window.text_system().shape_line(
+                    SharedString::from(row.text.clone()),
+                    font_size,
+                    &runs(row.text.len(), TEXT.into()),
+                    None,
+                );
+                cache.insert(row.key, line.clone());
+                shaped.push(line);
+            }
+            self.editor
+                .update(cx, |editor, _| editor.line_cache = cache);
+            shaped
         };
 
         let text_left = bounds.left() + gutter + px(TEXT_PADDING);
         let scroll_x = px(scroll_x);
+        // Text viewport: everything to the right of the gutter.
+        let text_bounds = Bounds::new(
+            point(bounds.left() + gutter, bounds.top()),
+            size(bounds.size.width - gutter, bounds.size.height),
+        );
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (row_index, row) in rows.iter().enumerate() {
+        // Pass 1: background + active line + selection + text + caret, clipped to the
+        // text area so nothing can cross under the gutter.
+        window.with_content_mask(Some(ContentMask { bounds: text_bounds }), |window| {
+            for (row_index, (row, shaped)) in rows.iter().zip(shaped_lines.iter()).enumerate() {
                 let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
 
                 if row.is_active {
                     let band = Bounds::new(
-                        point(bounds.left(), top),
-                        size(bounds.size.width, px(LINE_HEIGHT)),
+                        point(text_bounds.left(), top),
+                        size(text_bounds.size.width, px(LINE_HEIGHT)),
                     );
                     window.paint_quad(fill(band, ACTIVE_LINE));
                 }
 
-                // Line number, right aligned inside the gutter.
+                if let Some(part) = &row.selection {
+                    let rect = match part {
+                        SelectionPart::Within(start, end) => {
+                            let x0 = shaped.x_for_index(byte_index_for_char(&row.text, *start));
+                            let x1 = shaped.x_for_index(byte_index_for_char(&row.text, *end));
+                            Some((x0, (x1 - x0).max(px(0.))))
+                        }
+                        SelectionPart::PastEnd => Some((shaped.width(), px(advance))),
+                    };
+                    if let Some((x, width)) = rect {
+                        let shifted = Bounds::new(
+                            point(text_left + x - scroll_x, top),
+                            size(width, px(LINE_HEIGHT)),
+                        );
+                        window.paint_quad(fill(shifted, SELECTION));
+                    }
+                }
+
+                shaped
+                    .paint(
+                        point(text_left - scroll_x, top),
+                        px(LINE_HEIGHT),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+
+                if let Some(col) = row.caret_col {
+                    let x = text_left + shaped.x_for_index(byte_index_for_char(&row.text, col))
+                        - scroll_x;
+                    let caret = Bounds::new(point(x, top), size(px(CARET_WIDTH), px(LINE_HEIGHT)));
+                    window.paint_quad(fill(caret, CURSOR));
+                }
+            }
+        });
+
+        // Pass 2: gutter background and numbers, drawn last and on top.
+        let gutter_bounds = Bounds::new(bounds.origin, size(gutter, bounds.size.height));
+        window.paint_quad(fill(gutter_bounds, EDITOR));
+        window.with_content_mask(Some(ContentMask { bounds: gutter_bounds }), |window| {
+            for (row_index, row) in rows.iter().enumerate() {
+                let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
                 let number_runs = [TextRun {
                     len: row.number.len(),
                     font: font.clone(),
@@ -217,62 +309,36 @@ impl Element for EditorElement {
                         cx,
                     )
                     .ok();
-
-                // The line's text.
-                let text_runs = [TextRun {
-                    len: row.text.len(),
-                    font: font.clone(),
-                    color: TEXT.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }];
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(row.text.clone()),
-                    font_size,
-                    &text_runs,
-                    None,
-                );
-
-                if let Some(part) = &row.selection {
-                    let rect = match part {
-                        SelectionPart::Within(start, end) => {
-                            let x0 = shaped.x_for_index(byte_index_for_char(&row.text, *start));
-                            let x1 = shaped.x_for_index(byte_index_for_char(&row.text, *end));
-                            Some((x0, (x1 - x0).max(px(0.))))
-                        }
-                        // A selected line break: one space-width past the last glyph.
-                        SelectionPart::PastEnd => Some((shaped.width(), px(char_width()))),
-                    };
-                    if let Some((x, width)) = rect {
-                        let shifted = Bounds::new(
-                            point(text_left + x - scroll_x, top),
-                            size(width, px(LINE_HEIGHT)),
-                        );
-                        window.paint_quad(fill(shifted, SELECTION));
-                    }
-                }
-
-                shaped
-                    .paint(
-                        point(text_left - scroll_x, top),
-                        px(LINE_HEIGHT),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-
-                // Caret: a 2 px bar at the head's column.
-                if let Some(col) = row.caret_col {
-                    let x = text_left + shaped.x_for_index(byte_index_for_char(&row.text, col))
-                        - scroll_x;
-                    let caret = Bounds::new(point(x, top), size(px(CARET_WIDTH), px(LINE_HEIGHT)));
-                    window.paint_quad(fill(caret, CURSOR));
-                }
             }
         });
+
+        // A font failure is never silently hidden: it is reported in the status line.
+        if let Some(message) = font_error {
+            let notice_runs = [TextRun {
+                len: message.len(),
+                font: font.clone(),
+                color: LINE_NUMBER_ACTIVE.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let shaped = window.text_system().shape_line(
+                SharedString::from(message),
+                font_size,
+                &notice_runs,
+                None,
+            );
+            shaped
+                .paint(
+                    point(bounds.left() + px(TEXT_PADDING), bounds.bottom() - px(LINE_HEIGHT)),
+                    px(LINE_HEIGHT),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
+        }
     }
 }
 
@@ -283,7 +349,3 @@ fn byte_index_for_char(text: &str, chars: usize) -> usize {
         .map(|(index, _)| index)
         .unwrap_or(text.len())
 }
-
-/// Kept for the shaping helpers' type inference.
-#[allow(dead_code)]
-fn _assert_shaped(_: &ShapedLine) {}

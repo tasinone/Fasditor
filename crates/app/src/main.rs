@@ -2,6 +2,7 @@
 
 mod editor;
 mod editor_element;
+mod font;
 mod theme_tmp;
 
 use std::path::PathBuf;
@@ -84,6 +85,9 @@ fn main() {
     let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
     application().run(|cx: &mut App| {
+        // Register the embedded editor font before any window exists, so the first
+        // frame is already shaped with JetBrains Mono.
+        let editor_font = font::load(cx);
         let bounds = Bounds::centered(None, size(px(900.0), px(600.0)), cx);
 
         cx.open_window(
@@ -97,7 +101,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let editor = cx.new(|cx| Editor::new(path.clone(), window, cx));
+                let editor = cx.new(|cx| Editor::new(path.clone(), editor_font, window, cx));
                 cx.new(|_| Root::new(editor))
             },
         )

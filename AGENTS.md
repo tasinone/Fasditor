@@ -306,6 +306,7 @@ strip = true
 5. **Verify.** Run format, clippy and tests, and run the app when the change is visible. Say what you tested and what you could not.
 6. **Report briefly** at the end: files changed, what you verified, anything left undone, and any measurement taken.
 7. Keep `README.md`, `docs/DECISIONS.md` and `THIRD_PARTY_LICENSES.md` up to date when behavior, dependencies or decisions change.
+8. **Missing assets are a blocker.** Fonts, theme files, icons and any other required asset must be tracked in git. If one is missing or fails to load, stop and tell the owner. Never fall back silently to a different font, color or file.
 
 ## 13. Definition of done
 

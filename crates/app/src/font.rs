@@ -1,0 +1,89 @@
+//! Editor font: embeds JetBrains Mono Regular, registers it with GPUI's text
+//! system at startup, and derives the monospace advance used for gutter width and
+//! scroll thresholds.
+//!
+//! Only the Regular weight is embedded, to keep the binary small.
+
+use std::borrow::Cow;
+
+use gpui::{App, SharedString, font, px};
+
+use crate::editor::FONT_SIZE;
+
+/// Family name exactly as written inside the font file (`name` table, nameID 1).
+pub const FAMILY: &str = "JetBrains Mono";
+
+/// The embedded Regular weight. Tracked in git; see AGENTS.md section 12.8.
+const JETBRAINS_MONO_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Resolved font facts plus any load failure.
+pub struct EditorFont {
+    pub family: SharedString,
+    /// Advance width of one monospace character at `FONT_SIZE`.
+    pub advance: f32,
+    /// Human-readable reason the font could not be used, if any.
+    pub error: Option<String>,
+}
+
+impl EditorFont {
+    /// A safe placeholder used only to keep the type total when loading fails; the
+    /// window surfaces `error` instead of silently drawing with another font.
+    fn failed(message: String) -> Self {
+        eprintln!("warning: editor font unavailable: {message}");
+        Self {
+            family: FAMILY.into(),
+            advance: FONT_SIZE * 0.6,
+            error: Some(message),
+        }
+    }
+}
+
+/// Register the embedded font and measure its advance. Called once at startup.
+pub fn load(cx: &App) -> EditorFont {
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(JETBRAINS_MONO_REGULAR)])
+    {
+        return EditorFont::failed(format!("could not register JetBrains Mono: {error}"));
+    }
+
+    let (i_width, w_width) = match measure(cx, FAMILY) {
+        Some(widths) => widths,
+        None => return EditorFont::failed("could not shape test glyphs".to_string()),
+    };
+
+    #[cfg(debug_assertions)]
+    {
+        println!("editor font family: {FAMILY}");
+        println!("advance of 'i': {i_width:.3} px, advance of 'W': {w_width:.3} px");
+    }
+
+    // A monospace font must advance 'i' and 'W' identically. If they differ we are
+    // looking at a fallback proportional face, which is exactly the silent-substitution
+    // failure AGENTS.md forbids.
+    if (i_width - w_width).abs() > 0.01 || i_width <= 0.0 {
+        return EditorFont::failed(format!(
+            "'{FAMILY}' is not monospace after loading (i={i_width:.3}, W={w_width:.3}); refusing to substitute"
+        ));
+    }
+
+    EditorFont {
+        family: FAMILY.into(),
+        advance: w_width,
+        error: None,
+    }
+}
+
+/// Advance widths of `i` and `W` in the given family at `FONT_SIZE`.
+///
+/// Measured through the text system's glyph metrics rather than by shaping a line,
+/// because `App::text_system` exposes `advance` but not line shaping (that lives on
+/// the per-window text system).
+fn measure(cx: &App, family: &str) -> Option<(f32, f32)> {
+    let text_system = cx.text_system();
+    let font_id = text_system.resolve_font(&font(family.to_string()));
+    let i = text_system.advance(font_id, px(FONT_SIZE), 'i').ok()?;
+    let w = text_system.advance(font_id, px(FONT_SIZE), 'W').ok()?;
+    Some((f32::from(i.width), f32::from(w.width)))
+}

@@ -1,0 +1,36 @@
+# Third-party licenses
+
+Fasditor itself is MIT licensed (see `LICENSE`). The third-party components below
+are used under their own licenses. Full license texts live beside the assets or in
+the crate sources.
+
+## Fonts
+
+### JetBrains Mono
+
+- Files: `assets/fonts/JetBrainsMono-Regular.ttf`, `assets/fonts/OFL.txt`
+- Version: 2.304 (static Regular)
+- Copyright 2020 The JetBrains Mono Project Authors
+  (https://github.com/JetBrains/JetBrainsMono)
+- License: SIL Open Font License, Version 1.1. Full text in
+  `assets/fonts/OFL.txt`. The font is embedded in the binary and may be used,
+  studied, modified and redistributed under the terms of that license; it may not
+  be sold on its own, and modified versions may not use the reserved font name.
+
+## Libraries
+
+### GPUI (`gpui` 0.3.0) and `gpui_platform` 0.3.0
+
+- Copyright 2022 Zed Industries, Inc.
+- License: Apache License, Version 2.0. License text ships with the crates
+  (`LICENSE-APACHE`).
+
+### ropey 1.6.1
+
+- Copyright 2017 Fredrik Nordström
+- License: MIT OR Apache-2.0.
+
+### Rust standard library and crates.io dependencies
+
+All other dependencies are pulled from crates.io under their own licenses; run
+`cargo tree` for the full list.

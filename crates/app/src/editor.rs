@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::editor_element::EditorElement;
+use crate::font::EditorFont;
 
 /// Code font size and line height, per the spec (14 px, whole-pixel 20 px).
 pub const FONT_SIZE: f32 = 14.0;
@@ -25,12 +26,20 @@ const SCROLL_MARGIN_LINES: usize = 3;
 /// Horizontal padding inside the gutter and between gutter and code.
 pub const TEXT_PADDING: f32 = 8.0;
 
-/// Approximate advance of one monospace character at `FONT_SIZE`.
-///
-/// Used only for gutter width and horizontal scroll math; glyph positions come from
-/// the shaper. Kept in one place so it can be measured later without hunting callers.
-pub fn char_width() -> f32 {
-    FONT_SIZE * 0.6
+/// Shaped line cached for one buffer line, keyed by a hash of its text and the font
+/// size. Reused across repaints; invalidated only when that line's text changes.
+pub struct CachedLine {
+    pub key: u64,
+    pub shaped: gpui::ShapedLine,
+}
+
+/// Hash of a line's text combined with the font size, used as the cache key.
+pub fn line_key(text: &str, font_size: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Why a file could not be shown.
@@ -65,17 +74,26 @@ enum Loaded {
 pub struct Editor {
     loaded: Loaded,
     pub focus_handle: FocusHandle,
+    /// The embedded editor font and its measured monospace advance.
+    pub font: EditorFont,
     pub scroll_line: usize,
     pub scroll_x: f32,
     /// Viewport size in logical pixels, refreshed every paint.
     pub viewport: (f32, f32),
+    /// Shaped-line cache for the visible lines, keyed by text hash + font size.
+    pub line_cache: std::collections::HashMap<u64, gpui::ShapedLine>,
     /// Last modified flag pushed to the window title, so the platform call happens
     /// only when the flag actually flips.
     title_modified: Option<bool>,
 }
 
 impl Editor {
-    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: Option<PathBuf>,
+        font: EditorFont,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let loaded = match path {
@@ -88,11 +106,24 @@ impl Editor {
         Self {
             loaded,
             focus_handle,
+            font,
             scroll_line: 0,
             scroll_x: 0.0,
             viewport: (0.0, 0.0),
+            line_cache: std::collections::HashMap::new(),
             title_modified: None,
         }
+    }
+
+    /// Advance width of one character in the loaded editor font.
+    pub fn advance(&self) -> f32 {
+        self.font.advance
+    }
+
+    /// Width of the line-number gutter for the current line count.
+    pub fn gutter_width(&self, line_count: usize) -> f32 {
+        let digits = line_count.to_string().len().max(2);
+        digits as f32 * self.advance() + TEXT_PADDING * 2.0
     }
 
     /// True when the buffer differs from the text it was loaded from (or last saved).
@@ -248,15 +279,22 @@ impl Editor {
     /// Keep the caret visible with a few lines of vertical margin, and in view
     /// horizontally.
     fn scroll_caret_into_view(&mut self) {
-        // Collect what we need, then drop the borrow before mutating scroll state.
-        let Some((caret_line, caret_x, gutter)) = self.document().map(|document| {
+        // Vertical first: keep a few lines of margin around the caret.
+        let Some((caret_line, caret_col, longest_chars)) = self.document().map(|document| {
             let caret_line = document.buffer.line_of(document.selection.head());
             let content = document.buffer.line_content_bounds(caret_line);
-            let column_chars = document.selection.head().saturating_sub(content.start);
-            let digits = document.buffer.line_count().to_string().len().max(2);
-            let gutter = digits as f32 * char_width() + TEXT_PADDING * 2.0;
-            let caret_x = gutter + TEXT_PADDING + column_chars as f32 * char_width();
-            (caret_line, caret_x, gutter)
+            let caret_col = document.selection.head().saturating_sub(content.start);
+
+            // Longest line among those that would be visible, so the clamp only lets
+            // us scroll as far as there is actually content off to the right.
+            let visible = self.viewport_rows();
+            let last = document.buffer.line_count().saturating_sub(1);
+            let mut longest = 0usize;
+            for line in self.scroll_line..=(self.scroll_line + visible).min(last) {
+                let bounds = document.buffer.line_content_bounds(line);
+                longest = longest.max(bounds.end - bounds.start);
+            }
+            (caret_line, caret_col, longest)
         }) else {
             return;
         };
@@ -269,17 +307,89 @@ impl Editor {
             self.scroll_line = (caret_line + margin + 1).saturating_sub(visible);
         }
 
-        // Horizontal: keep the caret column inside the text viewport. The pixel
-        // estimate is monospace-accurate enough to decide whether to scroll; glyph
-        // placement itself comes from the shaper.
+        self.reclamp_horizontal(caret_line, caret_col, longest_chars);
+    }
+
+    /// Clamp the current `scroll_x` and, only if the caret falls outside the text
+    /// viewport, move it just far enough with ~3 chars of margin.
+    fn reclamp_horizontal(&mut self, caret_line: usize, caret_col: usize, longest_chars: usize) {
+        let Some((gutter, line_count)) = self.document().map(|document| {
+            (
+                self.gutter_width(document.buffer.line_count()),
+                document.buffer.line_count(),
+            )
+        }) else {
+            return;
+        };
+        let _ = line_count;
+
+        let advance = self.advance();
         let width = self.viewport.0;
-        if caret_x - self.scroll_x < gutter + TEXT_PADDING {
-            self.scroll_x = (caret_x - gutter - TEXT_PADDING).max(0.0);
-        } else if caret_x + CARET_WIDTH > self.scroll_x + width && width > 0.0 {
-            self.scroll_x = caret_x + CARET_WIDTH - width;
-        }
-        if self.scroll_x < 0.0 {
+        if width <= 0.0 {
             self.scroll_x = 0.0;
+            return;
+        }
+        let text_x0 = gutter + TEXT_PADDING;
+        let text_width = (width - text_x0).max(0.0);
+        let longest_px = text_x0 + longest_chars as f32 * advance;
+
+        let mut scroll_x = fasditor_core::clamp_scroll_x(self.scroll_x, longest_px, width);
+
+        // Caret position in text-local pixels (independent of current scroll).
+        let caret_px = text_x0 + caret_col as f32 * advance;
+        let left_edge = scroll_x + text_x0;
+        let right_edge = scroll_x + width;
+        let margin_px = 3.0 * advance;
+
+        if caret_px + CARET_WIDTH > right_edge - margin_px {
+            scroll_x = caret_px + CARET_WIDTH + margin_px - width;
+        } else if caret_px < left_edge + margin_px {
+            scroll_x = caret_px - margin_px - text_x0;
+        }
+        let _ = caret_line;
+
+        self.scroll_x = fasditor_core::clamp_scroll_x(scroll_x, longest_px, width);
+    }
+
+    /// `(caret column, longest visible line length in chars, caret line)`.
+    fn caret_and_longest(&self) -> Option<(usize, usize, usize)> {
+        let document = self.document()?;
+        let caret_line = document.buffer.line_of(document.selection.head());
+        let content = document.buffer.line_content_bounds(caret_line);
+        let caret_col = document.selection.head().saturating_sub(content.start);
+        let visible = self.viewport_rows();
+        let last = document.buffer.line_count().saturating_sub(1);
+        let mut longest = 0usize;
+        for line in self.scroll_line..=(self.scroll_line + visible).min(last) {
+            let bounds = document.buffer.line_content_bounds(line);
+            longest = longest.max(bounds.end - bounds.start);
+        }
+        Some((caret_col, longest, caret_line))
+    }
+
+    /// Re-clamp after a resize so no dead space is left on the left edge.
+    pub fn on_resize(&mut self, width: f32, height: f32) {
+        self.viewport = (width, height);
+        if let Some(caret_line) = self
+            .document()
+            .map(|document| document.buffer.line_of(document.selection.head()))
+        {
+            let (caret_col, longest) = self
+                .document()
+                .map(|document| {
+                    let content = document.buffer.line_content_bounds(caret_line);
+                    let caret_col = document.selection.head().saturating_sub(content.start);
+                    let visible = self.viewport_rows();
+                    let last = document.buffer.line_count().saturating_sub(1);
+                    let mut longest = 0usize;
+                    for line in self.scroll_line..=(self.scroll_line + visible).min(last) {
+                        let bounds = document.buffer.line_content_bounds(line);
+                        longest = longest.max(bounds.end - bounds.start);
+                    }
+                    (caret_col, longest)
+                })
+                .unwrap_or((0, 0));
+            self.reclamp_horizontal(caret_line, caret_col, longest);
         }
     }
 
@@ -363,7 +473,19 @@ impl Editor {
         // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
         let horizontal = if shift { dy } else { dx };
         if horizontal != 0.0 {
-            self.scroll_x = (self.scroll_x + horizontal * char_width() * 3.0).max(0.0);
+            self.scroll_x = (self.scroll_x + horizontal * self.advance() * 3.0).max(0.0);
+            // Clamp to the actual overflow so a wheel cannot leave empty space.
+            if let Some((caret_col, longest, caret_line)) = self.caret_and_longest() {
+                let width = self.viewport.0;
+                let text_x0 = self.gutter_width(
+                    self.document()
+                        .map(|d| d.buffer.line_count())
+                        .unwrap_or(1),
+                ) + TEXT_PADDING;
+                let longest_px = text_x0 + longest as f32 * self.advance();
+                self.scroll_x = fasditor_core::clamp_scroll_x(self.scroll_x, longest_px, width);
+                let _ = (caret_col, caret_line);
+            }
         }
 
         // Vertical scrolling moves whole lines, clamped to the buffer.

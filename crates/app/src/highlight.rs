@@ -64,6 +64,75 @@ pub fn line_runs(
     runs
 }
 
+/// Shift highlight spans through one edit, so colours follow the text instead
+/// of vanishing until the next parse.
+///
+/// The edit replaced bytes `[edit_start, edit_start + removed_len)` of the old
+/// text with `inserted_len` new bytes. Spans entirely before the edit are
+/// unchanged, spans entirely after it shift by the length delta, and spans
+/// overlapping it are dropped (the reparse will re-derive them). Boundaries
+/// stay on char boundaries because the shift is a whole removed/inserted text.
+pub fn adjust_spans(
+    spans: &[Span],
+    edit_start: usize,
+    removed_len: usize,
+    inserted_len: usize,
+) -> Vec<Span> {
+    let old_end = edit_start + removed_len;
+    let delta = inserted_len as isize - removed_len as isize;
+    spans
+        .iter()
+        .filter_map(|span| {
+            if span.end <= edit_start {
+                Some(*span)
+            } else if span.start >= old_end {
+                Some(Span {
+                    start: (span.start as isize + delta).max(0) as usize,
+                    end: (span.end as isize + delta).max(0) as usize,
+                    key: span.key,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Build the tree-sitter edit describing one buffer change, for `Tree::edit`.
+///
+/// The kept tree from the previous parse must be edited this way before it is
+/// handed to the next parse; otherwise the parser reuses stale structure and
+/// spans come back at pre-edit offsets. `start_point` is the edit's position
+/// in the old text (the prefix before an edit is unchanged, so it is the same
+/// in the new text).
+pub fn input_edit(
+    start_byte: usize,
+    start_point: tree_sitter::Point,
+    removed: &str,
+    inserted: &str,
+) -> tree_sitter::InputEdit {
+    fn end_point(start: tree_sitter::Point, changed: &str) -> tree_sitter::Point {
+        match changed.rfind('\n') {
+            Some(index) => tree_sitter::Point {
+                row: start.row + changed.matches('\n').count(),
+                column: changed.len() - index - 1,
+            },
+            None => tree_sitter::Point {
+                row: start.row,
+                column: start.column + changed.len(),
+            },
+        }
+    }
+    tree_sitter::InputEdit {
+        start_byte,
+        old_end_byte: start_byte + removed.len(),
+        new_end_byte: start_byte + inserted.len(),
+        start_position: start_point,
+        old_end_position: end_point(start_point, removed),
+        new_end_position: end_point(start_point, inserted),
+    }
+}
+
 /// Whether highlighting is available for `language` in this build.
 pub fn is_enabled(language: Language) -> bool {
     match language {
@@ -227,6 +296,145 @@ mod tests {
         let runs = line_runs(&spans, text, 0);
         assert_eq!(runs.iter().map(|(len, _)| len).sum::<usize>(), text.len());
         assert!(runs.contains(&(3, Some(SyntaxKey::String))));
+    }
+
+    #[test]
+    fn adjust_spans_shifts_following_spans() {
+        let spans = [
+            Span {
+                start: 1,
+                end: 4,
+                key: SyntaxKey::Tag,
+            },
+            Span {
+                start: 10,
+                end: 14,
+                key: SyntaxKey::Tag,
+            },
+        ];
+        // Insert 2 bytes at 6: first span unchanged, second shifts by +2.
+        assert_eq!(
+            adjust_spans(&spans, 6, 0, 2),
+            vec![
+                Span {
+                    start: 1,
+                    end: 4,
+                    key: SyntaxKey::Tag
+                },
+                Span {
+                    start: 12,
+                    end: 16,
+                    key: SyntaxKey::Tag
+                },
+            ]
+        );
+        // Delete 3 bytes at 6: second span shifts by -3.
+        let adjusted = adjust_spans(&spans, 6, 3, 0);
+        assert_eq!(adjusted[1].start, 7);
+        assert_eq!(adjusted[1].end, 11);
+    }
+
+    #[test]
+    fn adjust_spans_drops_overlapping_spans() {
+        let spans = [
+            Span {
+                start: 1,
+                end: 4,
+                key: SyntaxKey::Tag,
+            },
+            Span {
+                start: 10,
+                end: 14,
+                key: SyntaxKey::Tag,
+            },
+        ];
+        // Replacing bytes 2..12 overlaps both spans partially/wholly.
+        assert!(adjust_spans(&spans, 2, 10, 1).is_empty());
+        // Typing inside a token drops only that token.
+        let adjusted = adjust_spans(&spans, 2, 0, 1);
+        assert_eq!(
+            adjusted,
+            vec![Span {
+                start: 11,
+                end: 15,
+                key: SyntaxKey::Tag
+            }]
+        );
+    }
+
+    #[test]
+    fn adjust_spans_insertion_at_token_edges() {
+        let spans = [Span {
+            start: 5,
+            end: 9,
+            key: SyntaxKey::String,
+        }];
+        // Insert exactly at the token start: token shifts right intact.
+        assert_eq!(
+            adjust_spans(&spans, 5, 0, 2),
+            vec![Span {
+                start: 7,
+                end: 11,
+                key: SyntaxKey::String
+            }]
+        );
+        // Insert exactly at the token end: token unchanged.
+        assert_eq!(adjust_spans(&spans, 9, 0, 2), spans);
+    }
+
+    #[test]
+    fn input_edit_describes_insert_delete_and_replace() {
+        let edit = input_edit(0, tree_sitter::Point { row: 0, column: 0 }, "", "    ");
+        assert_eq!(edit.start_byte, 0);
+        assert_eq!(edit.old_end_byte, 0);
+        assert_eq!(edit.new_end_byte, 4);
+        assert_eq!(edit.new_end_position.column, 4);
+
+        // Deleting "a\nbc" from (2, 3): old end is (3, 2), new end is the start.
+        let edit = input_edit(10, tree_sitter::Point { row: 2, column: 3 }, "a\nbc", "");
+        assert_eq!(edit.old_end_byte, 14);
+        assert_eq!(edit.new_end_byte, 10);
+        assert_eq!(edit.old_end_position.row, 3);
+        assert_eq!(edit.old_end_position.column, 2);
+        assert_eq!(edit.new_end_position.row, 2);
+        assert_eq!(edit.new_end_position.column, 3);
+
+        // Inserting a newline moves the new end to the next row, column 0.
+        let edit = input_edit(5, tree_sitter::Point { row: 1, column: 2 }, "", "\n");
+        assert_eq!(edit.new_end_position.row, 2);
+        assert_eq!(edit.new_end_position.column, 0);
+    }
+
+    #[test]
+    fn edited_tree_reparse_shifts_spans() {
+        // Regression test: Tab before <!DOCTYPE html> shifted colors because
+        // the previous tree was reused without Tree::edit. With the edit
+        // applied, spans land on the shifted text.
+        let text = "<!DOCTYPE html>\n<html lang=\"en\"></html>";
+        let (tree, _) = parse_html(text, None);
+        let mut tree = tree.expect("initial tree");
+        tree.edit(&input_edit(
+            0,
+            tree_sitter::Point { row: 0, column: 0 },
+            "",
+            "    ",
+        ));
+        let edited = format!("    {text}");
+        let (_, spans) = parse_html(&edited, Some(tree));
+        assert!(
+            spans.contains(&Span {
+                start: 21,
+                end: 25,
+                key: SyntaxKey::Tag
+            }),
+            "html tag span shifted by the insert: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.key == SyntaxKey::Property && span.start == 26),
+            "attribute span shifted by the insert: {spans:?}"
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    EditKind, FileError, History, Indent, Language, LoadedText, Selection, TextBuffer, Theme,
-    detect_indent, edit, movement, normalize_line_endings, read_text_file, save_text_file,
+    Change, EditKind, FileError, History, Indent, Language, LoadedText, Selection, TextBuffer,
+    Theme, detect_indent, edit, movement, normalize_line_endings, read_text_file, save_text_file,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta,
@@ -47,6 +47,33 @@ pub fn line_key(
         key.map(|key| key as u8).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// One applied buffer change, captured for syntax-tree and span upkeep.
+/// The start position is valid for both the old and the new text: an edit
+/// never alters the prefix before its start.
+struct EditInfo {
+    start_byte: usize,
+    removed: String,
+    inserted: String,
+    start_point: tree_sitter::Point,
+}
+
+/// Capture `change` against the already-mutated `buffer` (the prefix before
+/// the edit is unchanged, so positions computed now describe the old text too).
+fn edit_info(buffer: &TextBuffer, change: &Change) -> EditInfo {
+    let start_byte = buffer.byte_of_char(change.range.start);
+    let line = buffer.line_of(change.range.start);
+    let line_start_byte = buffer.byte_of_char(buffer.line_content_bounds(line).start);
+    EditInfo {
+        start_byte,
+        removed: change.removed.clone(),
+        inserted: change.inserted.clone(),
+        start_point: tree_sitter::Point {
+            row: line,
+            column: start_byte - line_start_byte,
+        },
+    }
 }
 
 /// Why a file could not be shown.
@@ -112,8 +139,15 @@ pub struct Editor {
     pub highlight_spans: Arc<Vec<crate::highlight::Span>>,
     /// Buffer revision the current spans were parsed from.
     parsed_revision: Option<u64>,
+    /// Buffer revision the current spans describe. Forward edits adjust the
+    /// spans and advance this; undo/redo clear it (spans paint plain until the
+    /// next parse).
+    spans_revision: Option<u64>,
     /// True while a background parse is running.
     parse_in_flight: bool,
+    /// Tree edits made while a parse is running (the tree is checked out
+    /// then); applied to the returned tree before the next parse.
+    pending_tree_edits: Vec<tree_sitter::InputEdit>,
 }
 
 impl Editor {
@@ -141,7 +175,9 @@ impl Editor {
             syntax_tree: None,
             highlight_spans: Arc::new(Vec::new()),
             parsed_revision: None,
+            spans_revision: None,
             parse_in_flight: false,
+            pending_tree_edits: Vec::new(),
             scroll_line: 0,
             scroll_x: 0.0,
             viewport: (0.0, 0.0),
@@ -239,9 +275,11 @@ impl Editor {
                 EditKind::Other
             };
             let after = Selection::caret(change.end());
+            let edit_info = edit_info(&document.buffer, &change);
             document.history.record(change, kind, before, after);
             document.selection = after;
             document.marked_utf16 = None;
+            self.note_edit(&edit_info);
         }
         cx.notify();
     }
@@ -253,11 +291,13 @@ impl Editor {
         let before = document.selection;
         let change = edit::insert_newline(&mut document.buffer, before);
         let after = Selection::caret(change.end());
+        let edit_info = edit_info(&document.buffer, &change);
         document
             .history
             .record(change, EditKind::Other, before, after);
         document.selection = after;
         document.marked_utf16 = None;
+        self.note_edit(&edit_info);
         cx.notify();
     }
 
@@ -317,11 +357,13 @@ impl Editor {
             Some(edit::indent(&mut document.buffer, before, document.indent))
         };
         if let Some((change, after)) = result {
+            let edit_info = edit_info(&document.buffer, &change);
             document
                 .history
                 .record(change, EditKind::Other, before, after);
             document.selection = after;
             document.marked_utf16 = None;
+            self.note_edit(&edit_info);
             cx.notify();
         }
     }
@@ -344,8 +386,10 @@ impl Editor {
                 _ => EditKind::Other,
             };
             let after = Selection::caret(change.range.start);
+            let edit_info = edit_info(&document.buffer, &change);
             document.history.record(change, kind, before, after);
             document.selection = after;
+            self.note_edit(&edit_info);
         }
         cx.notify();
     }
@@ -359,6 +403,11 @@ impl Editor {
             document.marked_utf16 = None;
             cx.notify();
         }
+        // Span adjustment only tracks forward edits; undo drops to plain
+        // until the background reparse lands.
+        self.spans_revision = None;
+        self.syntax_tree = None;
+        self.pending_tree_edits.clear();
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
@@ -370,6 +419,9 @@ impl Editor {
             document.marked_utf16 = None;
             cx.notify();
         }
+        self.spans_revision = None;
+        self.syntax_tree = None;
+        self.pending_tree_edits.clear();
     }
 
     /// Save the document to its file in the background, so the UI thread never
@@ -475,24 +527,69 @@ impl Editor {
     ) {
         self.parse_in_flight = false;
         self.syntax_tree = tree;
+        // Edits made while this parse was running could not be applied to the
+        // checked-out tree; apply them now so the stored tree matches the
+        // current text before it is reused.
+        if let Some(stored) = &mut self.syntax_tree {
+            for edit in self.pending_tree_edits.drain(..) {
+                stored.edit(&edit);
+            }
+        }
         let current = self.document().map(|document| document.history.revision());
         if current == Some(revision) {
             self.highlight_spans = Arc::new(spans);
             self.parsed_revision = Some(revision);
+            self.spans_revision = Some(revision);
         }
         cx.notify();
     }
 
     /// Highlight spans valid for the current buffer text, or empty ones when
-    /// the last parse is stale. Spans from an older revision must never be
-    /// painted on newer text: their byte offsets can land mid-character.
+    /// they do not describe it. Forward edits keep spans adjusted (see
+    /// `note_edit`), so they stay valid while typing; undo/redo invalidate
+    /// them until the next parse.
     pub fn highlight_spans_if_current(&self) -> Arc<Vec<crate::highlight::Span>> {
         let current = self.document().map(|document| document.history.revision());
-        if self.parsed_revision.is_some() && self.parsed_revision == current {
+        if self.spans_revision.is_some() && self.spans_revision == current {
             self.highlight_spans.clone()
         } else {
             Arc::new(Vec::new())
         }
+    }
+
+    /// Keep highlight spans describing the buffer after a forward edit: shift
+    /// the spans after the edit, drop the ones it touched. `start_byte` is the
+    /// edit's byte offset in the new text (identical before the edit, since
+    /// the prefix is unchanged). The adjusted spans stay the painted ones
+    /// until the background reparse replaces them.
+    fn note_edit(&mut self, info: &EditInfo) {
+        // Keep the kept tree in sync: tree-sitter requires every edit since
+        // the tree was parsed to be applied with `Tree::edit` before the tree
+        // is reused, or the next parse reuses stale structure and highlight
+        // spans come back at pre-edit offsets. Edits made while a parse is
+        // running (tree checked out) are queued and applied on its return.
+        let edit = crate::highlight::input_edit(
+            info.start_byte,
+            info.start_point,
+            &info.removed,
+            &info.inserted,
+        );
+        if let Some(tree) = &mut self.syntax_tree {
+            tree.edit(&edit);
+        } else if self.parse_in_flight {
+            self.pending_tree_edits.push(edit);
+        }
+
+        if !self.highlight_spans.is_empty() {
+            let adjusted = crate::highlight::adjust_spans(
+                &self.highlight_spans,
+                info.start_byte,
+                info.removed.len(),
+                info.inserted.len(),
+            );
+            self.highlight_spans = Arc::new(adjusted);
+        }
+        self.spans_revision = self.document().map(|document| document.history.revision());
     }
 
     fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
@@ -875,6 +972,7 @@ impl EntityInputHandler for Editor {
         let change = edit::replace(&mut document.buffer, start..end, new_text);
         let head = start + new_text.chars().count();
         let after = Selection::caret(head);
+        let edit_info = edit_info(&document.buffer, &change);
         document.selection = after;
         // Each composition update is its own step, so undo never leaves a gap.
         document
@@ -886,6 +984,7 @@ impl EntityInputHandler for Editor {
             let start16 = document.buffer.char_to_utf16(start);
             Some(start16..start16 + new_text.encode_utf16().count())
         };
+        self.note_edit(&edit_info);
         cx.notify();
         self.scroll_caret_into_view();
     }

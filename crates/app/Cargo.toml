@@ -19,7 +19,9 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 # Grammar crates must all accept the same tree-sitter major version.
 tree-sitter = "0.23"
 tree-sitter-html = { version = "0.23", optional = true }
+tree-sitter-css = { version = "0.23", optional = true }
 
 [features]
-default = ["lang-html"]
+default = ["lang-html", "lang-css"]
 lang-html = ["dep:tree-sitter-html"]
+lang-css = ["dep:tree-sitter-css"]

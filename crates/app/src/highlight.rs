@@ -138,6 +138,8 @@ pub fn is_enabled(language: Language) -> bool {
     match language {
         #[cfg(feature = "lang-html")]
         Language::Html => true,
+        #[cfg(feature = "lang-css")]
+        Language::Css => true,
         _ => false,
     }
 }
@@ -152,47 +154,49 @@ pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<
     if language == Language::Html {
         return parse_html(text, old_tree);
     }
+    #[cfg(feature = "lang-css")]
+    if language == Language::Css {
+        return parse_css(text, old_tree);
+    }
     let _ = (language, text);
     (old_tree, Vec::new())
 }
 
-#[cfg(feature = "lang-html")]
-fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+/// Parse with one grammar and query, mapping capture names to syntax keys.
+#[cfg(any(feature = "lang-html", feature = "lang-css"))]
+fn parse_with_query(
+    language: &tree_sitter::Language,
+    grammar_name: &str,
+    query_source: &str,
+    capture_map: &[(&str, SyntaxKey)],
+    text: &str,
+    old_tree: Option<Tree>,
+) -> (Option<Tree>, Vec<Span>) {
     use tree_sitter::{Parser, Query, QueryCursor};
 
-    const QUERY_SOURCE: &str = r#"
-        (tag_name) @tag
-        (attribute_name) @property
-        (quoted_attribute_value) @string
-        (attribute_value) @string
-        (comment) @comment
-    "#;
-
-    let language = tree_sitter::Language::new(tree_sitter_html::LANGUAGE);
     let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        eprintln!("Fasditor: HTML grammar could not be loaded");
+    if parser.set_language(language).is_err() {
+        eprintln!("Fasditor: {grammar_name} grammar could not be loaded");
         return (old_tree, Vec::new());
     }
     let Some(tree) = parser.parse(text, old_tree.as_ref()) else {
         return (old_tree, Vec::new());
     };
-    let query = match Query::new(&language, QUERY_SOURCE) {
+    let query = match Query::new(language, query_source) {
         Ok(query) => query,
         Err(error) => {
-            eprintln!("Fasditor: HTML highlight query is invalid: {error}");
+            eprintln!("Fasditor: {grammar_name} highlight query is invalid: {error}");
             return (Some(tree), Vec::new());
         }
     };
     let capture_keys: Vec<Option<SyntaxKey>> = query
         .capture_names()
         .iter()
-        .map(|name| match *name {
-            "tag" => Some(SyntaxKey::Tag),
-            "property" => Some(SyntaxKey::Property),
-            "string" => Some(SyntaxKey::String),
-            "comment" => Some(SyntaxKey::Comment),
-            _ => None,
+        .map(|name| {
+            capture_map
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, key)| *key)
         })
         .collect();
 
@@ -212,6 +216,72 @@ fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
     }
     spans.sort_by_key(|span| span.start);
     (Some(tree), spans)
+}
+
+#[cfg(feature = "lang-html")]
+fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    const QUERY_SOURCE: &str = r#"
+        (tag_name) @tag
+        (attribute_name) @property
+        (quoted_attribute_value) @string
+        (attribute_value) @string
+        (comment) @comment
+    "#;
+    let language = tree_sitter::Language::new(tree_sitter_html::LANGUAGE);
+    parse_with_query(
+        &language,
+        "HTML",
+        QUERY_SOURCE,
+        &[
+            ("tag", SyntaxKey::Tag),
+            ("property", SyntaxKey::Property),
+            ("string", SyntaxKey::String),
+            ("comment", SyntaxKey::Comment),
+        ],
+        text,
+        old_tree,
+    )
+}
+
+#[cfg(feature = "lang-css")]
+fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    const QUERY_SOURCE: &str = r#"
+        (comment) @comment
+        (tag_name) @tag
+        (class_selector (class_name (identifier) @class))
+        (id_selector (id_name) @id)
+        (pseudo_class_selector (class_name (identifier) @pseudo))
+        (attribute_name) @property
+        (property_name) @property
+        (feature_name) @property
+        (string_value) @string
+        (integer_value) @number
+        (float_value) @number
+        (color_value) @constant
+        (function_name) @function
+        (important) @keyword
+    "#;
+    let language = tree_sitter::Language::new(tree_sitter_css::LANGUAGE);
+    parse_with_query(
+        &language,
+        "CSS",
+        QUERY_SOURCE,
+        &[
+            ("comment", SyntaxKey::Comment),
+            ("tag", SyntaxKey::Tag),
+            ("class", SyntaxKey::Type),
+            ("id", SyntaxKey::Type),
+            ("pseudo", SyntaxKey::Meta),
+            ("property", SyntaxKey::Property),
+            ("string", SyntaxKey::String),
+            ("number", SyntaxKey::Number),
+            ("constant", SyntaxKey::Constant),
+            ("function", SyntaxKey::Function),
+            ("keyword", SyntaxKey::Keyword),
+        ],
+        text,
+        old_tree,
+    )
 }
 
 #[cfg(all(test, feature = "lang-html"))]
@@ -442,6 +512,54 @@ mod tests {
         let (tree, _) = parse_html("<div></div>", None);
         assert!(tree.is_some());
         let (tree2, spans) = parse_html("<span>x</span>", tree);
+        assert!(tree2.is_some());
+        assert!(spans.iter().any(|span| span.key == SyntaxKey::Tag));
+    }
+}
+
+#[cfg(all(test, feature = "lang-css"))]
+mod css_tests {
+    use super::*;
+
+    fn span_of<'a>(text: &str, spans: &'a [Span], needle: &str, key: SyntaxKey) -> &'a Span {
+        let start = text.find(needle).expect("needle in sample");
+        spans
+            .iter()
+            .find(|span| span.start == start && span.end == start + needle.len() && span.key == key)
+            .unwrap_or_else(|| panic!("no {key:?} span for {needle:?}: {spans:?}"))
+    }
+
+    #[test]
+    fn css_spans_cover_selectors_declarations_values_comments() {
+        let text = "div.card { color: #fff; width: 10px; content: \"hi\"; } /* c */";
+        let (_, spans) = parse_css(text, None);
+        assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
+        span_of(text, &spans, "div", SyntaxKey::Tag);
+        span_of(text, &spans, "card", SyntaxKey::Type);
+        span_of(text, &spans, "color", SyntaxKey::Property);
+        span_of(text, &spans, "#fff", SyntaxKey::Constant);
+        span_of(text, &spans, "width", SyntaxKey::Property);
+        span_of(text, &spans, "10px", SyntaxKey::Number);
+        span_of(text, &spans, "\"hi\"", SyntaxKey::String);
+        span_of(text, &spans, "/* c */", SyntaxKey::Comment);
+    }
+
+    #[test]
+    fn css_spans_cover_functions_pseudo_and_important() {
+        let text = "a:hover { width: calc(100% - 10px); margin: 1.5em !important; }";
+        let (_, spans) = parse_css(text, None);
+        span_of(text, &spans, "a", SyntaxKey::Tag);
+        span_of(text, &spans, "hover", SyntaxKey::Meta);
+        span_of(text, &spans, "calc", SyntaxKey::Function);
+        span_of(text, &spans, "1.5em", SyntaxKey::Number);
+        span_of(text, &spans, "!important", SyntaxKey::Keyword);
+    }
+
+    #[test]
+    fn css_reparse_reuses_previous_tree() {
+        let (tree, _) = parse_css("div { color: red; }", None);
+        assert!(tree.is_some());
+        let (tree2, spans) = parse_css("span { color: blue; }", tree);
         assert!(tree2.is_some());
         assert!(spans.iter().any(|span| span.key == SyntaxKey::Tag));
     }

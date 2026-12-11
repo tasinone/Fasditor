@@ -9,6 +9,7 @@
 pub enum Language {
     PlainText,
     Html,
+    Css,
 }
 
 impl Language {
@@ -18,6 +19,8 @@ impl Language {
         let extension = extension.strip_prefix('.').unwrap_or(extension);
         if extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm") {
             Language::Html
+        } else if extension.eq_ignore_ascii_case("css") {
+            Language::Css
         } else {
             Language::PlainText
         }
@@ -28,6 +31,7 @@ impl Language {
         match self {
             Language::PlainText => "Plain Text",
             Language::Html => "HTML",
+            Language::Css => "CSS",
         }
     }
 }
@@ -44,6 +48,13 @@ mod tests {
     }
 
     #[test]
+    fn detects_css_extension() {
+        for ext in ["css", "CSS", ".css"] {
+            assert_eq!(Language::from_extension(ext), Language::Css, "{ext}");
+        }
+    }
+
+    #[test]
     fn everything_else_is_plain_text() {
         for ext in ["", "txt", "rs", "json", "md", "unknown"] {
             assert_eq!(Language::from_extension(ext), Language::PlainText, "{ext}");
@@ -54,5 +65,6 @@ mod tests {
     fn display_names() {
         assert_eq!(Language::PlainText.display_name(), "Plain Text");
         assert_eq!(Language::Html.display_name(), "HTML");
+        assert_eq!(Language::Css.display_name(), "CSS");
     }
 }

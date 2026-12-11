@@ -397,23 +397,19 @@ impl Editor {
         }
         let text_x0 = gutter + TEXT_PADDING;
         let longest_px = text_x0 + longest_chars as f32 * advance;
-
-        let mut scroll_x = fasditor_core::clamp_scroll_x(self.scroll_x, longest_px, width);
-
         // Caret position in text-local pixels (independent of current scroll).
         let caret_px = text_x0 + caret_col as f32 * advance;
-        let left_edge = scroll_x + text_x0;
-        let right_edge = scroll_x + width;
-        let margin_px = 3.0 * advance;
-
-        if caret_px + CARET_WIDTH > right_edge - margin_px {
-            scroll_x = caret_px + CARET_WIDTH + margin_px - width;
-        } else if caret_px < left_edge + margin_px {
-            scroll_x = caret_px - margin_px - text_x0;
-        }
         let _ = caret_line;
 
-        self.scroll_x = fasditor_core::clamp_scroll_x(scroll_x, longest_px, width);
+        self.scroll_x = fasditor_core::scroll_x_for_caret(
+            self.scroll_x,
+            caret_px,
+            text_x0,
+            width,
+            3.0 * advance,
+            CARET_WIDTH,
+            longest_px,
+        );
     }
 
     /// `(caret column, longest visible line length in chars, caret line)`.

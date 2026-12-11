@@ -12,7 +12,7 @@ pub mod text_buffer;
 pub use edit::Change;
 pub use file::{FileError, LoadedText, OpenSize, read_text_file, save_text_file};
 pub use history::{EditKind, HISTORY_CAP_BYTES, History};
-pub use scroll::{clamp_scroll_x, max_scroll_x};
+pub use scroll::{clamp_scroll_x, max_scroll_x, scroll_x_for_caret};
 pub use selection::Selection;
 pub use text::LineEnding;
 pub use text_buffer::TextBuffer;

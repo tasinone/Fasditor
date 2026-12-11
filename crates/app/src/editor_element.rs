@@ -13,7 +13,9 @@ use gpui::{
     point, px, relative, size,
 };
 
-use crate::editor::{CARET_WIDTH, Editor, EditorStateView, LINE_HEIGHT, TEXT_PADDING, line_key};
+use crate::editor::{
+    CARET_WIDTH, Editor, EditorStateView, FONT_SIZE, LINE_HEIGHT, TEXT_PADDING, line_key,
+};
 use crate::theme_tmp::{
     ACTIVE_LINE, CURSOR, EDITOR, LINE_NUMBER, LINE_NUMBER_ACTIVE, SELECTION, TEXT,
 };
@@ -108,7 +110,12 @@ impl Element for EditorElement {
 
         let mut text_style = window.text_style();
         text_style.color = TEXT.into();
-        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        // Shape at FONT_SIZE, not the window text style: GPUI's default is
+        // rems(1) = 16px, while the measured advance, gutter width and caret
+        // scroll math all assume FONT_SIZE. Shaping larger silently desyncs the
+        // painted caret from the scroll logic, by an amount that grows with the
+        // caret column.
+        let font_size = px(FONT_SIZE);
         let mut font = text_style.font();
 
         let advance = self.editor.read(cx).advance();

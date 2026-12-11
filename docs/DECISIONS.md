@@ -135,3 +135,32 @@ Accept, instead of literal zero:
 - If a future measurement breaks this budget, it is a regression to report, not
   to absorb silently. True zero would need a GPUI patch or a different platform
   backend, both requiring explicit owner approval.
+
+## 0006 — `serde_json` in `fasditor-core` for theme parsing
+
+**Date:** 2026-12-11
+**Status:** Accepted (owner approval, 2026-12-11)
+
+### Context
+
+M1b loads the built-in themes from JSON (AGENTS.md section 8). Rust's standard
+library has no JSON parser, and hand-rolling one — even for this flat,
+well-known format — is error-prone and would grow with every theme file
+feature. Themes are owner-editable data, so parse errors must be reported
+well, which a maintained parser does better than custom code.
+
+### Decision
+
+Add `serde_json = "1"` (locked 1.0.157) to `fasditor-core` only. Parsing,
+hex validation and key checking live in `crates/core/src/theme.rs` and are
+unit-tested, including against the shipped theme files.
+
+### Consequences
+
+- New transitive dependencies: `itoa`, `ryu`, `memchr` (see
+  `THIRD_PARTY_LICENSES.md`). All permissively licensed.
+- Binary-size cost is to be measured at the next release build and recorded
+  in `docs/PERF.md`; themes parse once at startup, so there is no idle or
+  per-frame cost.
+- The app crate does not depend on `serde_json` directly; it receives parsed
+  `Theme` values from core.

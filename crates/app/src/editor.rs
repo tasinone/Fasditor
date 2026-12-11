@@ -6,10 +6,11 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fasditor_core::{
-    EditKind, FileError, History, Indent, LoadedText, Selection, TextBuffer, detect_indent, edit,
-    movement, normalize_line_endings, read_text_file, save_text_file,
+    EditKind, FileError, History, Indent, LoadedText, Selection, TextBuffer, Theme, detect_indent,
+    edit, movement, normalize_line_endings, read_text_file, save_text_file,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta,
@@ -78,6 +79,8 @@ pub struct Editor {
     pub focus_handle: FocusHandle,
     /// The embedded editor font and its measured monospace advance.
     pub font: EditorFont,
+    /// Active theme; the paint pass reads its UI colors each frame.
+    pub theme: Arc<Theme>,
     pub scroll_line: usize,
     pub scroll_x: f32,
     /// Viewport size in logical pixels, refreshed every paint.
@@ -96,6 +99,7 @@ impl Editor {
     pub fn new(
         path: Option<PathBuf>,
         font: EditorFont,
+        theme: Arc<Theme>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -112,6 +116,7 @@ impl Editor {
             loaded,
             focus_handle,
             font,
+            theme,
             scroll_line: 0,
             scroll_x: 0.0,
             viewport: (0.0, 0.0),

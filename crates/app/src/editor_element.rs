@@ -16,9 +16,6 @@ use gpui::{
 use crate::editor::{
     CARET_WIDTH, Editor, EditorStateView, FONT_SIZE, LINE_HEIGHT, TEXT_PADDING, line_key,
 };
-use crate::theme_tmp::{
-    ACTIVE_LINE, CURSOR, EDITOR, LINE_NUMBER, LINE_NUMBER_ACTIVE, SELECTION, TEXT,
-};
 
 pub struct EditorElement {
     editor: Entity<Editor>,
@@ -106,10 +103,20 @@ impl Element for EditorElement {
             cx,
         );
 
-        window.paint_quad(fill(bounds, EDITOR));
+        let theme = self.editor.read(cx).theme.clone();
+        let ui = theme.ui;
+        let editor_bg = crate::theme::to_rgba(ui.editor);
+        let text_color = crate::theme::to_rgba(ui.text);
+        let active_line = crate::theme::to_rgba(ui.active_line);
+        let selection_color = crate::theme::to_rgba(ui.selection);
+        let cursor_color = crate::theme::to_rgba(ui.cursor);
+        let line_number = crate::theme::to_rgba(ui.line_number);
+        let line_number_active = crate::theme::to_rgba(ui.line_number_active);
+
+        window.paint_quad(fill(bounds, editor_bg));
 
         let mut text_style = window.text_style();
-        text_style.color = TEXT.into();
+        text_style.color = text_color.into();
         // Shape at FONT_SIZE, not the window text style: GPUI's default is
         // rems(1) = 16px, while the measured advance, gutter width and caret
         // scroll math all assume FONT_SIZE. Shaping larger silently desyncs the
@@ -212,7 +219,7 @@ impl Element for EditorElement {
                 let line = window.text_system().shape_line(
                     SharedString::from(row.text.clone()),
                     font_size,
-                    &runs(row.text.len(), TEXT.into()),
+                    &runs(row.text.len(), text_color.into()),
                     None,
                 );
                 cache.insert(row.key, line.clone());
@@ -246,7 +253,7 @@ impl Element for EditorElement {
                             point(text_bounds.left(), top),
                             size(text_bounds.size.width, px(LINE_HEIGHT)),
                         );
-                        window.paint_quad(fill(band, ACTIVE_LINE));
+                        window.paint_quad(fill(band, active_line));
                     }
 
                     if let Some(part) = &row.selection {
@@ -263,7 +270,7 @@ impl Element for EditorElement {
                                 point(text_left + x - scroll_x, top),
                                 size(width, px(LINE_HEIGHT)),
                             );
-                            window.paint_quad(fill(shifted, SELECTION));
+                            window.paint_quad(fill(shifted, selection_color));
                         }
                     }
 
@@ -283,7 +290,7 @@ impl Element for EditorElement {
                             - scroll_x;
                         let caret =
                             Bounds::new(point(x, top), size(px(CARET_WIDTH), px(LINE_HEIGHT)));
-                        window.paint_quad(fill(caret, CURSOR));
+                        window.paint_quad(fill(caret, cursor_color));
                     }
                 }
             },
@@ -291,7 +298,7 @@ impl Element for EditorElement {
 
         // Pass 2: gutter background and numbers, drawn last and on top.
         let gutter_bounds = Bounds::new(bounds.origin, size(gutter, bounds.size.height));
-        window.paint_quad(fill(gutter_bounds, EDITOR));
+        window.paint_quad(fill(gutter_bounds, editor_bg));
         window.with_content_mask(
             Some(ContentMask {
                 bounds: gutter_bounds,
@@ -303,9 +310,9 @@ impl Element for EditorElement {
                         len: row.number.len(),
                         font: font.clone(),
                         color: if row.is_active {
-                            LINE_NUMBER_ACTIVE.into()
+                            line_number_active.into()
                         } else {
-                            LINE_NUMBER.into()
+                            line_number.into()
                         },
                         background_color: None,
                         underline: None,
@@ -338,7 +345,7 @@ impl Element for EditorElement {
             let notice_runs = [TextRun {
                 len: message.len(),
                 font: font.clone(),
-                color: LINE_NUMBER_ACTIVE.into(),
+                color: line_number_active.into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,

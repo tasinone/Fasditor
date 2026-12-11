@@ -8,6 +8,7 @@ pub mod scroll;
 pub mod selection;
 pub mod text;
 pub mod text_buffer;
+pub mod theme;
 
 pub use edit::Change;
 pub use file::{FileError, LoadedText, OpenSize, read_text_file, save_text_file};
@@ -16,3 +17,6 @@ pub use scroll::{clamp_scroll_x, max_scroll_x, scroll_x_for_caret};
 pub use selection::Selection;
 pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings};
 pub use text_buffer::TextBuffer;
+pub use theme::{
+    Color, SyntaxColor, SyntaxColors, Theme, ThemeError, ThemeKind, UiColors, parse_theme,
+};

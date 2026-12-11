@@ -30,6 +30,12 @@ the crate sources.
 - Copyright 2017 Fredrik Nordström
 - License: MIT OR Apache-2.0.
 
+### serde_json 1.0.157 (with itoa, ryu and memchr)
+
+- Copyright David Tolnay (serde_json, itoa, ryu); Andrew Gallant (memchr).
+- Licenses: serde_json and itoa — MIT OR Apache-2.0; ryu — Apache-2.0 OR
+  BSL-1.0; memchr — Unlicense OR MIT. License texts ship with the crates.
+
 ### Rust standard library and crates.io dependencies
 
 All other dependencies are pulled from crates.io under their own licenses; run

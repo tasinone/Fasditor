@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 ropey = "1.6.1"
+# Theme files are JSON per AGENTS.md section 8; std has no JSON parser.
+serde_json = "1"

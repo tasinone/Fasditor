@@ -3,9 +3,12 @@
 mod editor;
 mod editor_element;
 mod font;
-mod theme_tmp;
+mod theme;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use fasditor_core::Theme;
 
 // `prelude` brings `AppContext::new` and `TaskExt::detach_and_log_err` into scope.
 use gpui::{
@@ -30,11 +33,12 @@ enum Body {
 /// actually re-renders on every edit.
 struct Root {
     editor: gpui::Entity<Editor>,
+    theme: Arc<Theme>,
 }
 
 impl Root {
-    fn new(editor: gpui::Entity<Editor>) -> Self {
-        Self { editor }
+    fn new(editor: gpui::Entity<Editor>, theme: Arc<Theme>) -> Self {
+        Self { editor, theme }
     }
 }
 
@@ -58,17 +62,20 @@ impl Render for Root {
             }
         });
 
-        let container = div().size_full().bg(theme_tmp::EDITOR);
+        let container = div().size_full().bg(theme::to_rgba(self.theme.ui.editor));
+        let muted = theme::to_rgba(self.theme.ui.text_muted);
         match body {
             Body::Editor => container.child(self.editor.clone()),
-            Body::Hint | Body::Loading => container.child(message_view("Usage: fasditor <file>")),
-            Body::Error(message) => container.child(message_view(&message)),
+            Body::Hint | Body::Loading => {
+                container.child(message_view("Usage: fasditor <file>", muted))
+            }
+            Body::Error(message) => container.child(message_view(&message, muted)),
         }
     }
 }
 
 /// A centered, muted one-line message.
-fn message_view(text: &str) -> Div {
+fn message_view(text: &str, color: gpui::Rgba) -> Div {
     div()
         .size_full()
         .flex()
@@ -76,7 +83,7 @@ fn message_view(text: &str) -> Div {
         .justify_center()
         .p_6()
         .text_size(px(editor::FONT_SIZE))
-        .text_color(theme_tmp::TEXT_MUTED)
+        .text_color(color)
         .child(SharedString::from(text.to_string()))
 }
 
@@ -88,6 +95,15 @@ fn main() {
         // Register the embedded editor font before any window exists, so the first
         // frame is already shaped with JetBrains Mono.
         let editor_font = font::load(cx);
+        // A built-in theme that fails to load is a build error, not a runtime
+        // situation to paper over: report it and stop (AGENTS.md section 12.8).
+        let theme = match theme::load_dark() {
+            Ok(theme) => theme,
+            Err(message) => {
+                eprintln!("Fasditor: {message}");
+                std::process::exit(1);
+            }
+        };
         let bounds = Bounds::centered(None, size(px(900.0), px(600.0)), cx);
 
         cx.open_window(
@@ -101,8 +117,9 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let editor = cx.new(|cx| Editor::new(path.clone(), editor_font, window, cx));
-                cx.new(|_| Root::new(editor))
+                let editor =
+                    cx.new(|cx| Editor::new(path.clone(), editor_font, theme.clone(), window, cx));
+                cx.new(|_| Root::new(editor, theme))
             },
         )
         // Opening is async; log failure instead of panicking so a bad GPU/driver cannot crash.

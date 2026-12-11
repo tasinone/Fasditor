@@ -1100,6 +1100,7 @@ name = "fasditor-core"
 version = "0.1.0"
 dependencies = [
  "ropey",
+ "serde_json",
 ]
 
 [[package]]

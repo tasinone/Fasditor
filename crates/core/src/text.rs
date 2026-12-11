@@ -53,6 +53,33 @@ pub fn detect_line_ending(text: &str) -> LineEnding {
     }
 }
 
+/// Rewrite every line ending in `text` to `ending`.
+///
+/// Used for text coming from outside the buffer (a paste), so the buffer never
+/// gains mixed endings. CRLF and lone CR both count as one ending; text without
+/// any ending is returned unchanged apart from the copy.
+pub fn normalize_line_endings(text: &str, ending: LineEnding) -> String {
+    if ending == LineEnding::Lf && !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                // Swallow the LF of a CRLF pair so it becomes one ending.
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str(ending.as_str());
+            }
+            '\n' => out.push_str(ending.as_str()),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// What one character counts as for word movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CharClass {
@@ -86,6 +113,27 @@ mod tests {
         assert_eq!(LineEnding::CrLf.as_str(), "\r\n");
         assert_eq!(LineEnding::Lf.char_len(), 1);
         assert_eq!(LineEnding::CrLf.char_len(), 2);
+    }
+
+    #[test]
+    fn normalize_to_lf_rewrites_crlf_and_lone_cr() {
+        assert_eq!(
+            normalize_line_endings("a\r\nb\rc\n", LineEnding::Lf),
+            "a\nb\nc\n"
+        );
+        assert_eq!(normalize_line_endings("plain", LineEnding::Lf), "plain");
+        assert_eq!(normalize_line_endings("", LineEnding::Lf), "");
+    }
+
+    #[test]
+    fn normalize_to_crlf_rewrites_lf_without_doubling() {
+        assert_eq!(
+            normalize_line_endings("a\r\nb\rc\n", LineEnding::CrLf),
+            "a\r\nb\r\nc\r\n"
+        );
+        assert_eq!(normalize_line_endings("plain", LineEnding::CrLf), "plain");
+        assert_eq!(normalize_line_endings("\n", LineEnding::CrLf), "\r\n");
+        assert_eq!(normalize_line_endings("\r\n", LineEnding::CrLf), "\r\n");
     }
 
     #[test]

@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use fasditor_core::{
     EditKind, FileError, History, LoadedText, Selection, TextBuffer, edit, movement,
-    read_text_file, save_text_file,
+    normalize_line_endings, read_text_file, save_text_file,
 };
 use gpui::{
-    Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
-    UTF16Selection, Window, prelude::*,
+    ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta,
+    ScrollEvent, UTF16Selection, Window, prelude::*,
 };
 
 use crate::editor_element::EditorElement;
@@ -219,6 +219,49 @@ impl Editor {
         document.selection = after;
         document.marked_utf16 = None;
         cx.notify();
+    }
+
+    /// Copy the selected text to the system clipboard. An empty selection copies
+    /// nothing (there is no copy-line behaviour).
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document() else {
+            return;
+        };
+        if document.selection.is_empty() {
+            return;
+        }
+        let text = document.buffer.slice(document.selection.range());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Cut the selection: copy it, then delete it as one undoable edit. An empty
+    /// selection cuts nothing (and must not fall through to a forward delete).
+    fn cut_selection(&mut self, cx: &mut Context<Self>) {
+        let has_selection = self
+            .document()
+            .map(|document| !document.selection.is_empty())
+            .unwrap_or(false);
+        if !has_selection {
+            return;
+        }
+        self.copy_selection(cx);
+        self.delete_unit(false, false, cx);
+    }
+
+    /// Paste the clipboard text at the selection, rewriting its line endings to
+    /// the buffer's own so the buffer never gains mixed endings.
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let Some(ending) = self
+            .document()
+            .map(|document| document.buffer.line_ending())
+        else {
+            return;
+        };
+        let text = normalize_line_endings(&text, ending);
+        self.insert_text(&text, cx);
     }
 
     fn delete_unit(&mut self, word: bool, forward: bool, cx: &mut Context<Self>) {
@@ -493,6 +536,9 @@ impl Editor {
                     ("z", true) => self.undo(cx),
                     ("y", true) => self.redo(cx),
                     ("s", true) => self.save_document(cx),
+                    ("c", true) => self.copy_selection(cx),
+                    ("x", true) => self.cut_selection(cx),
+                    ("v", true) => self.paste(cx),
                     _ => consumed = false,
                 }
                 if consumed {

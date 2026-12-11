@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use fasditor_core::{
-    EditKind, FileError, History, LoadedText, Selection, TextBuffer, edit, movement,
-    normalize_line_endings, read_text_file, save_text_file,
+    EditKind, FileError, History, Indent, LoadedText, Selection, TextBuffer, detect_indent, edit,
+    movement, normalize_line_endings, read_text_file, save_text_file,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta,
@@ -54,6 +54,8 @@ pub struct Document {
     pub path: Option<PathBuf>,
     /// Whether the file started with a UTF-8 BOM, so saving restores it exactly.
     pub has_bom: bool,
+    /// Indentation style detected when the file opened; Tab uses it.
+    pub indent: Indent,
     /// UTF-16 range of an in-progress IME composition, when the platform marks one.
     pub marked_utf16: Option<Range<usize>>,
 }
@@ -172,14 +174,18 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.loaded = match result {
-            Ok(loaded) => Loaded::Ready(Box::new(Document {
-                buffer: TextBuffer::from_string(loaded.text),
-                history: History::new(),
-                selection: Selection::caret(0),
-                path: Some(path),
-                has_bom: loaded.has_bom,
-                marked_utf16: None,
-            })),
+            Ok(loaded) => {
+                let indent = detect_indent(&loaded.text);
+                Loaded::Ready(Box::new(Document {
+                    buffer: TextBuffer::from_string(loaded.text),
+                    history: History::new(),
+                    selection: Selection::caret(0),
+                    path: Some(path),
+                    has_bom: loaded.has_bom,
+                    indent,
+                    marked_utf16: None,
+                }))
+            }
             Err(error) => Loaded::Error { path, error },
         };
         self.scroll_line = 0;
@@ -262,6 +268,28 @@ impl Editor {
         };
         let text = normalize_line_endings(&text, ending);
         self.insert_text(&text, cx);
+    }
+
+    /// Tab (indent) or Shift+Tab (unindent) using the document's detected style.
+    /// Unindenting a line with nothing to remove changes nothing.
+    fn indent_selection(&mut self, unindent: bool, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let before = document.selection;
+        let result = if unindent {
+            edit::unindent(&mut document.buffer, before, document.indent)
+        } else {
+            Some(edit::indent(&mut document.buffer, before, document.indent))
+        };
+        if let Some((change, after)) = result {
+            document
+                .history
+                .record(change, EditKind::Other, before, after);
+            document.selection = after;
+            document.marked_utf16 = None;
+            cx.notify();
+        }
     }
 
     fn delete_unit(&mut self, word: bool, forward: bool, cx: &mut Context<Self>) {
@@ -539,6 +567,7 @@ impl Editor {
                     ("c", true) => self.copy_selection(cx),
                     ("x", true) => self.cut_selection(cx),
                     ("v", true) => self.paste(cx),
+                    ("tab", false) => self.indent_selection(extend, cx),
                     _ => consumed = false,
                 }
                 if consumed {

@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::selection::Selection;
+use crate::text::Indent;
 use crate::text_buffer::TextBuffer;
 
 /// One applied edit: where it happened, what it removed, and what it inserted.
@@ -119,6 +120,119 @@ pub fn delete_word_right(buffer: &mut TextBuffer, selection: Selection) -> Optio
     Some(replace(buffer, range, ""))
 }
 
+/// Indent with Tab: a caret inserts one indent unit at the caret; a selection
+/// adds one unit at the start of every line it touches. Returns the change and
+/// the selection to restore after it (same text, shifted by the added units).
+pub fn indent(
+    buffer: &mut TextBuffer,
+    selection: Selection,
+    indent: Indent,
+) -> (Change, Selection) {
+    if selection.is_empty() {
+        let change = replace(buffer, selection.range(), indent.unit());
+        let after = Selection::caret(change.end());
+        return (change, after);
+    }
+    // Invariant: shift_lines only returns None when unindenting removes nothing
+    // from every touched line; adding always inserts the unit, so Some holds.
+    match shift_lines(buffer, selection, indent, true) {
+        Some(result) => result,
+        None => {
+            let change = replace(buffer, selection.range(), "");
+            (change, selection)
+        }
+    }
+}
+
+/// Remove one indent level from the start of every line the selection touches
+/// (for a caret, its line). `None` when no touched line has anything to remove.
+pub fn unindent(
+    buffer: &mut TextBuffer,
+    selection: Selection,
+    indent: Indent,
+) -> Option<(Change, Selection)> {
+    shift_lines(buffer, selection, indent, false)
+}
+
+/// Add one unit to (or remove one unit from) the start of each touched line,
+/// replacing the touched slice in a single edit so undo is one step.
+fn shift_lines(
+    buffer: &mut TextBuffer,
+    selection: Selection,
+    indent: Indent,
+    adding: bool,
+) -> Option<(Change, Selection)> {
+    let range = selection.range();
+    let first_line = buffer.line_of(range.start);
+    let mut last_line = buffer.line_of(range.end);
+    // A selection ending exactly at a line start does not touch that line.
+    if last_line > first_line && buffer.line_content_bounds(last_line).start == range.end {
+        last_line -= 1;
+    }
+    let start = buffer.line_content_bounds(first_line).start;
+    let end = buffer.line_content_bounds(last_line).end;
+
+    let unit = indent.unit();
+    let unit_len = unit.chars().count() as isize;
+    let mut out = String::new();
+    // (line start char offset, signed chars added on that line), for remapping
+    // the selection endpoints onto the same text after the edit.
+    let mut deltas: Vec<(usize, isize)> = Vec::new();
+    for line in first_line..=last_line {
+        let bounds = buffer.line_content_bounds(line);
+        let content = buffer.slice(bounds.clone());
+        if adding {
+            out.push_str(unit);
+            out.push_str(&content);
+            deltas.push((bounds.start, unit_len));
+        } else {
+            // The removable prefix is spaces/tabs only, so chars == bytes.
+            let remove = removable_prefix(&content, indent);
+            out.push_str(&content[remove..]);
+            deltas.push((bounds.start, -(remove as isize)));
+        }
+        if line < last_line {
+            let next_start = buffer.line_content_bounds(line + 1).start;
+            out.push_str(&buffer.slice(bounds.end..next_start));
+        }
+    }
+    if !adding && deltas.iter().all(|(_, delta)| *delta == 0) {
+        return None;
+    }
+
+    let map_pos = |pos: usize| -> usize {
+        let mut delta: isize = 0;
+        for &(line_start, line_delta) in &deltas {
+            if adding {
+                if pos >= line_start {
+                    delta += line_delta;
+                }
+            } else if pos > line_start {
+                // Never remove more than the distance from the line start, so a
+                // caret inside the removed prefix lands at the line start.
+                delta += line_delta.max(-((pos - line_start) as isize));
+            }
+        }
+        (pos as isize + delta).max(0) as usize
+    };
+    let after = Selection::new(map_pos(selection.anchor()), map_pos(selection.head()));
+
+    let change = replace(buffer, start..end, &out);
+    Some((change, after))
+}
+
+/// How many leading chars of `content` one unindent level removes.
+fn removable_prefix(content: &str, indent: Indent) -> usize {
+    match indent {
+        Indent::Tabs => usize::from(content.starts_with('\t')),
+        Indent::Spaces(width) => content
+            .chars()
+            .take_while(|ch| *ch == ' ')
+            .count()
+            .min(width as usize),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +334,82 @@ mod tests {
         assert!(delete(&mut b, Selection::caret(0)).is_none());
         assert!(delete_word_left(&mut b, Selection::caret(0)).is_none());
         assert!(delete_word_right(&mut b, Selection::caret(0)).is_none());
+    }
+
+    #[test]
+    fn caret_indent_inserts_one_unit() {
+        let mut b = buffer("ab");
+        let (_, after) = indent(&mut b, Selection::caret(1), Indent::Spaces(2));
+        assert_eq!(b.to_string(), "a  b");
+        assert_eq!(after, Selection::caret(3));
+
+        let mut b = buffer("ab");
+        let (_, after) = indent(&mut b, Selection::caret(1), Indent::Tabs);
+        assert_eq!(b.to_string(), "a\tb");
+        assert_eq!(after, Selection::caret(2));
+    }
+
+    #[test]
+    fn indent_selection_shifts_both_ends() {
+        let mut b = buffer("ab\ncd");
+        let (_, after) = indent(&mut b, Selection::new(0, 2), Indent::Spaces(4));
+        assert_eq!(b.to_string(), "    ab\ncd");
+        assert_eq!(after, Selection::new(4, 6));
+    }
+
+    #[test]
+    fn indent_multi_line_skips_line_at_selection_end() {
+        // Selection 0..4 covers "a\nb\n"; it ends at the start of line 3, which
+        // must not be indented.
+        let mut b = buffer("a\nb\nc");
+        let (_, after) = indent(&mut b, Selection::new(0, 4), Indent::Spaces(2));
+        assert_eq!(b.to_string(), "  a\n  b\nc");
+        assert_eq!(after, Selection::new(2, 8));
+
+        // Reversed selection keeps its orientation.
+        let mut b = buffer("ab");
+        let (_, after) = indent(&mut b, Selection::new(2, 0), Indent::Spaces(2));
+        assert_eq!(b.to_string(), "  ab");
+        assert_eq!(after, Selection::new(4, 2));
+    }
+
+    #[test]
+    fn unindent_removes_one_level_per_line() {
+        let mut b = buffer("    a\n  b");
+        let (_, after) =
+            unindent(&mut b, Selection::new(0, 9), Indent::Spaces(4)).expect("removes");
+        assert_eq!(b.to_string(), "a\nb");
+        assert_eq!(after, Selection::new(0, 3));
+
+        let mut b = buffer("\ta\n\t\tb");
+        unindent(&mut b, Selection::new(0, 5), Indent::Tabs).expect("removes");
+        assert_eq!(b.to_string(), "a\n\tb");
+    }
+
+    #[test]
+    fn unindent_removes_partial_level_and_clamps_caret() {
+        // Only 3 leading spaces with a width of 4: all 3 go.
+        let mut b = buffer("   a");
+        let (_, after) = unindent(&mut b, Selection::caret(4), Indent::Spaces(4)).expect("removes");
+        assert_eq!(b.to_string(), "a");
+        assert_eq!(after, Selection::caret(1));
+
+        // Caret inside the removed prefix lands at the line start.
+        let mut b = buffer("    ab");
+        let (_, after) = unindent(&mut b, Selection::caret(2), Indent::Spaces(4)).expect("removes");
+        assert_eq!(b.to_string(), "ab");
+        assert_eq!(after, Selection::caret(0));
+    }
+
+    #[test]
+    fn unindent_without_indent_is_none() {
+        let mut b = buffer("a\nb");
+        assert!(unindent(&mut b, Selection::new(0, 3), Indent::Spaces(2)).is_none());
+        assert_eq!(b.to_string(), "a\nb");
+
+        // A tab line does not unindent under a spaces style.
+        let mut b = buffer("\ta");
+        assert!(unindent(&mut b, Selection::caret(2), Indent::Spaces(4)).is_none());
+        assert_eq!(b.to_string(), "\ta");
     }
 }

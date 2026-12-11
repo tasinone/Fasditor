@@ -53,6 +53,89 @@ pub fn detect_line_ending(text: &str) -> LineEnding {
     }
 }
 
+/// Indentation style of a buffer: tabs, or a fixed number of spaces (2, 3, 4 or 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Indent {
+    Tabs,
+    Spaces(u8),
+}
+
+impl Indent {
+    /// The text one indent level inserts.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Indent::Tabs => "\t",
+            Indent::Spaces(2) => "  ",
+            Indent::Spaces(3) => "   ",
+            Indent::Spaces(8) => "        ",
+            Indent::Spaces(_) => "    ",
+        }
+    }
+
+    /// How many columns one level is worth. Only meaningful for `Spaces`.
+    pub fn width(self) -> usize {
+        match self {
+            Indent::Tabs => 1,
+            Indent::Spaces(width) => width as usize,
+        }
+    }
+}
+
+/// Detect the indentation style of `text`.
+///
+/// Lines starting with a tab vote for `Tabs`; lines starting with spaces vote
+/// for spaces, and the most common change in leading-space count between
+/// consecutive lines (counting only 2, 3, 4 and 8) picks the width. Tabs win
+/// only when they are strictly more common; with no evidence at all the default
+/// is 4 spaces.
+pub fn detect_indent(text: &str) -> Indent {
+    const WIDTHS: [usize; 4] = [2, 3, 4, 8];
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut delta_counts = [0usize; WIDTHS.len()];
+    // Leading-space count of the previous non-blank line, when it was not tabbed.
+    let mut prev_leading: Option<usize> = None;
+
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match line.chars().next() {
+            Some('\t') => {
+                tab_lines += 1;
+                prev_leading = None;
+            }
+            Some(' ') => {
+                let leading = line.chars().take_while(|ch| *ch == ' ').count();
+                space_lines += 1;
+                if let Some(prev) = prev_leading {
+                    let delta = leading.abs_diff(prev);
+                    if let Some(index) = WIDTHS.iter().position(|width| *width == delta) {
+                        delta_counts[index] += 1;
+                    }
+                }
+                prev_leading = Some(leading);
+            }
+            _ => prev_leading = Some(0),
+        }
+    }
+
+    if tab_lines > space_lines {
+        return Indent::Tabs;
+    }
+    let mut best: Option<(usize, usize)> = None; // (count, width)
+    for (index, width) in WIDTHS.iter().enumerate() {
+        let count = delta_counts[index];
+        if count > 0 && best.is_none_or(|(best_count, _)| count > best_count) {
+            best = Some((count, *width));
+        }
+    }
+    match best {
+        Some((_, width)) => Indent::Spaces(width as u8),
+        None => Indent::Spaces(4),
+    }
+}
+
 /// Rewrite every line ending in `text` to `ending`.
 ///
 /// Used for text coming from outside the buffer (a paste), so the buffer never
@@ -134,6 +217,47 @@ mod tests {
         assert_eq!(normalize_line_endings("plain", LineEnding::CrLf), "plain");
         assert_eq!(normalize_line_endings("\n", LineEnding::CrLf), "\r\n");
         assert_eq!(normalize_line_endings("\r\n", LineEnding::CrLf), "\r\n");
+    }
+
+    #[test]
+    fn indent_units() {
+        assert_eq!(Indent::Tabs.unit(), "\t");
+        assert_eq!(Indent::Spaces(2).unit(), "  ");
+        assert_eq!(Indent::Spaces(3).unit(), "   ");
+        assert_eq!(Indent::Spaces(4).unit(), "    ");
+        assert_eq!(Indent::Spaces(8).unit(), "        ");
+    }
+
+    #[test]
+    fn detects_tab_indentation() {
+        assert_eq!(detect_indent("a\n\tb\n\t\tc\n"), Indent::Tabs);
+        // Majority of tabbed lines wins over a stray space-indented line.
+        assert_eq!(detect_indent("\ta\n\tb\n c\n"), Indent::Tabs);
+    }
+
+    #[test]
+    fn detects_space_widths_from_delta_counts() {
+        assert_eq!(detect_indent("a\n  b\n  c\n    d\n"), Indent::Spaces(2));
+        assert_eq!(detect_indent("a\n   b\n   c\n      d\n"), Indent::Spaces(3));
+        assert_eq!(
+            detect_indent("a\n    b\n        c\n    d\n"),
+            Indent::Spaces(4)
+        );
+        assert_eq!(detect_indent("a\n        b\n"), Indent::Spaces(8));
+    }
+
+    #[test]
+    fn indent_detection_defaults_to_four_spaces() {
+        assert_eq!(detect_indent(""), Indent::Spaces(4));
+        assert_eq!(detect_indent("plain\ntext\n"), Indent::Spaces(4));
+        // Indented but with no 2/3/4/8 delta anywhere.
+        assert_eq!(detect_indent("a\n b\n"), Indent::Spaces(4));
+    }
+
+    #[test]
+    fn indent_tie_between_tabs_and_spaces_goes_to_spaces() {
+        // Two tabbed lines, two space-indented: tabs do not win the tie.
+        assert_eq!(detect_indent("\ta\n\tb\n  c\n    d\n"), Indent::Spaces(2));
     }
 
     #[test]

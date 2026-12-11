@@ -182,6 +182,43 @@ impl TempPath {
     }
 }
 
+/// One entry of a directory listing, as the sidebar tree consumes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// List one directory level (no recursion; the tree loads lazily level by
+/// level). A symlink to a directory counts as a directory. Entries that
+/// vanish mid-listing are skipped rather than failing the whole listing.
+pub fn list_dir(path: &Path) -> Result<Vec<DirEntryInfo>, FileError> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = path.is_dir();
+        entries.push(DirEntryInfo { path, name, is_dir });
+    }
+    sort_dir_entries(&mut entries);
+    Ok(entries)
+}
+
+/// Tree order: folders first, then files, each alphabetical ignoring case
+/// (ties broken by the exact name so the order is total).
+pub fn sort_dir_entries(entries: &mut [DirEntryInfo]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +381,30 @@ mod tests {
             other => panic!("expected Io error, got {other:?}"),
         }
         assert!(!dir.file("no-such-folder").exists());
+    }
+
+    #[test]
+    fn list_dir_sorts_folders_first_then_alphabetical() {
+        let dir = TestDir::new();
+        std::fs::create_dir(dir.file("zeta")).expect("mkdir");
+        std::fs::create_dir(dir.file("Alpha")).expect("mkdir");
+        std::fs::write(dir.file("beta.txt"), "x").expect("write");
+        std::fs::write(dir.file("Alpha.txt"), "x").expect("write");
+
+        let entries = list_dir(&dir.0).expect("list");
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Alpha", "zeta", "Alpha.txt", "beta.txt"]);
+        assert!(entries[0].is_dir && entries[1].is_dir);
+        assert!(!entries[2].is_dir && !entries[3].is_dir);
+    }
+
+    #[test]
+    fn list_dir_missing_folder_is_io_error() {
+        let dir = TestDir::new();
+        match list_dir(&dir.file("nope")) {
+            Err(FileError::Io(_)) => {}
+            other => panic!("expected Io error, got {other:?}"),
+        }
     }
 
     #[test]

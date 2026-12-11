@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    Change, EditKind, FileError, History, Indent, Language, LoadedText, Selection, TextBuffer,
-    Theme, detect_indent, edit, movement, normalize_line_endings, read_text_file, save_text_file,
+    Change, DirEntryInfo, EditKind, FileError, History, Indent, Language, LoadedText, Selection,
+    TextBuffer, Theme, detect_indent, edit, list_dir, movement, normalize_line_endings,
+    read_text_file, save_text_file,
 };
 use gpui::{
-    ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta,
-    ScrollEvent, UTF16Selection, Window, prelude::*,
+    ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
+    ScrollDelta, ScrollEvent, UTF16Selection, Window, prelude::*,
 };
 
 use crate::editor_element::EditorElement;
@@ -164,6 +165,51 @@ struct Tab {
     state: TabState,
 }
 
+/// One row of the sidebar file tree. Children load lazily on first expand
+/// and stay cached while collapsed.
+struct TreeNode {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    expanded: bool,
+    children: Option<Vec<TreeNode>>,
+}
+
+fn find_node_mut<'a>(nodes: &'a mut [TreeNode], path: &Path) -> Option<&'a mut TreeNode> {
+    for node in nodes {
+        if node.path == path {
+            return Some(node);
+        }
+        if let Some(children) = &mut node.children
+            && let Some(found) = find_node_mut(children, path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collapse_all(nodes: &mut [TreeNode]) {
+    for node in nodes {
+        node.expanded = false;
+        if let Some(children) = &mut node.children {
+            collapse_all(children);
+        }
+    }
+}
+
+/// Visible rows in display order: a node, then its children when expanded.
+fn collect_visible<'a>(nodes: &'a [TreeNode], depth: usize, out: &mut Vec<(&'a TreeNode, usize)>) {
+    for node in nodes {
+        out.push((node, depth));
+        if node.expanded
+            && let Some(children) = &node.children
+        {
+            collect_visible(children, depth + 1, out);
+        }
+    }
+}
+
 /// Immutable copy of what the paint pass needs, taken once per frame.
 pub struct EditorState {
     pub scroll_line: usize,
@@ -187,6 +233,16 @@ pub struct Editor {
     /// Last title pushed to the window, so the platform call happens only
     /// when the title actually changes.
     title_cache: Option<String>,
+    /// Sidebar: project folder root and its lazily loaded tree.
+    project_root: Option<PathBuf>,
+    tree_roots: Vec<TreeNode>,
+    /// Whether the root listing has arrived (`tree_roots` is meaningful).
+    tree_loaded: bool,
+    /// Highlighted sidebar row; also decides the target folder for new items.
+    selected_path: Option<PathBuf>,
+    sidebar_visible: bool,
+    sidebar_width: f32,
+    divider_dragging: bool,
 }
 
 impl Editor {
@@ -209,6 +265,13 @@ impl Editor {
             viewport: (0.0, 0.0),
             line_cache: std::collections::HashMap::new(),
             title_cache: None,
+            project_root: None,
+            tree_roots: Vec::new(),
+            tree_loaded: false,
+            selected_path: None,
+            sidebar_visible: true,
+            sidebar_width: 240.0,
+            divider_dragging: false,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -324,6 +387,139 @@ impl Editor {
             TabState::Ready(document) if tab.id == id => Some(&mut **document),
             _ => None,
         })
+    }
+
+    /// Set the project folder and load its top level in the background.
+    /// Open tabs are untouched.
+    fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.project_root = Some(path);
+        self.tree_roots = Vec::new();
+        self.tree_loaded = false;
+        self.selected_path = None;
+        self.sidebar_visible = true;
+        self.load_tree_level(None, cx);
+        cx.notify();
+    }
+
+    /// Clear the sidebar (Close Folder). Tabs stay open.
+    fn close_folder(&mut self, cx: &mut Context<Self>) {
+        self.project_root = None;
+        self.tree_roots = Vec::new();
+        self.tree_loaded = false;
+        self.selected_path = None;
+        cx.notify();
+    }
+
+    /// List one directory level off the UI thread (`None` = project root).
+    fn load_tree_level(&mut self, parent: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(dir) = parent.clone().or_else(|| self.project_root.clone()) else {
+            return;
+        };
+        let shown = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let entries = cx.background_spawn(async move { list_dir(&dir) }).await;
+            let entries = match entries {
+                Ok(entries) => entries,
+                Err(error) => {
+                    eprintln!("Fasditor: could not list {}: {error}", shown.display());
+                    Vec::new()
+                }
+            };
+            this.update(cx, |view, cx| view.apply_tree_entries(parent, entries, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_tree_entries(
+        &mut self,
+        parent: Option<PathBuf>,
+        entries: Vec<DirEntryInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let nodes: Vec<TreeNode> = entries
+            .into_iter()
+            .map(|entry| TreeNode {
+                path: entry.path,
+                name: entry.name,
+                is_dir: entry.is_dir,
+                expanded: false,
+                children: None,
+            })
+            .collect();
+        match parent {
+            None => {
+                self.tree_roots = nodes;
+                self.tree_loaded = true;
+            }
+            Some(parent) => {
+                if let Some(node) = find_node_mut(&mut self.tree_roots, &parent) {
+                    node.children = Some(nodes);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A sidebar row was clicked: folders toggle (loading children on first
+    /// expand), files open in their tab.
+    fn click_node(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        self.selected_path = Some(path.clone());
+        if !is_dir {
+            self.open_path(path, cx);
+            return;
+        }
+        let mut load = false;
+        if let Some(node) = find_node_mut(&mut self.tree_roots, &path) {
+            node.expanded = !node.expanded;
+            load = node.expanded && node.children.is_none();
+        }
+        if load {
+            self.load_tree_level(Some(path), cx);
+        }
+        cx.notify();
+    }
+
+    fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
+        collapse_all(&mut self.tree_roots);
+        cx.notify();
+    }
+
+    fn prompt_open_file(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await {
+                this.update(cx, |view, cx| {
+                    for path in paths {
+                        view.open_path(path, cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picker.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update(cx, |view, cx| view.open_folder(path, cx)).ok();
+            }
+        })
+        .detach();
     }
 
     /// Advance width of one character in the loaded editor font.
@@ -909,6 +1105,23 @@ impl Editor {
                 self.new_untitled(cx);
                 return true;
             }
+            ("b", true) if !extend => {
+                self.sidebar_visible = !self.sidebar_visible;
+                cx.notify();
+                return true;
+            }
+            ("o", true) if extend => {
+                self.prompt_open_folder(cx);
+                return true;
+            }
+            ("o", true) => {
+                self.prompt_open_file(cx);
+                return true;
+            }
+            ("w", true) if extend => {
+                self.close_folder(cx);
+                return true;
+            }
             ("w", true) => {
                 let active = self.active;
                 self.close_tab(active, cx);
@@ -1150,6 +1363,163 @@ impl Editor {
         strip
     }
 
+    /// The sidebar: header (project name, collapse-all button) over the lazy
+    /// file tree. Rows beyond the window height clip for now; tree scrolling
+    /// arrives with the M3 chrome pass.
+    fn sidebar_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let selected_bg = crate::theme::to_rgba(self.theme.ui.selected);
+
+        let header_title = self
+            .project_root
+            .as_deref()
+            .and_then(|root| root.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or("EXPLORER")
+            .to_string();
+        let mut sidebar = gpui::div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(gpui::px(self.sidebar_width))
+            .h_full()
+            .bg(panel)
+            .border_r_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .flex_none()
+                    .h(gpui::px(30.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .text_size(gpui::px(12.0))
+                    .text_color(text)
+                    .child(gpui::SharedString::from(header_title))
+                    .child(
+                        gpui::div()
+                            .id("collapse-all")
+                            .flex_none()
+                            .px_1()
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.collapse_all_folders(cx);
+                            }))
+                            .child(gpui::SharedString::from("Collapse")),
+                    ),
+            );
+
+        if self.project_root.is_none() {
+            sidebar = sidebar.child(
+                gpui::div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(gpui::px(12.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from("NO FOLDER OPENED")),
+            );
+            return sidebar;
+        }
+        if !self.tree_loaded {
+            sidebar = sidebar.child(
+                gpui::div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(gpui::px(12.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from("Loading…")),
+            );
+            return sidebar;
+        }
+
+        let mut rows: Vec<(&TreeNode, usize)> = Vec::new();
+        collect_visible(&self.tree_roots, 0, &mut rows);
+        let mut list = gpui::div().flex().flex_col().flex_none();
+        for (index, (node, depth)) in rows.into_iter().enumerate() {
+            let is_selected = self.selected_path.as_deref() == Some(node.path.as_path());
+            let arrow = match (node.is_dir, node.expanded) {
+                (true, true) => "▾",
+                (true, false) => "▸",
+                (false, _) => " ",
+            };
+            let path = node.path.clone();
+            let is_dir = node.is_dir;
+            let row = gpui::div()
+                .id(("tree-row", index))
+                .flex()
+                .items_center()
+                .flex_none()
+                .h(gpui::px(24.0))
+                .pl(gpui::px(6.0 + depth as f32 * 14.0))
+                .pr_2()
+                .cursor_pointer()
+                .bg(if is_selected { selected_bg } else { panel })
+                .text_size(gpui::px(13.0))
+                .text_color(text)
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.click_node(path.clone(), is_dir, cx);
+                }))
+                .child(
+                    gpui::div()
+                        .flex_none()
+                        .w(gpui::px(14.0))
+                        .text_color(muted)
+                        .child(gpui::SharedString::from(arrow)),
+                )
+                .child(gpui::SharedString::from(node.name.clone()));
+            list = list.child(row);
+        }
+        sidebar.child(list)
+    }
+
+    /// The 5 px drag handle at the sidebar's right edge (takes no layout
+    /// space beyond its own width). Double-click resets to the default.
+    fn divider_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        gpui::div()
+            .id("sidebar-divider")
+            .flex_none()
+            .w(gpui::px(5.0))
+            .h_full()
+            .bg(border)
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        this.sidebar_width = 240.0;
+                        this.divider_dragging = false;
+                    } else {
+                        this.divider_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn divider_move(&mut self, x: f32, cx: &mut Context<Self>) {
+        if !self.divider_dragging {
+            return;
+        }
+        let max = (self.viewport.0 / 2.0).clamp(160.0, 600.0);
+        self.sidebar_width = x.clamp(160.0, max);
+        cx.notify();
+    }
+
     /// Centered muted one-liner for the empty / loading / error states.
     fn message_view(&self, text: &str) -> gpui::Div {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
@@ -1177,7 +1547,40 @@ impl Render for Editor {
         }
 
         let entity = cx.entity();
-        let mut root = gpui::div()
+        let mut column = gpui::div().flex_1().flex().flex_col().h_full();
+        if !self.tabs.is_empty() {
+            column = column.child(self.tab_strip(cx));
+        }
+        let body = gpui::div().flex_1().size_full();
+        column = match self.state() {
+            EditorStateView::Ready(_, _) => column.child(body.child(EditorElement::new(entity))),
+            EditorStateView::Hint => column.child(body.child(self.message_view(
+                "No file open. Ctrl+O opens a file, Ctrl+N a new tab, Ctrl+Shift+O a folder.",
+            ))),
+            EditorStateView::Loading => column.child(body.child(self.message_view("Loading…"))),
+            EditorStateView::Error { path, error } => {
+                let message = match error {
+                    LoadError::NotUtf8 => format!(
+                        "Can't open {}. Only UTF-8 text files are supported.",
+                        path.display()
+                    ),
+                    LoadError::Other(detail) => {
+                        format!("Can't open {}. {}", path.display(), detail)
+                    }
+                };
+                column.child(body.child(self.message_view(&message)))
+            }
+        };
+
+        let mut workspace = gpui::div().flex().flex_1().w_full();
+        if self.sidebar_visible {
+            workspace = workspace
+                .child(self.sidebar_view(cx))
+                .child(self.divider_view(cx));
+        }
+        workspace = workspace.child(column);
+
+        gpui::div()
             .id("editor-root")
             .track_focus(&self.focus_handle)
             .size_full()
@@ -1189,32 +1592,23 @@ impl Render for Editor {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let shift = event.modifiers.shift;
                 this.scroll_wheel(event.delta, shift, cx);
-            }));
-
-        if !self.tabs.is_empty() {
-            root = root.child(self.tab_strip(cx));
-        }
-        let body = gpui::div().flex_1().size_full();
-        root = match self.state() {
-            EditorStateView::Ready(_, _) => root.child(body.child(EditorElement::new(entity))),
-            EditorStateView::Hint => root.child(body.child(self.message_view(
-                "No file open. Use Ctrl+N for a new tab, or open a file from the terminal.",
-            ))),
-            EditorStateView::Loading => root.child(body.child(self.message_view("Loading…"))),
-            EditorStateView::Error { path, error } => {
-                let message = match error {
-                    LoadError::NotUtf8 => format!(
-                        "Can't open {}. Only UTF-8 text files are supported.",
-                        path.display()
-                    ),
-                    LoadError::Other(detail) => {
-                        format!("Can't open {}. {}", path.display(), detail)
+            }))
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
+                    let x = f32::from(event.position.x);
+                    this.divider_move(x, cx);
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.divider_dragging {
+                        this.divider_dragging = false;
+                        cx.notify();
                     }
-                };
-                root.child(body.child(self.message_view(&message)))
-            }
-        };
-        root
+                }),
+            )
+            .child(workspace)
     }
 }
 

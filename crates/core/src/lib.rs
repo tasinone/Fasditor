@@ -12,7 +12,10 @@ pub mod text_buffer;
 pub mod theme;
 
 pub use edit::Change;
-pub use file::{FileError, LoadedText, OpenSize, read_text_file, save_text_file};
+pub use file::{
+    DirEntryInfo, FileError, LoadedText, OpenSize, list_dir, read_text_file, save_text_file,
+    sort_dir_entries,
+};
 pub use history::{EditKind, HISTORY_CAP_BYTES, History};
 pub use language::Language;
 pub use scroll::{clamp_scroll_x, max_scroll_x, scroll_x_for_caret};

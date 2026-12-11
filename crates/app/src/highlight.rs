@@ -220,6 +220,8 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
         "variable.parameter" => SyntaxKey::Invalid,
         "tag" => SyntaxKey::Tag,
         "attribute" => SyntaxKey::Attribute,
+        // CSS override captures (see parse_css).
+        "class" | "id" => SyntaxKey::Type,
         _ => return None,
     })
 }
@@ -305,9 +307,13 @@ fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
 fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
     // Overrides matching Athas: function names paint as builtins (pink), and
     // the universal selector as a constant (peach) instead of bundled @tag.
+    // Class/id selectors also get their own capture so they can differ from
+    // property names (both are @property in the bundled query).
     const OVERRIDE: &str = r#"
         (function_name) @function.builtin
         (universal_selector) @constant
+        (class_selector (class_name (identifier) @class))
+        (id_selector (id_name) @id)
     "#;
     let language = tree_sitter::Language::new(tree_sitter_css::LANGUAGE);
     parse_with_query(
@@ -605,8 +611,8 @@ mod css_tests {
         let (_, spans) = parse_css(text, None);
         assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
         span_of(text, &spans, "div", SyntaxKey::Tag);
-        // Bundled CSS query captures class names as @property.
-        span_of(text, &spans, "card", SyntaxKey::Property);
+        // CSS override: class selectors are yellow, unlike @property sky-blue.
+        span_of(text, &spans, "card", SyntaxKey::Type);
         span_of(text, &spans, "color", SyntaxKey::Property);
         // ...and hex colours as @string.
         span_of(text, &spans, "#fff", SyntaxKey::String);

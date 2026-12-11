@@ -20,8 +20,10 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 tree-sitter = "0.23"
 tree-sitter-html = { version = "0.23", optional = true }
 tree-sitter-css = { version = "0.23", optional = true }
+tree-sitter-javascript = { version = "0.23", optional = true }
 
 [features]
-default = ["lang-html", "lang-css"]
+default = ["lang-html", "lang-css", "lang-javascript"]
 lang-html = ["dep:tree-sitter-html"]
 lang-css = ["dep:tree-sitter-css"]
+lang-javascript = ["dep:tree-sitter-javascript"]

@@ -140,6 +140,8 @@ pub fn is_enabled(language: Language) -> bool {
         Language::Html => true,
         #[cfg(feature = "lang-css")]
         Language::Css => true,
+        #[cfg(feature = "lang-javascript")]
+        Language::JavaScript => true,
         _ => false,
     }
 }
@@ -158,12 +160,20 @@ pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<
     if language == Language::Css {
         return parse_css(text, old_tree);
     }
+    #[cfg(feature = "lang-javascript")]
+    if language == Language::JavaScript {
+        return parse_javascript(text, old_tree);
+    }
     let _ = (language, text);
     (old_tree, Vec::new())
 }
 
 /// Parse with one grammar and query, mapping capture names to syntax keys.
-#[cfg(any(feature = "lang-html", feature = "lang-css"))]
+#[cfg(any(
+    feature = "lang-html",
+    feature = "lang-css",
+    feature = "lang-javascript"
+))]
 fn parse_with_query(
     language: &tree_sitter::Language,
     grammar_name: &str,
@@ -278,6 +288,55 @@ fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
             ("constant", SyntaxKey::Constant),
             ("function", SyntaxKey::Function),
             ("keyword", SyntaxKey::Keyword),
+        ],
+        text,
+        old_tree,
+    )
+}
+
+#[cfg(feature = "lang-javascript")]
+fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    const QUERY_SOURCE: &str = r#"
+        (comment) @comment
+        (number) @number
+        (string) @string
+        (template_string) @string
+        (regex) @regexp
+        (true) @constant
+        (false) @constant
+        (null) @constant
+        (undefined) @constant
+        (function_declaration name: (identifier) @function)
+        (generator_function_declaration name: (identifier) @function)
+        (class_declaration name: (identifier) @type)
+        (property_identifier) @property
+        [
+          "const" "let" "var" "function" "return" "if" "else" "for" "while"
+          "do" "switch" "case" "default" "break" "continue" "new" "delete"
+          "typeof" "instanceof" "in" "of" "class" "extends" "import" "export"
+          "from" "async" "await" "yield" "static"
+        ] @keyword
+        [
+          "=>" "===" "!==" "==" "!=" "&&" "||" "!" ">" "<" ">=" "<=" "+" "-"
+          "*" "/" "%" "=" "+=" "-=" "*=" "/=" "++" "--"
+        ] @operator
+    "#;
+    let language = tree_sitter::Language::new(tree_sitter_javascript::LANGUAGE);
+    parse_with_query(
+        &language,
+        "JavaScript",
+        QUERY_SOURCE,
+        &[
+            ("comment", SyntaxKey::Comment),
+            ("number", SyntaxKey::Number),
+            ("string", SyntaxKey::String),
+            ("regexp", SyntaxKey::Regexp),
+            ("constant", SyntaxKey::Constant),
+            ("function", SyntaxKey::Function),
+            ("type", SyntaxKey::Type),
+            ("property", SyntaxKey::Property),
+            ("keyword", SyntaxKey::Keyword),
+            ("operator", SyntaxKey::Operator),
         ],
         text,
         old_tree,
@@ -562,5 +621,53 @@ mod css_tests {
         let (tree2, spans) = parse_css("span { color: blue; }", tree);
         assert!(tree2.is_some());
         assert!(spans.iter().any(|span| span.key == SyntaxKey::Tag));
+    }
+}
+
+#[cfg(all(test, feature = "lang-javascript"))]
+mod js_tests {
+    use super::*;
+
+    fn span_of<'a>(text: &str, spans: &'a [Span], needle: &str, key: SyntaxKey) -> &'a Span {
+        let start = text.find(needle).expect("needle in sample");
+        spans
+            .iter()
+            .find(|span| span.start == start && span.end == start + needle.len() && span.key == key)
+            .unwrap_or_else(|| panic!("no {key:?} span for {needle:?}: {spans:?}"))
+    }
+
+    #[test]
+    fn js_spans_cover_keywords_numbers_strings_comments() {
+        let text = "const x = 42; // hi\nfunction greet(name) { return \"hi \" + name; }";
+        let (_, spans) = parse_javascript(text, None);
+        assert!(spans.windows(2).all(|pair| pair[0].start <= pair[1].start));
+        span_of(text, &spans, "const", SyntaxKey::Keyword);
+        span_of(text, &spans, "42", SyntaxKey::Number);
+        span_of(text, &spans, "// hi", SyntaxKey::Comment);
+        span_of(text, &spans, "function", SyntaxKey::Keyword);
+        span_of(text, &spans, "greet", SyntaxKey::Function);
+        span_of(text, &spans, "\"hi \"", SyntaxKey::String);
+        span_of(text, &spans, "return", SyntaxKey::Keyword);
+    }
+
+    #[test]
+    fn js_spans_cover_class_template_regex_and_constants() {
+        let text = "class Foo extends Bar {}\nconst t = `a ${x}`; const b = true; const r = /ab+/;";
+        let (_, spans) = parse_javascript(text, None);
+        span_of(text, &spans, "class", SyntaxKey::Keyword);
+        span_of(text, &spans, "Foo", SyntaxKey::Type);
+        span_of(text, &spans, "extends", SyntaxKey::Keyword);
+        span_of(text, &spans, "`a ${x}`", SyntaxKey::String);
+        span_of(text, &spans, "true", SyntaxKey::Constant);
+        span_of(text, &spans, "/ab+/", SyntaxKey::Regexp);
+    }
+
+    #[test]
+    fn js_reparse_reuses_previous_tree() {
+        let (tree, _) = parse_javascript("const a = 1;", None);
+        assert!(tree.is_some());
+        let (tree2, spans) = parse_javascript("const b = 2;", tree);
+        assert!(tree2.is_some());
+        assert!(spans.iter().any(|span| span.key == SyntaxKey::Number));
     }
 }

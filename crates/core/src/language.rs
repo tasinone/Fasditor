@@ -10,6 +10,7 @@ pub enum Language {
     PlainText,
     Html,
     Css,
+    JavaScript,
 }
 
 impl Language {
@@ -21,6 +22,11 @@ impl Language {
             Language::Html
         } else if extension.eq_ignore_ascii_case("css") {
             Language::Css
+        } else if extension.eq_ignore_ascii_case("js")
+            || extension.eq_ignore_ascii_case("mjs")
+            || extension.eq_ignore_ascii_case("cjs")
+        {
+            Language::JavaScript
         } else {
             Language::PlainText
         }
@@ -32,6 +38,7 @@ impl Language {
             Language::PlainText => "Plain Text",
             Language::Html => "HTML",
             Language::Css => "CSS",
+            Language::JavaScript => "JavaScript",
         }
     }
 }
@@ -55,6 +62,13 @@ mod tests {
     }
 
     #[test]
+    fn detects_javascript_extensions() {
+        for ext in ["js", "mjs", "cjs", "JS", ".js"] {
+            assert_eq!(Language::from_extension(ext), Language::JavaScript, "{ext}");
+        }
+    }
+
+    #[test]
     fn everything_else_is_plain_text() {
         for ext in ["", "txt", "rs", "json", "md", "unknown"] {
             assert_eq!(Language::from_extension(ext), Language::PlainText, "{ext}");
@@ -66,5 +80,6 @@ mod tests {
         assert_eq!(Language::PlainText.display_name(), "Plain Text");
         assert_eq!(Language::Html.display_name(), "HTML");
         assert_eq!(Language::Css.display_name(), "CSS");
+        assert_eq!(Language::JavaScript.display_name(), "JavaScript");
     }
 }

@@ -807,6 +807,10 @@ impl Editor {
 
     /// Scroll from a wheel event: vertical normally, horizontal with Shift or a
     /// horizontal wheel. Works while the caret stays put.
+    ///
+    /// GPUI/Windows sign convention: a positive delta means the wheel turned
+    /// up/forward (vertical) — the view must move up, i.e. the scroll offset
+    /// decreases. Both axes are therefore subtracted below.
     fn scroll_wheel(&mut self, delta: ScrollDelta, shift: bool, cx: &mut Context<Self>) {
         let (dx, dy) = match delta {
             ScrollDelta::Lines(point) => (point.x, point.y),
@@ -818,7 +822,7 @@ impl Editor {
         // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
         let horizontal = if shift { dy } else { dx };
         if horizontal != 0.0 {
-            self.scroll_x = (self.scroll_x + horizontal * self.advance() * 3.0).max(0.0);
+            self.scroll_x = (self.scroll_x - horizontal * self.advance() * 3.0).max(0.0);
             // Clamp to the actual overflow so a wheel cannot leave empty space.
             if let Some((caret_col, longest, caret_line)) = self.caret_and_longest() {
                 let width = self.viewport.0;
@@ -838,7 +842,7 @@ impl Editor {
                 .document()
                 .map(|d| d.buffer.line_count().saturating_sub(1))
                 .unwrap_or(0);
-            let next = (self.scroll_line as f32 + vertical).clamp(0.0, last as f32) as usize;
+            let next = (self.scroll_line as f32 - vertical).clamp(0.0, last as f32) as usize;
             self.scroll_line = next;
         }
         cx.notify();

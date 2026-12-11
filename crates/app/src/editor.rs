@@ -91,7 +91,7 @@ pub struct Document {
     pub selection: Selection,
     /// File this document saves to, or `None` for an untitled tab.
     pub path: Option<PathBuf>,
-    /// Tab label: the file name, or "Untitled" / "Untitled-2" ...
+    /// Tab label: the file name, or "Untitled-1", "Untitled-2", ...
     pub title: String,
     /// Whether the file started with a UTF-8 BOM, so saving restores it exactly.
     pub has_bom: bool,
@@ -327,10 +327,7 @@ impl Editor {
                 _ => None,
             })
             .collect();
-        if !taken.contains(&"Untitled") {
-            return "Untitled".to_string();
-        }
-        let mut n = 2;
+        let mut n = 1;
         loop {
             let candidate = format!("Untitled-{n}");
             if !taken.contains(&candidate.as_str()) {

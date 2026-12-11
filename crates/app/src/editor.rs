@@ -243,6 +243,8 @@ pub struct Editor {
     sidebar_visible: bool,
     sidebar_width: f32,
     divider_dragging: bool,
+    /// Anchor char index while a mouse drag extends the selection.
+    drag_anchor: Option<usize>,
 }
 
 impl Editor {
@@ -272,6 +274,7 @@ impl Editor {
             sidebar_visible: true,
             sidebar_width: 240.0,
             divider_dragging: false,
+            drag_anchor: None,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -1243,6 +1246,119 @@ impl Editor {
         }
         cx.notify();
     }
+
+    /// Window-space origin of the editor element: right of the sidebar and
+    /// its divider, below the tab strip. The layout is ours, so the origin
+    /// is known exactly without storing paint bounds.
+    fn editor_origin(&self) -> (f32, f32) {
+        let x = if self.sidebar_visible {
+            self.sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        let y = if self.tabs.is_empty() { 0.0 } else { 30.0 };
+        (x, y)
+    }
+
+    /// Char index at a window-space point, clamped into the buffer. Mirrors
+    /// the paint geometry: gutter + padding, then monospace columns.
+    fn point_to_char(&self, point: gpui::Point<gpui::Pixels>) -> Option<usize> {
+        let document = self.document()?;
+        let (origin_x, origin_y) = self.editor_origin();
+        let rel_y = (f32::from(point.y) - origin_y).max(0.0);
+        let row = (document.scroll_line + (rel_y / LINE_HEIGHT) as usize)
+            .min(document.buffer.line_count().saturating_sub(1));
+        let bounds = document.buffer.line_content_bounds(row);
+        let text_x0 = self.gutter_width(document.buffer.line_count()) + TEXT_PADDING;
+        let rel_x = f32::from(point.x) - origin_x - text_x0 + document.scroll_x;
+        let col = if rel_x <= 0.0 {
+            0
+        } else {
+            (rel_x / self.advance() + 0.5) as usize
+        };
+        Some(bounds.start + col.min(bounds.end - bounds.start))
+    }
+
+    /// Word range around `index` within its line (word chars are
+    /// alphanumeric or '_'). Empty when the click lands on whitespace.
+    fn word_range_at(document: &Document, index: usize) -> Range<usize> {
+        let line = document.buffer.line_of(index);
+        let bounds = document.buffer.line_content_bounds(line);
+        let chars: Vec<char> = document.buffer.slice(bounds.clone()).chars().collect();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut lo = (index - bounds.start).min(chars.len());
+        let mut hi = lo;
+        while lo > 0 && is_word(chars[lo - 1]) {
+            lo -= 1;
+        }
+        while hi < chars.len() && is_word(chars[hi]) {
+            hi += 1;
+        }
+        bounds.start + lo..bounds.start + hi
+    }
+
+    /// Mouse press in the editor area: place the caret (click), select a word
+    /// (double-click), or select the line (triple-click). Presses on the
+    /// sidebar/tab strip never reach here (region guard) and keep their own
+    /// handlers.
+    fn mouse_down(&mut self, event: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
+        if event.button != gpui::MouseButton::Left {
+            return;
+        }
+        let (origin_x, origin_y) = self.editor_origin();
+        if f32::from(event.position.x) < origin_x || f32::from(event.position.y) < origin_y {
+            return;
+        }
+        let Some(index) = self.point_to_char(event.position) else {
+            return;
+        };
+        let selection = match event.click_count {
+            1 => Selection::caret(index),
+            2 => {
+                let range = self
+                    .document()
+                    .map(|document| Self::word_range_at(document, index))
+                    .unwrap_or(index..index);
+                Selection::new(range.start, range.end)
+            }
+            _ => {
+                let range = self
+                    .document()
+                    .map(|document| {
+                        let line = document.buffer.line_of(index);
+                        document.buffer.line_content_bounds(line)
+                    })
+                    .unwrap_or(index..index);
+                Selection::new(range.start, range.end)
+            }
+        };
+        self.drag_anchor = if event.click_count == 1 {
+            Some(index)
+        } else {
+            None
+        };
+        if let Some(document) = self.document_mut() {
+            document.history.break_coalescing();
+            document.selection = selection;
+        }
+        cx.notify();
+    }
+
+    /// Extend the selection while a mouse drag is in progress.
+    fn mouse_drag(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        let Some(index) = self.point_to_char(position) else {
+            return;
+        };
+        if let Some(document) = self.document_mut()
+            && document.selection != Selection::new(anchor, index)
+        {
+            document.selection = Selection::new(anchor, index);
+            cx.notify();
+        }
+    }
 }
 
 /// What the paint pass draws. Holds the document by reference so no buffer is copied.
@@ -1590,17 +1706,26 @@ impl Render for Editor {
                 let shift = event.modifiers.shift;
                 this.scroll_wheel(event.delta, shift, cx);
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                    this.mouse_down(event, cx);
+                }),
+            )
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
                     let x = f32::from(event.position.x);
                     this.divider_move(x, cx);
+                    this.mouse_drag(event.position, cx);
                 }),
             )
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
-                    if this.divider_dragging {
-                        this.divider_dragging = false;
+                    let was_dragging = this.divider_dragging || this.drag_anchor.is_some();
+                    this.divider_dragging = false;
+                    this.drag_anchor = None;
+                    if was_dragging {
                         cx.notify();
                     }
                 }),
@@ -1742,12 +1867,13 @@ impl EntityInputHandler for Editor {
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<gpui::Pixels>,
+        point: gpui::Point<gpui::Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        // Mouse positioning is out of scope for this step.
-        None
+        // The platform asks in UTF-16 offsets; our indices are chars.
+        self.point_to_char(point)
+            .map(|index| self.char_to_utf16(index))
     }
 }
 

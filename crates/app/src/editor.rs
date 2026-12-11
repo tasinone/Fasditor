@@ -7,7 +7,10 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use fasditor_core::{EditKind, History, Selection, TextBuffer, edit, movement};
+use fasditor_core::{
+    EditKind, FileError, History, LoadedText, Selection, TextBuffer, edit, movement,
+    read_text_file, save_text_file,
+};
 use gpui::{
     Context, EntityInputHandler, FocusHandle, KeyDownEvent, ScrollDelta, ScrollEvent,
     UTF16Selection, Window, prelude::*,
@@ -25,13 +28,6 @@ pub const CARET_WIDTH: f32 = 2.0;
 const SCROLL_MARGIN_LINES: usize = 3;
 /// Horizontal padding inside the gutter and between gutter and code.
 pub const TEXT_PADDING: f32 = 8.0;
-
-/// Shaped line cached for one buffer line, keyed by a hash of its text and the font
-/// size. Reused across repaints; invalidated only when that line's text changes.
-pub struct CachedLine {
-    pub key: u64,
-    pub shaped: gpui::ShapedLine,
-}
 
 /// Hash of a line's text combined with the font size, used as the cache key.
 pub fn line_key(text: &str, font_size: f32) -> u64 {
@@ -54,6 +50,10 @@ pub struct Document {
     pub buffer: TextBuffer,
     pub history: History,
     pub selection: Selection,
+    /// File this document saves to, or `None` for an untitled tab (later milestone).
+    pub path: Option<PathBuf>,
+    /// Whether the file started with a UTF-8 BOM, so saving restores it exactly.
+    pub has_bom: bool,
     /// UTF-16 range of an in-progress IME composition, when the platform marks one.
     pub marked_utf16: Option<Range<usize>>,
 }
@@ -85,6 +85,9 @@ pub struct Editor {
     /// Last modified flag pushed to the window title, so the platform call happens
     /// only when the flag actually flips.
     title_modified: Option<bool>,
+    /// True while a background save is running, so held-down Ctrl+S cannot queue
+    /// overlapping saves to the same file.
+    save_in_flight: bool,
 }
 
 impl Editor {
@@ -112,6 +115,7 @@ impl Editor {
             viewport: (0.0, 0.0),
             line_cache: std::collections::HashMap::new(),
             title_modified: None,
+            save_in_flight: false,
         }
     }
 
@@ -164,14 +168,16 @@ impl Editor {
     fn apply_read(
         &mut self,
         path: PathBuf,
-        result: Result<String, LoadError>,
+        result: Result<LoadedText, LoadError>,
         cx: &mut Context<Self>,
     ) {
         self.loaded = match result {
-            Ok(text) => Loaded::Ready(Box::new(Document {
-                buffer: TextBuffer::from_string(text),
+            Ok(loaded) => Loaded::Ready(Box::new(Document {
+                buffer: TextBuffer::from_string(loaded.text),
                 history: History::new(),
                 selection: Selection::caret(0),
+                path: Some(path),
+                has_bom: loaded.has_bom,
                 marked_utf16: None,
             })),
             Err(error) => Loaded::Error { path, error },
@@ -261,6 +267,66 @@ impl Editor {
         }
     }
 
+    /// Save the document to its file in the background, so the UI thread never
+    /// blocks on disk. Untitled documents have nowhere to save yet (Save As is a
+    /// later milestone), so they are left untouched.
+    fn save_document(&mut self, cx: &mut Context<Self>) {
+        if self.save_in_flight {
+            return;
+        }
+        let Some(document) = self.document() else {
+            return;
+        };
+        let Some(path) = document.path.clone() else {
+            return;
+        };
+        let text = document.buffer.to_string();
+        let has_bom = document.has_bom;
+        self.save_in_flight = true;
+
+        cx.spawn(async move |this, cx| {
+            let written = text.clone();
+            let result = cx
+                .background_spawn(async move { save_text_file(&path, &written, has_bom) })
+                .await;
+            this.update(cx, |view, cx| view.apply_save_result(text, result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Fold a finished background save back into the document. The saved marker
+    /// only advances when the buffer still holds exactly what was written, so
+    /// typing during the save keeps the document marked modified. A failed save
+    /// leaves the modified flag set and logs the technical detail; the short
+    /// user-facing message arrives with the M3 status bar.
+    fn apply_save_result(
+        &mut self,
+        saved_text: String,
+        result: Result<(), FileError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_in_flight = false;
+        match result {
+            Ok(()) => {
+                if let Some(document) = self.document_mut()
+                    && document.buffer.to_string() == saved_text
+                {
+                    document.history.mark_saved();
+                }
+            }
+            Err(error) => {
+                let path = self
+                    .document()
+                    .and_then(|document| document.path.as_deref())
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                eprintln!("Fasditor: could not save {path}: {error}");
+            }
+        }
+        cx.notify();
+    }
+
     fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
         let Some(document) = self.document_mut() else {
             return;
@@ -330,7 +396,6 @@ impl Editor {
             return;
         }
         let text_x0 = gutter + TEXT_PADDING;
-        let text_width = (width - text_x0).max(0.0);
         let longest_px = text_x0 + longest_chars as f32 * advance;
 
         let mut scroll_x = fasditor_core::clamp_scroll_x(self.scroll_x, longest_px, width);
@@ -431,6 +496,7 @@ impl Editor {
                     ("enter", false) => self.newline(cx),
                     ("z", true) => self.undo(cx),
                     ("y", true) => self.redo(cx),
+                    ("s", true) => self.save_document(cx),
                     _ => consumed = false,
                 }
                 if consumed {
@@ -477,11 +543,9 @@ impl Editor {
             // Clamp to the actual overflow so a wheel cannot leave empty space.
             if let Some((caret_col, longest, caret_line)) = self.caret_and_longest() {
                 let width = self.viewport.0;
-                let text_x0 = self.gutter_width(
-                    self.document()
-                        .map(|d| d.buffer.line_count())
-                        .unwrap_or(1),
-                ) + TEXT_PADDING;
+                let text_x0 = self
+                    .gutter_width(self.document().map(|d| d.buffer.line_count()).unwrap_or(1))
+                    + TEXT_PADDING;
                 let longest_px = text_x0 + longest as f32 * self.advance();
                 self.scroll_x = fasditor_core::clamp_scroll_x(self.scroll_x, longest_px, width);
                 let _ = (caret_col, caret_line);
@@ -684,7 +748,7 @@ fn load_in_background(path: PathBuf, cx: &mut Context<Editor>) {
     cx.spawn(async move |this, cx| {
         let read_path = path.clone();
         let result = cx
-            .background_spawn(async move { read_text(&read_path) })
+            .background_spawn(async move { read_text_file(&read_path).map_err(load_error_of) })
             .await;
         this.update(cx, |view, cx| view.apply_read(path, result, cx))
             .ok();
@@ -692,14 +756,11 @@ fn load_in_background(path: PathBuf, cx: &mut Context<Editor>) {
     .detach();
 }
 
-/// Reads a file as UTF-8 text, refusing anything above 100 MB.
-fn read_text(path: &Path) -> Result<String, LoadError> {
-    const LIMIT: u64 = 100 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.len() > LIMIT
-    {
-        return Err(LoadError::Other("file is larger than 100 MB".to_string()));
+/// Map a core file error onto what the loading screen shows. The not-UTF-8 case
+/// keeps its own variant because the message names the file and the rule.
+fn load_error_of(error: FileError) -> LoadError {
+    match error {
+        FileError::NotUtf8 => LoadError::NotUtf8,
+        other => LoadError::Other(other.to_string()),
     }
-    let bytes = std::fs::read(path).map_err(|error| LoadError::Other(error.to_string()))?;
-    String::from_utf8(bytes).map_err(|_| LoadError::NotUtf8)
 }

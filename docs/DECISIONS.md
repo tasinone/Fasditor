@@ -64,13 +64,12 @@ profile from AGENTS.md section 11 (`codegen-units = 1`, `lto = true`,
 `panic = "abort"`, `strip = true`). Two members only: `crates/core` (pure Rust,
 no GPUI) and `crates/app` (GPUI binary named `fasditor`).
 
-`fasditor-app` does not yet depend on `fasditor-core`; the dependency is added
-when the first shared type exists, to avoid an unused-dependency warning.
+`fasditor-app` depends on `fasditor-core` for the shared editing and file types.
 
-## 0004 — Undo history cap: 16 MB of stored text (PROPOSAL, needs owner OK)
+## 0004 — Undo history cap: 16 MB of stored text
 
 **Date:** 2026-12-10
-**Status:** Proposed — awaiting owner confirmation
+**Status:** Accepted (owner ruling, 2026-12-11)
 
 ### Context
 
@@ -99,8 +98,40 @@ survive. The cap is checked after every recorded edit and every redo.
 - Limit by number of steps: simpler but unbounded in bytes (pasting large text).
 - Limit per file size: does not account for many small edits.
 
-### To confirm
+### Ruling
 
-Say yes to adopt 16 MB, or name a different number and I will change the constant
-and its tests. Until confirmed this stays a proposal; the code currently uses
-16 MB.
+Adopted as proposed on 2026-12-11. The constant is `HISTORY_CAP_BYTES` in
+`crates/core/src/history.rs`; changing the number means changing it there and in
+its tests together.
+
+## 0005 — Idle budget instead of literal zero (pinned GPUI repaint clock)
+
+**Date:** 2026-12-11
+**Status:** Accepted (owner ruling, 2026-12-11)
+
+### Context
+
+AGENTS.md demands zero work while idle. On the pinned GPUI 0.3.0 that is not
+achievable without modifying GPUI (owner already ruled that out): the Windows
+platform layer invalidates every window on each vblank, so the process wakes
+~60 times per second even though our code adds no timers, polling or animation
+and calls `cx.notify()` only on visible change. Measured idle CPU is roughly
+0.6–2.2 % of one core depending on state and run (see `docs/PERF.md`).
+
+### Decision
+
+Accept, instead of literal zero:
+
+- Idle CPU **under 2 % of one core** in any window state (focused, unfocused,
+  minimized).
+- Idle **private memory under 40 MB with a 10 MB file open**.
+
+### Consequences
+
+- Our own code still adds no idle work: no timers, polling loops, file watchers
+  or animation frames. The remaining wake-ups are GPUI platform behaviour.
+- Short, finite tasks (for example clearing a status-bar notice after 3 s) are
+  not idle work and remain allowed.
+- If a future measurement breaks this budget, it is a regression to report, not
+  to absorb silently. True zero would need a GPUI patch or a different platform
+  backend, both requiring explicit owner approval.

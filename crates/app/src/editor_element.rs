@@ -191,9 +191,11 @@ impl Element for EditorElement {
                     strikethrough: None,
                 }]
             };
-            let mut cache = std::mem::take(&mut self.editor.update(cx, |editor, _| {
-                std::mem::take(&mut editor.line_cache)
-            }));
+            let mut cache = std::mem::take(
+                &mut self
+                    .editor
+                    .update(cx, |editor, _| std::mem::take(&mut editor.line_cache)),
+            );
             let mut shaped = Vec::with_capacity(rows.len());
             for row in &rows {
                 if let Some(line) = cache.get(&row.key) {
@@ -224,93 +226,105 @@ impl Element for EditorElement {
 
         // Pass 1: background + active line + selection + text + caret, clipped to the
         // text area so nothing can cross under the gutter.
-        window.with_content_mask(Some(ContentMask { bounds: text_bounds }), |window| {
-            for (row_index, (row, shaped)) in rows.iter().zip(shaped_lines.iter()).enumerate() {
-                let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: text_bounds,
+            }),
+            |window| {
+                for (row_index, (row, shaped)) in rows.iter().zip(shaped_lines.iter()).enumerate() {
+                    let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
 
-                if row.is_active {
-                    let band = Bounds::new(
-                        point(text_bounds.left(), top),
-                        size(text_bounds.size.width, px(LINE_HEIGHT)),
-                    );
-                    window.paint_quad(fill(band, ACTIVE_LINE));
-                }
-
-                if let Some(part) = &row.selection {
-                    let rect = match part {
-                        SelectionPart::Within(start, end) => {
-                            let x0 = shaped.x_for_index(byte_index_for_char(&row.text, *start));
-                            let x1 = shaped.x_for_index(byte_index_for_char(&row.text, *end));
-                            Some((x0, (x1 - x0).max(px(0.))))
-                        }
-                        SelectionPart::PastEnd => Some((shaped.width(), px(advance))),
-                    };
-                    if let Some((x, width)) = rect {
-                        let shifted = Bounds::new(
-                            point(text_left + x - scroll_x, top),
-                            size(width, px(LINE_HEIGHT)),
+                    if row.is_active {
+                        let band = Bounds::new(
+                            point(text_bounds.left(), top),
+                            size(text_bounds.size.width, px(LINE_HEIGHT)),
                         );
-                        window.paint_quad(fill(shifted, SELECTION));
+                        window.paint_quad(fill(band, ACTIVE_LINE));
+                    }
+
+                    if let Some(part) = &row.selection {
+                        let rect = match part {
+                            SelectionPart::Within(start, end) => {
+                                let x0 = shaped.x_for_index(byte_index_for_char(&row.text, *start));
+                                let x1 = shaped.x_for_index(byte_index_for_char(&row.text, *end));
+                                Some((x0, (x1 - x0).max(px(0.))))
+                            }
+                            SelectionPart::PastEnd => Some((shaped.width(), px(advance))),
+                        };
+                        if let Some((x, width)) = rect {
+                            let shifted = Bounds::new(
+                                point(text_left + x - scroll_x, top),
+                                size(width, px(LINE_HEIGHT)),
+                            );
+                            window.paint_quad(fill(shifted, SELECTION));
+                        }
+                    }
+
+                    shaped
+                        .paint(
+                            point(text_left - scroll_x, top),
+                            px(LINE_HEIGHT),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+
+                    if let Some(col) = row.caret_col {
+                        let x = text_left + shaped.x_for_index(byte_index_for_char(&row.text, col))
+                            - scroll_x;
+                        let caret =
+                            Bounds::new(point(x, top), size(px(CARET_WIDTH), px(LINE_HEIGHT)));
+                        window.paint_quad(fill(caret, CURSOR));
                     }
                 }
-
-                shaped
-                    .paint(
-                        point(text_left - scroll_x, top),
-                        px(LINE_HEIGHT),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-
-                if let Some(col) = row.caret_col {
-                    let x = text_left + shaped.x_for_index(byte_index_for_char(&row.text, col))
-                        - scroll_x;
-                    let caret = Bounds::new(point(x, top), size(px(CARET_WIDTH), px(LINE_HEIGHT)));
-                    window.paint_quad(fill(caret, CURSOR));
-                }
-            }
-        });
+            },
+        );
 
         // Pass 2: gutter background and numbers, drawn last and on top.
         let gutter_bounds = Bounds::new(bounds.origin, size(gutter, bounds.size.height));
         window.paint_quad(fill(gutter_bounds, EDITOR));
-        window.with_content_mask(Some(ContentMask { bounds: gutter_bounds }), |window| {
-            for (row_index, row) in rows.iter().enumerate() {
-                let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
-                let number_runs = [TextRun {
-                    len: row.number.len(),
-                    font: font.clone(),
-                    color: if row.is_active {
-                        LINE_NUMBER_ACTIVE.into()
-                    } else {
-                        LINE_NUMBER.into()
-                    },
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }];
-                let shaped_number = window.text_system().shape_line(
-                    SharedString::from(row.number.clone()),
-                    font_size,
-                    &number_runs,
-                    None,
-                );
-                let number_x = bounds.left() + gutter - px(TEXT_PADDING) - shaped_number.width();
-                shaped_number
-                    .paint(
-                        point(number_x, top),
-                        px(LINE_HEIGHT),
-                        TextAlign::Left,
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: gutter_bounds,
+            }),
+            |window| {
+                for (row_index, row) in rows.iter().enumerate() {
+                    let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
+                    let number_runs = [TextRun {
+                        len: row.number.len(),
+                        font: font.clone(),
+                        color: if row.is_active {
+                            LINE_NUMBER_ACTIVE.into()
+                        } else {
+                            LINE_NUMBER.into()
+                        },
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let shaped_number = window.text_system().shape_line(
+                        SharedString::from(row.number.clone()),
+                        font_size,
+                        &number_runs,
                         None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-            }
-        });
+                    );
+                    let number_x =
+                        bounds.left() + gutter - px(TEXT_PADDING) - shaped_number.width();
+                    shaped_number
+                        .paint(
+                            point(number_x, top),
+                            px(LINE_HEIGHT),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+                }
+            },
+        );
 
         // A font failure is never silently hidden: it is reported in the status line.
         if let Some(message) = font_error {
@@ -330,7 +344,10 @@ impl Element for EditorElement {
             );
             shaped
                 .paint(
-                    point(bounds.left() + px(TEXT_PADDING), bounds.bottom() - px(LINE_HEIGHT)),
+                    point(
+                        bounds.left() + px(TEXT_PADDING),
+                        bounds.bottom() - px(LINE_HEIGHT),
+                    ),
                     px(LINE_HEIGHT),
                     TextAlign::Left,
                     None,

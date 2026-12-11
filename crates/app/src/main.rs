@@ -1,4 +1,4 @@
-//! Fasditor entry point. M0 step 3b: open a UTF-8 file and edit it in memory.
+//! Fasditor entry point. Open a UTF-8 file, edit it, and save it with Ctrl+S.
 
 mod editor;
 mod editor_element;

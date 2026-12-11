@@ -64,7 +64,7 @@ come from the Windows platform layer, not from our code:
 We did not (and must not) patch GPUI. Our own code adds no timers, polling or
 animation, and calls `cx.notify()` only on load and on key scrolls.
 
-**Proposed budget to accept instead of "zero"** (to be confirmed in AGENTS.md):
+**Budget accepted instead of "zero"** (owner ruling 2026-12-11; see DECISIONS 0005):
 
 - Idle **CPU under 2 % of one core** in any window state (focused, unfocused,
   minimized). Current worst case is 1.69 % (minimized).

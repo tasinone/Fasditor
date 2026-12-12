@@ -446,6 +446,25 @@ struct PendingClose {
     error: Option<String>,
 }
 
+/// One action in the sidebar context menu.
+#[derive(Clone, Copy)]
+enum ContextMenuAction {
+    Rename,
+    Reveal,
+    CopyPath,
+    NewFile,
+    NewFolder,
+}
+
+/// The open sidebar context menu: the row it belongs to and where (in
+/// window coordinates) the right-click happened.
+struct ContextMenuState {
+    path: PathBuf,
+    is_dir: bool,
+    x: f32,
+    y: f32,
+}
+
 /// The last find/replace query and toggles, remembered while the app runs.
 #[derive(Clone, Default)]
 struct FindMemory {
@@ -559,6 +578,8 @@ pub struct Editor {
     refocus_editor: bool,
     /// Tab whose modified-dot is being hovered (hover swaps dot for ×).
     hovered_close_tab: Option<u64>,
+    /// The open sidebar context menu, when any.
+    context_menu: Option<ContextMenuState>,
 }
 
 impl Editor {
@@ -596,6 +617,7 @@ impl Editor {
             modal_handle: cx.focus_handle(),
             refocus_editor: false,
             hovered_close_tab: None,
+            context_menu: None,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -832,6 +854,62 @@ impl Editor {
         cx.notify();
     }
 
+    /// Open the context menu for a sidebar row. Right-clicking selects the
+    /// row (so Rename / New File in here act on it) without opening folders
+    /// or files.
+    fn open_context_menu(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_path = Some(path.clone());
+        self.context_menu = Some(ContextMenuState {
+            path,
+            is_dir,
+            x: f32::from(position.x),
+            y: f32::from(position.y),
+        });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Run one context-menu action. The menu always closes; prompt-based
+    /// actions reopen focus on the prompt bar via `show_prompt`.
+    fn context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        match action {
+            ContextMenuAction::Rename => self.open_rename(window, cx),
+            ContextMenuAction::NewFile => self.open_new_file(window, cx),
+            ContextMenuAction::NewFolder => self.open_new_folder(window, cx),
+            ContextMenuAction::Reveal => {
+                window.focus(&self.focus_handle, cx);
+                cx.reveal_path(&menu.path);
+                cx.notify();
+            }
+            ContextMenuAction::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(menu.path.display().to_string()));
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+        }
+    }
+
     fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
         collapse_all(&mut self.tree_roots);
         cx.notify();
@@ -889,6 +967,7 @@ impl Editor {
     }
 
     fn show_prompt(&mut self, state: PromptState, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.prompt = Some(state);
         self.drag_anchor = None;
         window.focus(&self.prompt_handle, cx);
@@ -2252,6 +2331,13 @@ impl Editor {
         let extend = event.keystroke.modifiers.shift;
         let control = event.keystroke.modifiers.control;
         let key = event.keystroke.key.as_str();
+        // Any keypress dismisses the context menu; Esc only dismisses it.
+        if self.context_menu.is_some() {
+            self.close_context_menu(window, cx);
+            if key == "escape" {
+                return true;
+            }
+        }
         // Tab/prompt management comes first: it must work with no document
         // ready (empty window, or the active tab still loading).
         match (key, control) {
@@ -2861,6 +2947,7 @@ impl Editor {
                 (false, _) => " ",
             };
             let path = node.path.clone();
+            let menu_path = path.clone();
             let is_dir = node.is_dir;
             let row = gpui::div()
                 .id(("tree-row", index))
@@ -2874,6 +2961,19 @@ impl Editor {
                 .bg(if is_selected { selected_bg } else { panel })
                 .text_size(gpui::px(13.0))
                 .text_color(text)
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            menu_path.clone(),
+                            is_dir,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.click_node(path.clone(), is_dir, cx);
@@ -3241,6 +3341,160 @@ impl Editor {
         bar.into_any_element()
     }
 
+    fn context_menu_item(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &str,
+        action: ContextMenuAction,
+    ) -> impl IntoElement {
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        gpui::div()
+            .id(id)
+            .flex()
+            .items_center()
+            .flex_none()
+            .h(gpui::px(28.0))
+            .px_2()
+            .cursor_pointer()
+            .text_size(gpui::px(13.0))
+            .text_color(text)
+            .hover(|style| style.bg(hover_bg))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.context_menu_action(action, window, cx);
+            }))
+            .child(gpui::SharedString::from(label.to_string()))
+    }
+
+    /// The sidebar context menu: a transparent full-window scrim that closes
+    /// it on any outside click, plus the menu card at the click point
+    /// (clamped inside the window). The card swallows mouse-downs so item
+    /// clicks are not mistaken for outside clicks.
+    fn context_menu_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(menu) = &self.context_menu else {
+            return gpui::div().into_any_element();
+        };
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+
+        let mut card = gpui::div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(gpui::px(220.0))
+            .p_1()
+            .bg(panel)
+            .border_1()
+            .border_color(border);
+        let item_count = if menu.is_dir { 5.0 } else { 3.0 };
+        if menu.is_dir {
+            card = card
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-new-file",
+                    "New File…",
+                    ContextMenuAction::NewFile,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-new-folder",
+                    "New Folder…",
+                    ContextMenuAction::NewFolder,
+                ))
+                .child(
+                    gpui::div()
+                        .flex_none()
+                        .h(gpui::px(1.0))
+                        .mx_2()
+                        .my_1()
+                        .bg(border),
+                )
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-rename",
+                    "Rename…",
+                    ContextMenuAction::Rename,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-open",
+                    "Open Folder…",
+                    ContextMenuAction::Reveal,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-copy-path",
+                    "Copy Path",
+                    ContextMenuAction::CopyPath,
+                ));
+        } else {
+            card = card
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-rename",
+                    "Rename…",
+                    ContextMenuAction::Rename,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-open",
+                    "Open Containing Folder…",
+                    ContextMenuAction::Reveal,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-copy-path",
+                    "Copy Path",
+                    ContextMenuAction::CopyPath,
+                ));
+        }
+        // 28 px per item, ~9 px for the separator, 8 px of card padding.
+        let menu_height = item_count * 28.0 + if menu.is_dir { 9.0 } else { 0.0 } + 8.0;
+        let x = menu.x.min((self.viewport.0 - 224.0).max(0.0));
+        let y = menu.y.min((self.viewport.1 - menu_height - 4.0).max(0.0));
+        let card = card
+            .absolute()
+            .top(gpui::px(y))
+            .left(gpui::px(x))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+
+        gpui::div()
+            .id("context-menu-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.close_context_menu(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.close_context_menu(window, cx);
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
     /// The unsaved-changes confirmation modal: a scrim over the whole window
     /// with a centered card. Enter saves, Esc cancels; every other key is
     /// swallowed so the document behind cannot be edited while it is up.
@@ -3486,6 +3740,11 @@ impl Render for Editor {
                 self.pending_close
                     .is_some()
                     .then(|| self.close_modal_view(cx)),
+            )
+            .children(
+                self.context_menu
+                    .is_some()
+                    .then(|| self.context_menu_view(cx)),
             )
     }
 }

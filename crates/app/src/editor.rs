@@ -433,6 +433,19 @@ impl PromptState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ModalButton {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// A modified tab awaiting close confirmation in the modal.
+struct PendingClose {
+    tab_id: u64,
+    error: Option<String>,
+}
+
 /// The last find/replace query and toggles, remembered while the app runs.
 #[derive(Clone, Default)]
 struct FindMemory {
@@ -474,6 +487,15 @@ fn parse_line_col(text: &str) -> Option<(usize, usize)> {
             Some((line, col))
         }
     }
+}
+
+/// The user's home directory (Save As default), without the deprecated
+/// std helper. Empty path when neither variable is set.
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 /// Short user-facing message for a failed prompt-started file operation.
@@ -528,6 +550,13 @@ pub struct Editor {
     prompt_handle: FocusHandle,
     /// Last find/replace query + toggles, remembered while the app runs.
     find_memory: FindMemory,
+    /// Modified tab whose close is awaiting confirmation in the modal.
+    pending_close: Option<PendingClose>,
+    /// Focus handle for the confirmation modal.
+    modal_handle: FocusHandle,
+    /// Set when a save completes without a Window at hand; the next render
+    /// (which has one) returns focus to the editor.
+    refocus_editor: bool,
 }
 
 impl Editor {
@@ -561,6 +590,9 @@ impl Editor {
             prompt: None,
             prompt_handle: cx.focus_handle(),
             find_memory: FindMemory::default(),
+            pending_close: None,
+            modal_handle: cx.focus_handle(),
+            refocus_editor: false,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -636,14 +668,33 @@ impl Editor {
         cx.notify();
     }
 
-    /// Close a tab. A modified tab refuses to close until the prompt bar can
-    /// confirm (later M2 step) — user data is never silently discarded.
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        let modified = match self.tabs.get(index).map(|tab| &tab.state) {
-            Some(TabState::Ready(document)) => document.history.is_modified(),
-            _ => false,
+    /// Ask to close a tab. A modified tab opens the confirmation modal
+    /// instead — user data is never silently discarded.
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
         };
-        if modified || index >= self.tabs.len() {
+        let (tab_id, modified) = match &tab.state {
+            TabState::Ready(document) => (tab.id, document.history.is_modified()),
+            _ => (tab.id, false),
+        };
+        if modified {
+            self.pending_close = Some(PendingClose {
+                tab_id,
+                error: None,
+            });
+            window.focus(&self.modal_handle, cx);
+            cx.notify();
+            return;
+        }
+        self.remove_tab(index);
+        cx.notify();
+    }
+
+    /// Remove a tab unconditionally (the modified check lives in `close_tab`
+    /// and in the modal's Don't Save path).
+    fn remove_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
             return;
         }
         self.tabs.remove(index);
@@ -656,7 +707,19 @@ impl Editor {
         }
         self.title_cache = None;
         self.scroll_caret_into_view();
-        cx.notify();
+    }
+
+    fn remove_tab_by_id(&mut self, tab_id: u64) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            self.remove_tab(index);
+        }
+    }
+
+    fn tab_document(&self, tab_id: u64) -> Option<&Document> {
+        self.tabs.iter().find_map(|tab| match &tab.state {
+            TabState::Ready(document) if tab.id == tab_id => Some(&**document),
+            _ => None,
+        })
     }
 
     fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -1737,22 +1800,30 @@ impl Editor {
     /// never blocks on disk. Untitled documents have nowhere to save yet
     /// (Save As is a later milestone), so they are left untouched.
     fn save_document(&mut self, cx: &mut Context<Self>) {
-        let Some(document) = self.document() else {
+        let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
+        let tab_id = tab.id;
+        self.start_save(tab_id, cx);
+    }
+
+    /// Start a background save for one tab. Returns false when there is
+    /// nothing to save (already saving, or no path yet).
+    fn start_save(&mut self, tab_id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(document) = self.tab_document(tab_id) else {
+            return false;
+        };
         if document.save_in_flight {
-            return;
+            return false;
         }
         let Some(path) = document.path.clone() else {
-            return;
+            return false;
         };
         let text = document.buffer.to_string();
         let has_bom = document.has_bom;
-        let tab_id = self.tabs[self.active].id;
-        if let Some(document) = self.document_mut() {
+        if let Some(document) = self.tab_by_id_mut(tab_id) {
             document.save_in_flight = true;
         }
-
         cx.spawn(async move |this, cx| {
             let written = text.clone();
             let result = cx
@@ -1764,13 +1835,15 @@ impl Editor {
             .ok();
         })
         .detach();
+        true
     }
 
     /// Fold a finished background save back into its tab. The saved marker
     /// only advances when the buffer still holds exactly what was written, so
     /// typing during the save keeps the document marked modified. A failed save
     /// leaves the modified flag set and logs the technical detail; the short
-    /// user-facing message arrives with the M3 status bar.
+    /// user-facing message arrives with the M3 status bar. When the save
+    /// belonged to a pending close confirmation, success completes the close.
     fn apply_save_result(
         &mut self,
         tab_id: u64,
@@ -1778,25 +1851,126 @@ impl Editor {
         result: Result<(), FileError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(document) = self.tab_by_id_mut(tab_id) else {
-            return; // Tab closed while saving; the write already landed.
-        };
-        document.save_in_flight = false;
-        match result {
-            Ok(()) => {
-                if document.buffer.to_string() == saved_text {
-                    document.history.mark_saved();
+        enum Outcome {
+            Saved,
+            ChangedDuringSave,
+            Failed(FileError),
+        }
+        let outcome = match self.tab_by_id_mut(tab_id) {
+            Some(document) => {
+                document.save_in_flight = false;
+                match result {
+                    Ok(()) if document.buffer.to_string() == saved_text => {
+                        document.history.mark_saved();
+                        Outcome::Saved
+                    }
+                    Ok(()) => Outcome::ChangedDuringSave,
+                    Err(error) => Outcome::Failed(error),
                 }
             }
-            Err(error) => {
-                let path = document
-                    .path
-                    .as_deref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default();
-                eprintln!("Fasditor: could not save {path}: {error}");
+            None => return, // Tab closed while saving; the write already landed.
+        };
+        match outcome {
+            Outcome::Saved => {
+                let completes_close = self
+                    .pending_close
+                    .as_ref()
+                    .map(|pending| pending.tab_id == tab_id)
+                    .unwrap_or(false);
+                if completes_close {
+                    self.pending_close = None;
+                    self.remove_tab_by_id(tab_id);
+                    self.refocus_editor = true;
+                }
+            }
+            Outcome::ChangedDuringSave => {}
+            Outcome::Failed(error) => {
+                eprintln!("Fasditor: could not save: {error}");
+                if let Some(pending) = &mut self.pending_close
+                    && pending.tab_id == tab_id
+                {
+                    pending.error = Some(format!("Could not save the file. ({error})"));
+                }
             }
         }
+        cx.notify();
+    }
+
+    /// Give a tab a path (Save As for untitled tabs) and fresh detection.
+    fn assign_path(&mut self, tab_id: u64, path: PathBuf) {
+        let tab_path = path.clone();
+        if let Some(document) = self.tab_by_id_mut(tab_id) {
+            document.title = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Untitled")
+                .to_string();
+            document.language = Language::from_extension(
+                path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
+            );
+            document.path = Some(path);
+            document.has_bom = false;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.path = Some(tab_path);
+        }
+        self.title_cache = None;
+    }
+
+    /// Save As picker for an untitled tab being closed: on choosing a path,
+    /// assign it and save; the pending close completes from the save result.
+    fn save_as_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let suggested = self
+            .tab_document(tab_id)
+            .map(|document| document.title.clone())
+            .unwrap_or_default();
+        let dir = self
+            .project_root
+            .clone()
+            .filter(|root| !root.as_os_str().is_empty())
+            .unwrap_or_else(home_dir);
+        let picker = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = picker.await {
+                this.update(cx, |view, cx| {
+                    view.assign_path(tab_id, path);
+                    view.start_save(tab_id, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Modal "Save": filed tabs save in place; untitled tabs go through the
+    /// Save As picker first. The close completes in `apply_save_result`.
+    fn confirm_close_save(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending_close else {
+            return;
+        };
+        let tab_id = pending.tab_id;
+        let has_path = self
+            .tab_document(tab_id)
+            .map(|document| document.path.is_some())
+            .unwrap_or(false);
+        if has_path {
+            self.start_save(tab_id, cx);
+        } else {
+            self.save_as_tab(tab_id, cx);
+        }
+    }
+
+    fn confirm_close_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_close.take() {
+            self.remove_tab_by_id(pending.tab_id);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn confirm_close_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close = None;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2124,7 +2298,7 @@ impl Editor {
             }
             ("w", true) => {
                 let active = self.active;
-                self.close_tab(active, cx);
+                self.close_tab(active, window, cx);
                 return true;
             }
             ("tab", true) => {
@@ -2525,9 +2699,9 @@ impl Editor {
                         .flex_none()
                         .cursor_pointer()
                         .text_color(muted)
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                        .on_click(cx.listener(move |this, _event, window, cx| {
                             cx.stop_propagation();
-                            this.close_tab(index, cx);
+                            this.close_tab(index, window, cx);
                         }))
                         .child(gpui::SharedString::from("×")),
                 );
@@ -3040,6 +3214,138 @@ impl Editor {
         bar.into_any_element()
     }
 
+    /// The unsaved-changes confirmation modal: a scrim over the whole window
+    /// with a centered card. Enter saves, Esc cancels; every other key is
+    /// swallowed so the document behind cannot be edited while it is up.
+    fn close_modal_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pending) = &self.pending_close else {
+            return gpui::div().into_any_element();
+        };
+        let Some(document) = self.tab_document(pending.tab_id) else {
+            return gpui::div().into_any_element();
+        };
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text_color = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let accent = crate::theme::to_rgba(self.theme.ui.accent);
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let error_color = crate::theme::to_rgba(self.theme.ui.error);
+
+        let message = if document.path.is_some() {
+            format!(
+                "\"{}\" has unsaved changes. Do you want to save before closing?",
+                document.title
+            )
+        } else {
+            "Your untitled document has unsaved changes. Do you want to save it before closing?"
+                .to_string()
+        };
+
+        let button = |cx: &mut Context<Self>, id: &'static str, label: &str, style: ModalButton| {
+            let mut div = gpui::div()
+                .id(id)
+                .flex_none()
+                .h(gpui::px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .text_size(gpui::px(13.0))
+                .child(gpui::SharedString::from(label.to_string()));
+            div = match style {
+                ModalButton::Save => div.bg(accent).text_color(editor_bg),
+                ModalButton::Discard => div.bg(panel).text_color(error_color),
+                ModalButton::Cancel => div.bg(panel).text_color(text_color),
+            };
+            div.on_click(cx.listener(move |this, _event, window, cx| match style {
+                ModalButton::Save => this.confirm_close_save(cx),
+                ModalButton::Discard => this.confirm_close_discard(window, cx),
+                ModalButton::Cancel => this.confirm_close_cancel(window, cx),
+            }))
+        };
+
+        let mut card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(gpui::px(380.0))
+            .p_4()
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(14.0))
+                    .text_color(text_color)
+                    .child(gpui::SharedString::from("Unsaved changes")),
+            )
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(13.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from(message)),
+            );
+        if let Some(error) = &pending.error {
+            card = card.child(
+                gpui::div()
+                    .text_size(gpui::px(12.0))
+                    .text_color(error_color)
+                    .child(gpui::SharedString::from(error.clone())),
+            );
+        }
+        card = card.child(
+            gpui::div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(button(
+                    cx,
+                    "close-discard",
+                    "Don't Save",
+                    ModalButton::Discard,
+                ))
+                .child(button(cx, "close-cancel", "Cancel", ModalButton::Cancel))
+                .child(button(cx, "close-save", "Save", ModalButton::Save)),
+        );
+
+        gpui::div()
+            .id("close-modal")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .track_focus(&self.modal_handle)
+            .bg(gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => this.confirm_close_cancel(window, cx),
+                    "enter" => this.confirm_close_save(cx),
+                    _ => {}
+                }
+                cx.stop_propagation();
+            }))
+            .child(card)
+            .into_any_element()
+    }
+
     /// Centered muted one-liner for the empty / loading / error states.
     fn message_view(&self, text: &str) -> gpui::Div {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
@@ -3059,6 +3365,15 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_reparse(cx);
         self.refresh_matches();
+        if self.refocus_editor {
+            self.refocus_editor = false;
+            window.focus(&self.focus_handle, cx);
+        }
+        if let Some(pending) = &self.pending_close
+            && self.tab_document(pending.tab_id).is_none()
+        {
+            self.pending_close = None;
+        }
         // Title follows the active tab. Done here rather than in the parent
         // view because this render is the one that runs on edits.
         let title = self.window_title();
@@ -3140,6 +3455,11 @@ impl Render for Editor {
             )
             .child(workspace)
             .children(self.prompt.is_some().then(|| self.prompt_bar(cx)))
+            .children(
+                self.pending_close
+                    .is_some()
+                    .then(|| self.close_modal_view(cx)),
+            )
     }
 }
 

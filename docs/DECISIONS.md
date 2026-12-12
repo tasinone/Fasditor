@@ -182,8 +182,9 @@ that rule, so an OS-level recycle-bin call is needed on Windows and Linux.
 Add `trash = "5"` (locked 5.4.0, MIT) to `fasditor-app` only — deletes are a
 UI-triggered operation, core stays free of it. The crate moves files to the
 Windows Recycle Bin or the freedesktop trash on Linux. Deletes run on a
-background thread after a confirmation modal; open tabs under a deleted path
-become untitled modified tabs so no text is lost.
+background thread after a confirmation modal; every open tab under a
+deleted path closes (owner ruling, 2026-12-12, following VS Code/Sublime),
+and the modal warns explicitly when a closing tab has unsaved changes.
 
 ### Consequences
 

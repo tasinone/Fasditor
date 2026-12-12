@@ -965,8 +965,9 @@ impl Editor {
     }
 
     /// Apply a finished trash operation. On failure the modal stays open
-    /// with the error; on success open tabs under the path detach to
-    /// untitled modified tabs (no text lost) and the tree reloads.
+    /// with the error; on success every tab under the path closes (the
+    /// modal warns first when a tab has unsaved changes) and the tree
+    /// reloads.
     fn apply_delete_result(
         &mut self,
         path: PathBuf,
@@ -988,13 +989,13 @@ impl Editor {
             }
             Ok(()) => {
                 self.pending_delete = None;
-                // Tabs under the path: ready ones detach in place; still
-                // loading ones are dropped (their read result would
-                // resurrect the deleted path, and nothing was loaded yet).
-                let loading_ids: Vec<u64> = self
+                // Every tab under the deleted path closes, including
+                // loading ones (their read result would resurrect the
+                // path). The confirmation modal already warned when a
+                // closing tab had unsaved changes.
+                let ids: Vec<u64> = self
                     .tabs
                     .iter()
-                    .filter(|tab| matches!(tab.state, TabState::Loading))
                     .filter(|tab| {
                         tab.path
                             .as_deref()
@@ -1003,37 +1004,7 @@ impl Editor {
                     })
                     .map(|tab| tab.id)
                     .collect();
-                let ready_indices: Vec<usize> = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tab)| matches!(tab.state, TabState::Ready(_)))
-                    .filter(|(_, tab)| {
-                        tab.path
-                            .as_deref()
-                            .map(|p| p.starts_with(&path))
-                            .unwrap_or(false)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                for index in ready_indices {
-                    let title = self.untitled_title();
-                    let tab = &mut self.tabs[index];
-                    tab.path = None;
-                    if let TabState::Ready(document) = &mut tab.state {
-                        document.path = None;
-                        document.title = title;
-                        document.has_bom = false;
-                        document.language = Language::PlainText;
-                        document.history.mark_modified();
-                        document.syntax_tree = None;
-                        document.highlight_spans = Arc::new(Vec::new());
-                        document.parsed_revision = None;
-                        document.spans_revision = None;
-                        document.pending_tree_edits.clear();
-                    }
-                }
-                for id in loading_ids {
+                for id in ids {
                     self.remove_tab_by_id(id);
                 }
                 if self
@@ -3726,7 +3697,23 @@ impl Editor {
         } else {
             "Delete File?"
         };
-        let message = format!("\"{name}\" will be moved to the Recycle Bin.");
+        let mut message = format!("\"{name}\" will be moved to the Recycle Bin.");
+        // Deleting closes every tab under the path; say so plainly when
+        // that would discard unsaved changes.
+        let unsaved_tab_open = self.tabs.iter().any(|tab| match &tab.state {
+            TabState::Ready(document) => {
+                document.history.is_modified()
+                    && tab
+                        .path
+                        .as_deref()
+                        .map(|p| p.starts_with(&pending.path))
+                        .unwrap_or(false)
+            }
+            _ => false,
+        });
+        if unsaved_tab_open {
+            message.push_str(" Open tabs under it have unsaved changes that will be lost.");
+        }
 
         let button = |cx: &mut Context<Self>, id: &'static str, label: &str, delete: bool| {
             let mut div = gpui::div()

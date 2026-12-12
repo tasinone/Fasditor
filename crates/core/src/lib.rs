@@ -6,6 +6,7 @@ pub mod history;
 pub mod language;
 pub mod movement;
 pub mod scroll;
+pub mod search;
 pub mod selection;
 pub mod text;
 pub mod text_buffer;
@@ -13,12 +14,13 @@ pub mod theme;
 
 pub use edit::Change;
 pub use file::{
-    DirEntryInfo, FileError, LoadedText, OpenSize, list_dir, read_text_file, save_text_file,
-    sort_dir_entries,
+    DirEntryInfo, FileError, LoadedText, OpenSize, create_folder, create_new_file, list_dir,
+    read_text_file, rename_path, save_text_file, sort_dir_entries, validate_name,
 };
 pub use history::{EditKind, HISTORY_CAP_BYTES, History};
 pub use language::Language;
 pub use scroll::{clamp_scroll_x, max_scroll_x, scroll_x_for_caret};
+pub use search::{SearchError, SearchOptions, apply_replacements, find_matches};
 pub use selection::Selection;
 pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings};
 pub use text_buffer::TextBuffer;

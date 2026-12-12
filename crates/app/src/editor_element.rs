@@ -47,6 +47,8 @@ struct Row {
     is_active: bool,
     caret_col: Option<usize>,
     selection: Option<SelectionPart>,
+    /// Find-match segments on this line: (start col, end col, is current).
+    search: Vec<(usize, usize, bool)>,
 }
 
 impl Element for EditorElement {
@@ -112,6 +114,8 @@ impl Element for EditorElement {
         let text_color = crate::theme::to_rgba(ui.text);
         let active_line = crate::theme::to_rgba(ui.active_line);
         let selection_color = crate::theme::to_rgba(ui.selection);
+        let search_match = crate::theme::to_rgba(ui.search_match);
+        let search_match_active = crate::theme::to_rgba(ui.search_match_active);
         let cursor_color = crate::theme::to_rgba(ui.cursor);
         let line_number = crate::theme::to_rgba(ui.line_number);
         let line_number_active = crate::theme::to_rgba(ui.line_number_active);
@@ -137,6 +141,7 @@ impl Element for EditorElement {
             let editor = self.editor.read(cx);
             let font_error = editor.font.error.clone();
             let spans = editor.highlight_spans_if_current();
+            let (search_matches, search_current) = editor.search_matches_for_paint();
             let EditorStateView::Ready(state, document) = editor.state() else {
                 return;
             };
@@ -147,6 +152,20 @@ impl Element for EditorElement {
             let selection = document.selection.range();
             let rows_visible =
                 ((f32::from(bounds.size.height) / LINE_HEIGHT).ceil() as usize).max(1);
+            // Matches overlapping the visible window, picked once so each row
+            // only scans matches that can land on it.
+            let search_window: Vec<(usize, std::ops::Range<usize>)> = {
+                let lo_line = state.scroll_line.min(last_line);
+                let hi_line = (state.scroll_line + rows_visible - 1).min(last_line);
+                let lo = document.buffer.line_content_bounds(lo_line).start;
+                let hi = document.buffer.line_content_bounds(hi_line).end;
+                search_matches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, range)| range.end > lo && range.start < hi)
+                    .map(|(index, range)| (index, range.clone()))
+                    .collect()
+            };
 
             let mut rows = Vec::with_capacity(rows_visible);
             for offset in 0..rows_visible {
@@ -191,6 +210,20 @@ impl Element for EditorElement {
                     document.buffer.byte_of_char(content.start),
                 );
 
+                // Find-match segments overlapping this line, as char cols.
+                let mut search = Vec::new();
+                for (index, range) in &search_window {
+                    let start = range.start.max(content.start);
+                    let end = range.end.min(content.end);
+                    if start < end {
+                        search.push((
+                            start - content.start,
+                            end - content.start,
+                            search_current == Some(*index),
+                        ));
+                    }
+                }
+
                 rows.push(Row {
                     key: line_key(&text, f32::from(font_size), &runs),
                     number: (line + 1).to_string(),
@@ -199,6 +232,7 @@ impl Element for EditorElement {
                     is_active: line == caret_line && caret_empty,
                     caret_col,
                     selection: selection_part,
+                    search,
                 });
             }
 
@@ -295,6 +329,23 @@ impl Element for EditorElement {
                             size(text_bounds.size.width, px(LINE_HEIGHT)),
                         );
                         window.paint_quad(fill(band, active_line));
+                    }
+
+                    for (start, end, is_current) in &row.search {
+                        let x0 = shaped.x_for_index(byte_index_for_char(&row.text, *start));
+                        let x1 = shaped.x_for_index(byte_index_for_char(&row.text, *end));
+                        let band = Bounds::new(
+                            point(text_left + x0 - scroll_x, top),
+                            size((x1 - x0).max(px(0.)), px(LINE_HEIGHT)),
+                        );
+                        window.paint_quad(fill(
+                            band,
+                            if *is_current {
+                                search_match_active
+                            } else {
+                                search_match
+                            },
+                        ));
                     }
 
                     if let Some(part) = &row.selection {

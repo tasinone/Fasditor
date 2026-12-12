@@ -35,6 +35,8 @@ pub enum FileError {
     NotUtf8,
     /// The file is above [`REFUSE_OPEN_BYTES`].
     TooLarge,
+    /// A user-supplied name failed validation (message is user-facing).
+    InvalidName(String),
     /// An OS-level failure (missing file, permission denied, ...).
     Io(io::Error),
 }
@@ -44,7 +46,7 @@ impl FileError {
     pub fn io(&self) -> Option<&io::Error> {
         match self {
             FileError::Io(error) => Some(error),
-            FileError::NotUtf8 | FileError::TooLarge => None,
+            FileError::NotUtf8 | FileError::TooLarge | FileError::InvalidName(_) => None,
         }
     }
 }
@@ -54,6 +56,7 @@ impl std::fmt::Display for FileError {
         match self {
             FileError::NotUtf8 => formatter.write_str("Only UTF-8 text files are supported."),
             FileError::TooLarge => formatter.write_str("File is larger than 100 MB."),
+            FileError::InvalidName(message) => formatter.write_str(message),
             FileError::Io(error) => write!(formatter, "{error}"),
         }
     }
@@ -63,7 +66,7 @@ impl std::error::Error for FileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             FileError::Io(error) => Some(error),
-            FileError::NotUtf8 | FileError::TooLarge => None,
+            FileError::NotUtf8 | FileError::TooLarge | FileError::InvalidName(_) => None,
         }
     }
 }
@@ -217,6 +220,71 @@ pub fn sort_dir_entries(entries: &mut [DirEntryInfo]) {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+/// Validate a single file/folder name (no path separators). The error message
+/// is short and user-facing; the prompt bar shows it verbatim.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Name is empty.".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("That name is not allowed.".to_string());
+    }
+    if name
+        .chars()
+        .any(|c| "/\\:*?\"<>|".contains(c) || c.is_control())
+    {
+        return Err("Name contains a character that is not allowed.".to_string());
+    }
+    Ok(())
+}
+
+/// Join `dir` and a validated `name`, refusing an existing target so a create
+/// can never overwrite. Returns the would-be path.
+fn fresh_child_path(dir: &Path, name: &str) -> Result<PathBuf, FileError> {
+    validate_name(name).map_err(FileError::InvalidName)?;
+    let path = dir.join(name);
+    if path.exists() {
+        return Err(FileError::InvalidName(
+            "A file or folder with that name already exists.".to_string(),
+        ));
+    }
+    Ok(path)
+}
+
+/// Create a new empty file `name` inside `dir` with create-new semantics
+/// (never overwrites). Returns its path.
+pub fn create_new_file(dir: &Path, name: &str) -> Result<PathBuf, FileError> {
+    let path = fresh_child_path(dir, name)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(path)
+}
+
+/// Create a new folder `name` inside `dir` (fails if it already exists).
+/// Returns its path.
+pub fn create_folder(dir: &Path, name: &str) -> Result<PathBuf, FileError> {
+    let path = fresh_child_path(dir, name)?;
+    std::fs::create_dir(&path)?;
+    Ok(path)
+}
+
+/// Rename `old` to the name `new_name` in the same folder. Refuses to
+/// overwrite an existing file or folder. Returns the new path.
+pub fn rename_path(old: &Path, new_name: &str) -> Result<PathBuf, FileError> {
+    validate_name(new_name).map_err(FileError::InvalidName)?;
+    let parent = old.parent().unwrap_or_else(|| Path::new(""));
+    let new_path = parent.join(new_name);
+    if new_path.exists() {
+        return Err(FileError::InvalidName(
+            "A file or folder with that name already exists.".to_string(),
+        ));
+    }
+    std::fs::rename(old, &new_path)?;
+    Ok(new_path)
 }
 
 #[cfg(test)]
@@ -405,6 +473,56 @@ mod tests {
             Err(FileError::Io(_)) => {}
             other => panic!("expected Io error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_name_rules() {
+        assert!(validate_name("ok name-1.txt").is_ok());
+        assert!(validate_name("ünïcødé.rs").is_ok());
+        assert_eq!(validate_name(""), Err("Name is empty.".to_string()));
+        for bad in [".", ".."] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\nb",
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn create_new_file_refuses_to_overwrite() {
+        let dir = TestDir::new();
+        let created = create_new_file(&dir.0, "a.txt").expect("create");
+        std::fs::write(&created, "keep me").expect("seed");
+        match create_new_file(&dir.0, "a.txt") {
+            Err(FileError::InvalidName(message)) => {
+                assert!(message.contains("already exists"), "{message}");
+            }
+            other => panic!("expected already-exists, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&created).expect("re-read"),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn create_folder_and_rename_round_trip() {
+        let dir = TestDir::new();
+        let folder = create_folder(&dir.0, "sub").expect("mkdir");
+        assert!(folder.is_dir());
+        assert!(create_folder(&dir.0, "sub").is_err());
+
+        let file = dir.file("old.txt");
+        std::fs::write(&file, "data").expect("seed");
+        let renamed = rename_path(&file, "new.txt").expect("rename");
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(&renamed).expect("read"), "data");
+        // Renaming onto an existing name is refused, source untouched.
+        std::fs::write(dir.file("taken.txt"), "x").expect("seed");
+        assert!(rename_path(&renamed, "taken.txt").is_err());
+        assert!(renamed.exists());
     }
 
     #[test]

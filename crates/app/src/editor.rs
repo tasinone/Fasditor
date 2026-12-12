@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    Change, DirEntryInfo, EditKind, FileError, History, Indent, Language, LoadedText, Selection,
-    TextBuffer, Theme, detect_indent, edit, list_dir, movement, normalize_line_endings,
-    read_text_file, save_text_file,
+    Change, DirEntryInfo, EditKind, FileError, History, Indent, Language, LoadedText,
+    SearchOptions, Selection, TextBuffer, Theme, create_folder, create_new_file, detect_indent,
+    edit, list_dir, movement, normalize_line_endings, read_text_file, rename_path, save_text_file,
+    validate_name,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
@@ -210,6 +211,282 @@ fn collect_visible<'a>(nodes: &'a [TreeNode], depth: usize, out: &mut Vec<(&'a T
     }
 }
 
+/// One prompt-bar text field: contents plus caret/selection as char indices
+/// (`anchor` is the fixed end while extending, `caret` the moving end).
+#[derive(Clone, Default)]
+struct FieldState {
+    text: String,
+    caret: usize,
+    anchor: usize,
+}
+
+impl FieldState {
+    fn new(text: String) -> FieldState {
+        let caret = text.chars().count();
+        FieldState {
+            text,
+            caret,
+            anchor: caret,
+        }
+    }
+
+    fn sel_range(&self) -> Range<usize> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    fn chars(&self) -> Vec<char> {
+        self.text.chars().collect()
+    }
+
+    /// Replace the selection with `insert` and collapse the caret after it.
+    fn replace_selection(&mut self, insert: &str) {
+        let range = self.sel_range();
+        let mut chars = self.chars();
+        let tail: Vec<char> = chars.drain(range.end..).collect();
+        chars.truncate(range.start);
+        chars.extend(insert.chars());
+        let caret = chars.len();
+        chars.extend(tail);
+        self.text = chars.into_iter().collect();
+        self.caret = caret;
+        self.anchor = caret;
+    }
+
+    fn backspace(&mut self) {
+        let range = self.sel_range();
+        if range.start != range.end {
+            self.replace_selection("");
+            return;
+        }
+        if self.caret > 0 {
+            self.anchor = self.caret - 1;
+            self.replace_selection("");
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        let range = self.sel_range();
+        if range.start != range.end {
+            self.replace_selection("");
+            return;
+        }
+        if self.caret < self.text.chars().count() {
+            self.anchor = self.caret + 1;
+            self.replace_selection("");
+        }
+    }
+
+    fn move_left(&mut self, word: bool, extend: bool) {
+        if !extend && self.anchor != self.caret {
+            let at = self.sel_range().start;
+            self.caret = at;
+            self.anchor = at;
+            return;
+        }
+        self.caret = if word {
+            word_left_index(&self.chars(), self.caret)
+        } else {
+            self.caret.saturating_sub(1)
+        };
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    fn move_right(&mut self, word: bool, extend: bool) {
+        if !extend && self.anchor != self.caret {
+            let at = self.sel_range().end;
+            self.caret = at;
+            self.anchor = at;
+            return;
+        }
+        self.caret = if word {
+            word_right_index(&self.chars(), self.caret)
+        } else {
+            (self.caret + 1).min(self.text.chars().count())
+        };
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    fn move_home(&mut self, extend: bool) {
+        self.caret = 0;
+        if !extend {
+            self.anchor = 0;
+        }
+    }
+
+    fn move_end(&mut self, extend: bool) {
+        self.caret = self.text.chars().count();
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.chars().count();
+    }
+}
+
+fn is_field_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn word_left_index(chars: &[char], mut pos: usize) -> usize {
+    while pos > 0 && !is_field_word_char(chars[pos - 1]) {
+        pos -= 1;
+    }
+    while pos > 0 && is_field_word_char(chars[pos - 1]) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn word_right_index(chars: &[char], mut pos: usize) -> usize {
+    while pos < chars.len() && !is_field_word_char(chars[pos]) {
+        pos += 1;
+    }
+    while pos < chars.len() && is_field_word_char(chars[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+/// UTF-16 offset to char index in `text`, clamped.
+fn str_utf16_to_char(text: &str, offset: usize) -> usize {
+    let mut units = 0usize;
+    for (index, c) in text.char_indices() {
+        if units >= offset {
+            return text[..index].chars().count();
+        }
+        units += c.len_utf16();
+    }
+    text.chars().count()
+}
+
+/// Char index to UTF-16 offset in `text`, clamped.
+fn str_char_to_utf16(text: &str, index: usize) -> usize {
+    text.chars().take(index).map(|c| c.len_utf16()).sum()
+}
+
+/// What the currently open prompt does on confirm.
+#[derive(Clone)]
+enum PromptAction {
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+    GoToLine,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Input,
+    Find,
+    Replace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptFieldKind {
+    Input,
+    Search,
+    Replace,
+}
+
+/// The open prompt bar's full state. Find fields and toggles are written back
+/// to [`Editor::find_memory`] on close so the last query survives reopening.
+struct PromptState {
+    kind: PromptKind,
+    action: Option<PromptAction>,
+    input: FieldState,
+    find: FieldState,
+    replace: FieldState,
+    active: PromptFieldKind,
+    error: Option<String>,
+    match_case: bool,
+    regex: bool,
+    whole_word: bool,
+    matches: Arc<Vec<Range<usize>>>,
+    current_match: Option<usize>,
+    search_error: Option<String>,
+    /// (tab id, buffer revision, query, match_case, regex, whole_word) the
+    /// current matches were computed from; a mismatch triggers a recompute.
+    snapshot: Option<(u64, u64, String, bool, bool, bool)>,
+}
+
+impl PromptState {
+    fn field_mut(&mut self) -> &mut FieldState {
+        match self.active {
+            PromptFieldKind::Input => &mut self.input,
+            PromptFieldKind::Search => &mut self.find,
+            PromptFieldKind::Replace => &mut self.replace,
+        }
+    }
+
+    fn field(&self) -> &FieldState {
+        match self.active {
+            PromptFieldKind::Input => &self.input,
+            PromptFieldKind::Search => &self.find,
+            PromptFieldKind::Replace => &self.replace,
+        }
+    }
+}
+
+/// The last find/replace query and toggles, remembered while the app runs.
+#[derive(Clone, Default)]
+struct FindMemory {
+    find: FieldState,
+    replace: FieldState,
+    match_case: bool,
+    regex: bool,
+    whole_word: bool,
+}
+
+/// Live validation for a new name inside `dir`: name rules, then existence.
+fn input_error_for_new(dir: &Path, name: &str) -> Option<String> {
+    if let Err(message) = validate_name(name) {
+        return Some(message);
+    }
+    if dir.join(name).exists() {
+        return Some("A file or folder with that name already exists.".to_string());
+    }
+    None
+}
+
+/// Parse "line" or "line:column" (both 1-based). `None` when malformed.
+fn parse_line_col(text: &str) -> Option<(usize, usize)> {
+    let mut parts = text.split(':');
+    let line: usize = parts.next()?.trim().parse().ok()?;
+    if line == 0 {
+        return None;
+    }
+    match parts.next() {
+        None => Some((line, 1)),
+        Some(col) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            let col: usize = col.trim().parse().ok()?;
+            if col == 0 {
+                return None;
+            }
+            Some((line, col))
+        }
+    }
+}
+
+/// Short user-facing message for a failed prompt-started file operation.
+fn prompt_error_of(error: &FileError) -> String {
+    match error {
+        FileError::InvalidName(message) => message.clone(),
+        FileError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
+            "A file or folder with that name already exists.".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Immutable copy of what the paint pass needs, taken once per frame.
 pub struct EditorState {
     pub scroll_line: usize,
@@ -245,6 +522,12 @@ pub struct Editor {
     divider_dragging: bool,
     /// Anchor char index while a mouse drag extends the selection.
     drag_anchor: Option<usize>,
+    /// The open prompt bar, when any.
+    prompt: Option<PromptState>,
+    /// Focus handle for the prompt bar's input area.
+    prompt_handle: FocusHandle,
+    /// Last find/replace query + toggles, remembered while the app runs.
+    find_memory: FindMemory,
 }
 
 impl Editor {
@@ -275,6 +558,9 @@ impl Editor {
             sidebar_width: 240.0,
             divider_dragging: false,
             drag_anchor: None,
+            prompt: None,
+            prompt_handle: cx.focus_handle(),
+            find_memory: FindMemory::default(),
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -520,6 +806,692 @@ impl Editor {
             }
         })
         .detach();
+    }
+
+    /// Folder new files/folders are created in: the selected folder, the
+    /// parent of the selected file, or the project root.
+    fn target_folder(&self) -> PathBuf {
+        if let Some(selected) = &self.selected_path {
+            if selected.is_dir() {
+                return selected.clone();
+            }
+            if let Some(parent) = selected.parent() {
+                return parent.to_path_buf();
+            }
+        }
+        self.project_root.clone().unwrap_or_default()
+    }
+
+    fn show_prompt(&mut self, state: PromptState, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt = Some(state);
+        self.drag_anchor = None;
+        window.focus(&self.prompt_handle, cx);
+        cx.notify();
+    }
+
+    fn open_input(
+        &mut self,
+        action: PromptAction,
+        field: FieldState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let memory = self.find_memory.clone();
+        self.show_prompt(
+            PromptState {
+                kind: PromptKind::Input,
+                action: Some(action),
+                input: field,
+                find: memory.find,
+                replace: memory.replace,
+                active: PromptFieldKind::Input,
+                error: None,
+                match_case: memory.match_case,
+                regex: memory.regex,
+                whole_word: memory.whole_word,
+                matches: Arc::new(Vec::new()),
+                current_match: None,
+                search_error: None,
+                snapshot: None,
+            },
+            window,
+            cx,
+        );
+        self.refresh_input_error();
+    }
+
+    fn open_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.target_folder();
+        self.open_input(
+            PromptAction::NewFile(dir),
+            FieldState::default(),
+            window,
+            cx,
+        );
+    }
+
+    fn open_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.target_folder();
+        self.open_input(
+            PromptAction::NewFolder(dir),
+            FieldState::default(),
+            window,
+            cx,
+        );
+    }
+
+    fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_path.clone() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        // Select only the stem (before the last dot) for files; the whole
+        // name for folders. A leading dot (".gitignore") is not an extension.
+        let stem_end = if path.is_dir() {
+            name.chars().count()
+        } else {
+            name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len())
+        };
+        let stem_chars = name[..stem_end].chars().count();
+        self.open_input(
+            PromptAction::Rename(path),
+            FieldState {
+                text: name,
+                caret: stem_chars,
+                anchor: 0,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self
+            .document()
+            .map(|document| document.buffer.line_of(document.selection.head()) + 1)
+            .unwrap_or(1);
+        self.open_input(
+            PromptAction::GoToLine,
+            FieldState::new(line.to_string()),
+            window,
+            cx,
+        );
+    }
+
+    fn open_find(&mut self, replace_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let memory = self.find_memory.clone();
+        let mut state = PromptState {
+            kind: if replace_mode {
+                PromptKind::Replace
+            } else {
+                PromptKind::Find
+            },
+            action: None,
+            input: FieldState::default(),
+            find: memory.find,
+            replace: memory.replace,
+            active: PromptFieldKind::Search,
+            error: None,
+            match_case: memory.match_case,
+            regex: memory.regex,
+            whole_word: memory.whole_word,
+            matches: Arc::new(Vec::new()),
+            current_match: None,
+            search_error: None,
+            snapshot: None,
+        };
+        // Ctrl+F seeds the field with the current selection.
+        if let Some(document) = self.document()
+            && !document.selection.is_empty()
+        {
+            state.find = FieldState::new(document.buffer.slice(document.selection.range()));
+            state.find.anchor = 0;
+        }
+        self.show_prompt(state, window, cx);
+    }
+
+    fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.prompt.take()
+            && state.kind != PromptKind::Input
+        {
+            self.find_memory = FindMemory {
+                find: state.find,
+                replace: state.replace,
+                match_case: state.match_case,
+                regex: state.regex,
+                whole_word: state.whole_word,
+            };
+        }
+        self.drag_anchor = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn refresh_input_error(&mut self) {
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        if prompt.kind != PromptKind::Input {
+            return;
+        }
+        let Some(action) = prompt.action.clone() else {
+            return;
+        };
+        let text = prompt.input.text.clone();
+        prompt.error = match &action {
+            PromptAction::NewFile(dir) | PromptAction::NewFolder(dir) => {
+                input_error_for_new(dir, &text)
+            }
+            PromptAction::Rename(old) => {
+                let old_name = old
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if text == old_name {
+                    None
+                } else {
+                    let parent = old.parent().unwrap_or_else(|| Path::new(""));
+                    input_error_for_new(parent, &text)
+                }
+            }
+            PromptAction::GoToLine => {
+                if parse_line_col(&text).is_none() {
+                    Some("Enter a line number, optionally line:column.".to_string())
+                } else {
+                    None
+                }
+            }
+        };
+    }
+
+    fn set_prompt_error(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn confirm_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (action, name) = match &self.prompt {
+            Some(prompt) if prompt.kind == PromptKind::Input && prompt.error.is_none() => {
+                match &prompt.action {
+                    Some(action) => (action.clone(), prompt.input.text.clone()),
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        match action {
+            PromptAction::NewFile(dir) => match create_new_file(&dir, &name) {
+                Ok(path) => {
+                    self.close_prompt(window, cx);
+                    self.open_path(path, cx);
+                }
+                Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
+            },
+            PromptAction::NewFolder(dir) => match create_folder(&dir, &name) {
+                Ok(path) => {
+                    self.close_prompt(window, cx);
+                    if let Some(node) = find_node_mut(&mut self.tree_roots, &dir) {
+                        node.expanded = true;
+                    }
+                    self.selected_path = Some(path);
+                    self.load_tree_level(Some(dir), cx);
+                }
+                Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
+            },
+            PromptAction::Rename(old) => {
+                let old_name = old
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if name == old_name {
+                    self.close_prompt(window, cx);
+                    return;
+                }
+                match rename_path(&old, &name) {
+                    Ok(new_path) => {
+                        self.apply_rename(&old, &new_path);
+                        let parent = old.parent().map(|p| p.to_path_buf());
+                        self.close_prompt(window, cx);
+                        self.load_tree_level(parent, cx);
+                    }
+                    Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
+                }
+            }
+            PromptAction::GoToLine => {
+                let (line, col) = parse_line_col(&name).unwrap_or((1, 1));
+                self.goto_line_col(line, col, cx);
+                self.close_prompt(window, cx);
+            }
+        }
+    }
+
+    /// Point every tab (and the tree selection) at the renamed path.
+    fn apply_rename(&mut self, old: &Path, new_path: &Path) {
+        let remap = |path: &Path| -> Option<PathBuf> {
+            path.strip_prefix(old).ok().map(|rest| new_path.join(rest))
+        };
+        for tab in &mut self.tabs {
+            if let Some(path) = &tab.path
+                && let Some(new_tab_path) = remap(path)
+            {
+                tab.path = Some(new_tab_path);
+            }
+            if let TabState::Ready(document) = &mut tab.state
+                && let Some(path) = &document.path
+                && let Some(new_doc_path) = remap(path)
+            {
+                let is_file = new_doc_path.is_file();
+                document.path = Some(new_doc_path);
+                document.title = document
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Untitled")
+                    .to_string();
+                if is_file {
+                    document.language = Language::from_extension(
+                        document
+                            .path
+                            .as_deref()
+                            .and_then(|p| p.extension())
+                            .and_then(|ext| ext.to_str())
+                            .unwrap_or(""),
+                    );
+                    document.syntax_tree = None;
+                    document.highlight_spans = Arc::new(Vec::new());
+                    document.parsed_revision = None;
+                    document.spans_revision = None;
+                    document.pending_tree_edits.clear();
+                }
+            }
+        }
+        if let Some(selected) = &self.selected_path
+            && let Some(new_selected) = remap(selected)
+        {
+            self.selected_path = Some(new_selected);
+        }
+        self.title_cache = None;
+    }
+
+    fn goto_line_col(&mut self, line_1based: usize, col_1based: usize, cx: &mut Context<Self>) {
+        if let Some(document) = self.document_mut() {
+            let last = document.buffer.line_count().saturating_sub(1);
+            let line = (line_1based - 1).min(last);
+            let bounds = document.buffer.line_content_bounds(line);
+            let col = (col_1based - 1).min(bounds.end - bounds.start);
+            document.history.break_coalescing();
+            document.selection = Selection::caret(bounds.start + col);
+            document.marked_utf16 = None;
+        }
+        self.scroll_caret_into_view();
+        cx.notify();
+    }
+
+    /// Apply one document replacement as a single undoable edit.
+    fn apply_doc_replace(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        after: Selection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let before = document.selection;
+        let change = edit::replace(&mut document.buffer, range, text);
+        let info = edit_info(&document.buffer, &change);
+        document
+            .history
+            .record(change, EditKind::Other, before, after);
+        document.selection = after;
+        document.marked_utf16 = None;
+        self.note_edit(&info);
+        cx.notify();
+    }
+
+    /// Recompute find matches when tab/revision/query/toggles moved on.
+    /// A failed search (unsupported regex) keeps the previous matches.
+    fn refresh_matches(&mut self) {
+        let Some(prompt) = &self.prompt else {
+            return;
+        };
+        if prompt.kind == PromptKind::Input {
+            return;
+        }
+        let (tab_id, revision, text, head) = match (self.tabs.get(self.active), self.document()) {
+            (Some(tab), Some(document)) => (
+                tab.id,
+                document.history.revision(),
+                document.buffer.to_string(),
+                document.selection.head(),
+            ),
+            _ => (0, 0, String::new(), 0),
+        };
+        let key = (
+            tab_id,
+            revision,
+            prompt.find.text.clone(),
+            prompt.match_case,
+            prompt.regex,
+            prompt.whole_word,
+        );
+        if self.prompt.as_ref().and_then(|p| p.snapshot.as_ref()) == Some(&key) {
+            return;
+        }
+        let options = SearchOptions {
+            match_case: key.3,
+            regex: key.4,
+            whole_word: key.5,
+        };
+        let result = fasditor_core::find_matches(&text, &key.2, options);
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        match result {
+            Ok(found) => {
+                prompt.current_match = found
+                    .iter()
+                    .position(|m| m.end > head)
+                    .or(if found.is_empty() { None } else { Some(0) });
+                prompt.matches = Arc::new(found);
+                prompt.search_error = None;
+            }
+            Err(error) => {
+                prompt.search_error = Some(error.to_string());
+            }
+        }
+        prompt.snapshot = Some(key);
+    }
+
+    /// Matches valid for the active tab right now, for the paint pass.
+    pub fn search_matches_for_paint(&self) -> (Arc<Vec<Range<usize>>>, Option<usize>) {
+        match &self.prompt {
+            Some(prompt) if prompt.kind != PromptKind::Input => {
+                (prompt.matches.clone(), prompt.current_match)
+            }
+            _ => (Arc::new(Vec::new()), None),
+        }
+    }
+
+    fn select_match(&mut self, index: usize, cx: &mut Context<Self>) {
+        let range = match &self.prompt {
+            Some(prompt) => prompt.matches.get(index).cloned(),
+            None => None,
+        };
+        let Some(range) = range else {
+            return;
+        };
+        if let Some(prompt) = &mut self.prompt {
+            prompt.current_match = Some(index);
+        }
+        if let Some(document) = self.document_mut() {
+            document.history.break_coalescing();
+            document.selection = Selection::new(range.start, range.end);
+            document.marked_utf16 = None;
+        }
+        self.scroll_caret_into_view();
+        cx.notify();
+    }
+
+    fn find_nav(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.refresh_matches();
+        let (len, current, head) = match (&self.prompt, self.document()) {
+            (Some(prompt), document) => (
+                prompt.matches.len(),
+                prompt.current_match,
+                document.map(|d| d.selection.head()).unwrap_or(0),
+            ),
+            _ => return,
+        };
+        if len == 0 {
+            return;
+        }
+        let index = match current {
+            Some(c) if forward => (c + 1) % len,
+            Some(c) => (c + len - 1) % len,
+            None => {
+                let matches = &self.prompt.as_ref().expect("prompt checked").matches;
+                if forward {
+                    matches.iter().position(|m| m.end > head).unwrap_or(0)
+                } else {
+                    matches
+                        .iter()
+                        .rposition(|m| m.start < head)
+                        .unwrap_or(len - 1)
+                }
+            }
+        };
+        self.select_match(index, cx);
+    }
+
+    fn replace_current(&mut self, cx: &mut Context<Self>) {
+        self.refresh_matches();
+        let (range, replacement) = match &self.prompt {
+            Some(prompt) => match prompt.current_match.and_then(|i| prompt.matches.get(i)) {
+                Some(range) => (range.clone(), prompt.replace.text.clone()),
+                None => return,
+            },
+            None => return,
+        };
+        let replaced_end = range.start + replacement.chars().count();
+        self.apply_doc_replace(range, &replacement, Selection::caret(replaced_end), cx);
+        self.refresh_matches();
+        // Advance to the first match at/after the inserted text (wrapping).
+        let next = self.prompt.as_ref().and_then(|prompt| {
+            prompt
+                .matches
+                .iter()
+                .position(|m| m.start >= replaced_end)
+                .or(if prompt.matches.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                })
+        });
+        if let Some(index) = next {
+            self.select_match(index, cx);
+        }
+    }
+
+    fn replace_all_matches(&mut self, cx: &mut Context<Self>) {
+        self.refresh_matches();
+        let (matches, replacement) = match &self.prompt {
+            Some(prompt) if !prompt.matches.is_empty() => {
+                (prompt.matches.clone(), prompt.replace.text.clone())
+            }
+            _ => return,
+        };
+        let Some(document) = self.document() else {
+            return;
+        };
+        let text = document.buffer.to_string();
+        let total = document.buffer.len_chars();
+        let head = document.selection.head();
+        let new_text = fasditor_core::apply_replacements(&text, &matches, &replacement);
+        let caret = head.min(new_text.chars().count());
+        self.apply_doc_replace(0..total, &new_text, Selection::caret(caret), cx);
+        self.refresh_matches();
+    }
+
+    fn prompt_enter(&mut self, shift: bool, cx: &mut Context<Self>) {
+        match self.prompt.as_ref().map(|p| (p.kind, p.active)) {
+            Some((PromptKind::Replace, PromptFieldKind::Replace)) => {
+                self.replace_current(cx);
+            }
+            Some((_, PromptFieldKind::Search)) => {
+                self.find_nav(!shift, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn with_active_field(&mut self, edit: impl FnOnce(&mut FieldState)) {
+        if let Some(prompt) = &mut self.prompt {
+            edit(prompt.field_mut());
+        }
+        if matches!(
+            self.prompt.as_ref().map(|p| p.kind),
+            Some(PromptKind::Input)
+        ) {
+            self.refresh_input_error();
+        }
+    }
+
+    fn prompt_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(kind) = self.prompt.as_ref().map(|p| p.kind) else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        let control = event.keystroke.modifiers.control;
+        let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        if alt && kind != PromptKind::Input {
+            let toggle = match key {
+                "c" => Some(0),
+                "r" => Some(1),
+                "w" => Some(2),
+                _ => None,
+            };
+            if let Some(which) = toggle
+                && let Some(prompt) = &mut self.prompt
+            {
+                match which {
+                    0 => prompt.match_case = !prompt.match_case,
+                    1 => prompt.regex = !prompt.regex,
+                    _ => prompt.whole_word = !prompt.whole_word,
+                }
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+
+        match (key, control) {
+            ("escape", _) => {
+                self.close_prompt(window, cx);
+                true
+            }
+            ("enter", _) => {
+                match kind {
+                    PromptKind::Input => self.confirm_input(window, cx),
+                    _ => self.prompt_enter(shift, cx),
+                }
+                true
+            }
+            ("tab", false) => {
+                if kind == PromptKind::Replace
+                    && let Some(prompt) = &mut self.prompt
+                {
+                    prompt.active = match prompt.active {
+                        PromptFieldKind::Search => PromptFieldKind::Replace,
+                        _ => PromptFieldKind::Search,
+                    };
+                    cx.notify();
+                }
+                true
+            }
+            ("f3", _) => {
+                self.find_nav(!shift, cx);
+                true
+            }
+            ("backspace", false) => {
+                self.with_active_field(|f| f.backspace());
+                cx.notify();
+                true
+            }
+            ("backspace", true) => {
+                self.with_active_field(|f| {
+                    f.anchor = word_left_index(&f.chars(), f.caret);
+                    f.backspace();
+                });
+                cx.notify();
+                true
+            }
+            ("delete", false) => {
+                self.with_active_field(|f| f.delete_forward());
+                cx.notify();
+                true
+            }
+            ("delete", true) => {
+                self.with_active_field(|f| {
+                    f.anchor = word_right_index(&f.chars(), f.caret);
+                    f.delete_forward();
+                });
+                cx.notify();
+                true
+            }
+            ("left", c) => {
+                self.with_active_field(|f| f.move_left(c, shift));
+                cx.notify();
+                true
+            }
+            ("right", c) => {
+                self.with_active_field(|f| f.move_right(c, shift));
+                cx.notify();
+                true
+            }
+            ("home", _) => {
+                self.with_active_field(|f| f.move_home(shift));
+                cx.notify();
+                true
+            }
+            ("end", _) => {
+                self.with_active_field(|f| f.move_end(shift));
+                cx.notify();
+                true
+            }
+            ("a", true) => {
+                self.with_active_field(|f| f.select_all());
+                cx.notify();
+                true
+            }
+            // Field undo history is not kept; swallow instead of falling
+            // through to document clipboard/undo shortcuts.
+            ("z", true) | ("y", true) | ("c", true) | ("x", true) | ("v", true) => true,
+            _ => false,
+        }
+    }
+
+    /// Typed/IME text arriving while the prompt is open edits the active
+    /// field instead of the document.
+    fn prompt_ime_replace(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prompt) = &mut self.prompt {
+            let field = prompt.field_mut();
+            if let Some(range) = range_utf16 {
+                let lo = str_utf16_to_char(&field.text, range.start);
+                let hi = str_utf16_to_char(&field.text, range.end).max(lo);
+                field.anchor = lo;
+                field.caret = hi;
+            }
+            field.replace_selection(text);
+        }
+        if matches!(
+            self.prompt.as_ref().map(|p| p.kind),
+            Some(PromptKind::Input)
+        ) {
+            self.refresh_input_error();
+        }
+        cx.notify();
     }
 
     /// Advance width of one character in the loaded editor font.
@@ -1094,13 +2066,41 @@ impl Editor {
     }
 
     /// Handle one key press. Returns true when the key was consumed.
-    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let extend = event.keystroke.modifiers.shift;
         let control = event.keystroke.modifiers.control;
         let key = event.keystroke.key.as_str();
-        // Tab management comes first: it must work with no document ready
-        // (empty window, or the active tab still loading).
+        // Tab/prompt management comes first: it must work with no document
+        // ready (empty window, or the active tab still loading).
         match (key, control) {
+            ("f", true) if !extend => {
+                self.open_find(false, window, cx);
+                return true;
+            }
+            ("h", true) if !extend => {
+                self.open_find(true, window, cx);
+                return true;
+            }
+            ("g", true) if !extend => {
+                self.open_go_to_line(window, cx);
+                return true;
+            }
+            ("f3", false) => {
+                if self.prompt.is_none() {
+                    self.open_find(false, window, cx);
+                }
+                self.find_nav(!extend, cx);
+                return true;
+            }
+            ("f2", false) => {
+                self.open_rename(window, cx);
+                return true;
+            }
             ("n", true) if !extend => {
                 self.new_untitled(cx);
                 return true;
@@ -1302,11 +2302,14 @@ impl Editor {
     /// sidebar/tab strip never reach here (region guard) and keep their own
     /// handlers.
     fn mouse_down(&mut self, event: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
-        if event.button != gpui::MouseButton::Left {
+        if event.button != gpui::MouseButton::Left || self.prompt.is_some() {
             return;
         }
         let (origin_x, origin_y) = self.editor_origin();
-        if f32::from(event.position.x) < origin_x || f32::from(event.position.y) < origin_y {
+        let rel_x = f32::from(event.position.x) - origin_x;
+        let rel_y = f32::from(event.position.y) - origin_y;
+        // Outside the editor element (prompt bar zone, window edges): ignore.
+        if rel_x < 0.0 || rel_y < 0.0 || rel_x > self.viewport.0 || rel_y > self.viewport.1 {
             return;
         }
         let Some(index) = self.point_to_char(event.position) else {
@@ -1574,19 +2577,49 @@ impl Editor {
                     .text_size(gpui::px(12.0))
                     .text_color(text)
                     .child(gpui::SharedString::from(header_title))
-                    .child(
-                        gpui::div()
-                            .id("collapse-all")
-                            .flex_none()
-                            .px_1()
-                            .cursor_pointer()
-                            .text_color(muted)
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                window.focus(&this.focus_handle, cx);
-                                this.collapse_all_folders(cx);
-                            }))
-                            .child(gpui::SharedString::from("Collapse")),
-                    ),
+                    .child({
+                        let mut buttons = gpui::div().flex().items_center().gap_1().flex_none();
+                        if self.project_root.is_some() {
+                            buttons = buttons
+                                .child(
+                                    gpui::div()
+                                        .id("sidebar-new-file")
+                                        .flex_none()
+                                        .px_1()
+                                        .cursor_pointer()
+                                        .text_color(muted)
+                                        .on_click(cx.listener(|this, _event, window, cx| {
+                                            this.open_new_file(window, cx);
+                                        }))
+                                        .child(gpui::SharedString::from("New File")),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("sidebar-new-folder")
+                                        .flex_none()
+                                        .px_1()
+                                        .cursor_pointer()
+                                        .text_color(muted)
+                                        .on_click(cx.listener(|this, _event, window, cx| {
+                                            this.open_new_folder(window, cx);
+                                        }))
+                                        .child(gpui::SharedString::from("New Folder")),
+                                );
+                        }
+                        buttons.child(
+                            gpui::div()
+                                .id("collapse-all")
+                                .flex_none()
+                                .px_1()
+                                .cursor_pointer()
+                                .text_color(muted)
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    this.collapse_all_folders(cx);
+                                }))
+                                .child(gpui::SharedString::from("Collapse")),
+                        )
+                    }),
             );
 
         if self.project_root.is_none() {
@@ -1691,6 +2724,322 @@ impl Editor {
         cx.notify();
     }
 
+    /// One prompt-bar text field: selection painted with the theme's selected
+    /// colour, an empty selection gets a block caret on the active field.
+    fn field_view(&self, field: &FieldState, is_active: bool) -> gpui::Div {
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let accent = crate::theme::to_rgba(self.theme.ui.accent);
+        let cursor_bg = crate::theme::to_rgba(self.theme.ui.cursor);
+        let selected_bg = crate::theme::to_rgba(self.theme.ui.selected);
+        let text_color = crate::theme::to_rgba(self.theme.ui.text);
+
+        let span = |text: String, bg: Option<gpui::Rgba>, fg: gpui::Rgba| {
+            let mut div = gpui::div()
+                .flex_none()
+                .text_size(gpui::px(13.0))
+                .text_color(fg)
+                .child(gpui::SharedString::from(text));
+            if let Some(bg) = bg {
+                div = div.bg(bg);
+            }
+            div
+        };
+
+        let chars = field.chars();
+        let sel = field.sel_range();
+        let mut row = gpui::div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .h(gpui::px(26.0))
+            .px_2()
+            .bg(editor_bg)
+            .border_1()
+            .border_color(if is_active { accent } else { border });
+        let text_of = |range: Range<usize>| -> String { chars[range].iter().collect() };
+        if sel.is_empty() {
+            row = row.child(span(text_of(0..field.caret), None, text_color));
+            if is_active {
+                let caret_text = chars
+                    .get(field.caret)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| " ".to_string());
+                row = row.child(span(caret_text, Some(cursor_bg), editor_bg));
+                row = row.child(span(
+                    text_of((field.caret + 1).min(chars.len())..chars.len()),
+                    None,
+                    text_color,
+                ));
+            } else {
+                row = row.child(span(text_of(field.caret..chars.len()), None, text_color));
+            }
+        } else {
+            row = row.child(span(text_of(0..sel.start), None, text_color));
+            row = row.child(span(text_of(sel.clone()), Some(selected_bg), text_color));
+            row = row.child(span(text_of(sel.end..chars.len()), None, text_color));
+        }
+        row
+    }
+
+    fn prompt_toggle_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &str,
+        is_on: bool,
+        which: u8,
+    ) -> impl IntoElement {
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let accent = crate::theme::to_rgba(self.theme.ui.accent);
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        gpui::div()
+            .id(id)
+            .flex_none()
+            .w(gpui::px(28.0))
+            .h(gpui::px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(border)
+            .cursor_pointer()
+            .bg(if is_on { accent } else { editor_bg })
+            .text_size(gpui::px(12.0))
+            .text_color(if is_on { editor_bg } else { muted })
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                window.focus(&this.prompt_handle, cx);
+                if let Some(prompt) = &mut this.prompt {
+                    match which {
+                        0 => prompt.match_case = !prompt.match_case,
+                        1 => prompt.regex = !prompt.regex,
+                        _ => prompt.whole_word = !prompt.whole_word,
+                    }
+                }
+                cx.notify();
+            }))
+            .child(gpui::SharedString::from(label.to_string()))
+    }
+
+    fn prompt_icon_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &str,
+        on_click: impl Fn(&mut Editor, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        gpui::div()
+            .id(id)
+            .flex_none()
+            .w(gpui::px(28.0))
+            .h(gpui::px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(gpui::px(12.0))
+            .text_color(muted)
+            .on_click(cx.listener(move |this, _event, window, cx| on_click(this, window, cx)))
+            .child(gpui::SharedString::from(label.to_string()))
+    }
+
+    fn prompt_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(prompt) = &self.prompt else {
+            return gpui::div().into_any_element();
+        };
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text_color = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let error_color = crate::theme::to_rgba(self.theme.ui.error);
+        let label = |text: &str| {
+            gpui::div()
+                .flex_none()
+                .text_size(gpui::px(13.0))
+                .text_color(text_color)
+                .child(gpui::SharedString::from(text.to_string()))
+        };
+
+        let mut bar = gpui::div()
+            .id("prompt-bar")
+            .track_focus(&self.prompt_handle)
+            .flex_none()
+            .w_full()
+            .bg(panel)
+            .border_t_1()
+            .border_color(border)
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if this.prompt_key_down(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }));
+
+        match prompt.kind {
+            PromptKind::Input => {
+                let caption = match &prompt.action {
+                    Some(PromptAction::NewFile(_)) => "File Name:",
+                    Some(PromptAction::NewFolder(_)) => "Folder Name:",
+                    Some(PromptAction::Rename(_)) => "New Name:",
+                    Some(PromptAction::GoToLine) | None => "Go to Line:",
+                };
+                let mut row = gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(label(caption))
+                    .child(self.field_view(&prompt.input, true));
+                if let Some(error) = &prompt.error {
+                    row = row.child(
+                        gpui::div()
+                            .flex_none()
+                            .text_size(gpui::px(12.0))
+                            .text_color(error_color)
+                            .child(gpui::SharedString::from(error.clone())),
+                    );
+                }
+                row = row.child(self.prompt_icon_button(
+                    cx,
+                    "prompt-close",
+                    "×",
+                    |this, window, cx| {
+                        this.close_prompt(window, cx);
+                    },
+                ));
+                bar = bar.child(row);
+            }
+            PromptKind::Find | PromptKind::Replace => {
+                // Find row: field, count/error, toggles Aa .* ab, prev/next, close.
+                let count_text = match &prompt.search_error {
+                    Some(error) => gpui::div()
+                        .flex_none()
+                        .text_size(gpui::px(12.0))
+                        .text_color(error_color)
+                        .child(gpui::SharedString::from(error.clone()))
+                        .into_any_element(),
+                    None if prompt.matches.is_empty() => gpui::div()
+                        .flex_none()
+                        .text_size(gpui::px(12.0))
+                        .text_color(muted)
+                        .child(gpui::SharedString::from("No results"))
+                        .into_any_element(),
+                    None => gpui::div()
+                        .flex_none()
+                        .text_size(gpui::px(12.0))
+                        .text_color(muted)
+                        .child(gpui::SharedString::from(format!(
+                            "{} of {}",
+                            prompt.current_match.map(|c| c + 1).unwrap_or(0),
+                            prompt.matches.len()
+                        )))
+                        .into_any_element(),
+                };
+                let row = gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(label("Find:"))
+                    .child(self.field_view(&prompt.find, prompt.active == PromptFieldKind::Search))
+                    .child(count_text)
+                    .child(self.prompt_toggle_button(
+                        cx,
+                        "prompt-toggle-case",
+                        "Aa",
+                        prompt.match_case,
+                        0,
+                    ))
+                    .child(self.prompt_toggle_button(
+                        cx,
+                        "prompt-toggle-regex",
+                        ".*",
+                        prompt.regex,
+                        1,
+                    ))
+                    .child(self.prompt_toggle_button(
+                        cx,
+                        "prompt-toggle-word",
+                        "ab",
+                        prompt.whole_word,
+                        2,
+                    ))
+                    .child(
+                        self.prompt_icon_button(cx, "prompt-prev", "▲", |this, window, cx| {
+                            window.focus(&this.prompt_handle, cx);
+                            this.find_nav(false, cx);
+                        }),
+                    )
+                    .child(
+                        self.prompt_icon_button(cx, "prompt-next", "▼", |this, window, cx| {
+                            window.focus(&this.prompt_handle, cx);
+                            this.find_nav(true, cx);
+                        }),
+                    )
+                    .child(self.prompt_icon_button(
+                        cx,
+                        "prompt-close",
+                        "×",
+                        |this, window, cx| {
+                            this.close_prompt(window, cx);
+                        },
+                    ));
+                bar = bar.child(row);
+
+                if prompt.kind == PromptKind::Replace {
+                    let button =
+                        |cx: &mut Context<Self>, id: &'static str, text: &str, all: bool| {
+                            let border = crate::theme::to_rgba(self.theme.ui.border);
+                            let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+                            gpui::div()
+                                .id(id)
+                                .flex_none()
+                                .h(gpui::px(24.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .border_1()
+                                .border_color(border)
+                                .bg(editor_bg)
+                                .cursor_pointer()
+                                .text_size(gpui::px(12.0))
+                                .text_color(text_color)
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    window.focus(&this.prompt_handle, cx);
+                                    if all {
+                                        this.replace_all_matches(cx);
+                                    } else {
+                                        this.replace_current(cx);
+                                    }
+                                }))
+                                .child(gpui::SharedString::from(text.to_string()))
+                        };
+                    let replace_row =
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(label("Replace:"))
+                            .child(self.field_view(
+                                &prompt.replace,
+                                prompt.active == PromptFieldKind::Replace,
+                            ))
+                            .child(button(cx, "prompt-replace-one", "Replace", false))
+                            .child(button(cx, "prompt-replace-all", "Replace All", true));
+                    bar = bar.child(replace_row);
+                }
+            }
+        }
+        bar.into_any_element()
+    }
+
     /// Centered muted one-liner for the empty / loading / error states.
     fn message_view(&self, text: &str) -> gpui::Div {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
@@ -1709,6 +3058,7 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.maybe_reparse(cx);
+        self.refresh_matches();
         // Title follows the active tab. Done here rather than in the parent
         // view because this render is the one that runs on edits.
         let title = self.window_title();
@@ -1757,8 +3107,8 @@ impl Render for Editor {
             .size_full()
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(|this, event, _window, cx| {
-                this.key_down(event, cx);
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.key_down(event, window, cx);
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let shift = event.modifiers.shift;
@@ -1789,6 +3139,7 @@ impl Render for Editor {
                 }),
             )
             .child(workspace)
+            .children(self.prompt.is_some().then(|| self.prompt_bar(cx)))
     }
 }
 
@@ -1800,6 +3151,14 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if let Some(prompt) = &self.prompt {
+            let field = prompt.field();
+            let start = str_utf16_to_char(&field.text, range_utf16.start);
+            let end = str_utf16_to_char(&field.text, range_utf16.end).max(start);
+            adjusted_range.replace(range_utf16);
+            let slice: String = field.chars()[start..end].iter().collect();
+            return Some(slice);
+        }
         let start = self.utf16_to_char(range_utf16.start);
         let end = self.utf16_to_char(range_utf16.end).max(start);
         adjusted_range.replace(range_utf16);
@@ -1813,6 +3172,15 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(prompt) = &self.prompt {
+            let field = prompt.field();
+            let range = field.sel_range();
+            return Some(UTF16Selection {
+                range: str_char_to_utf16(&field.text, range.start)
+                    ..str_char_to_utf16(&field.text, range.end),
+                reversed: field.caret == range.start && !field.sel_range().is_empty(),
+            });
+        }
         let document = self.document()?;
         let range = document.selection.range();
         let start = self.char_to_utf16(range.start);
@@ -1829,10 +3197,16 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.prompt.is_some() {
+            return None;
+        }
         self.document()?.marked_utf16.clone()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt.is_some() {
+            return;
+        }
         if let Some(document) = self.document_mut() {
             document.marked_utf16 = None;
         }
@@ -1846,6 +3220,10 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.prompt.is_some() {
+            self.prompt_ime_replace(range_utf16, text, cx);
+            return;
+        }
         if let Some(range) = range_utf16 {
             let start = self.utf16_to_char(range.start);
             let end = self.utf16_to_char(range.end);
@@ -1869,6 +3247,12 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.prompt.is_some() {
+            // Composition inside the prompt bar edits the field directly;
+            // marked-range tracking is a document-only concern for now.
+            self.prompt_ime_replace(range_utf16, new_text, cx);
+            return;
+        }
         // Range precedence mirrors GPUI's own input example: an explicit range, then the
         // composition already in progress, then the selection.
         let (start, end) = if let Some(range) = range_utf16 {

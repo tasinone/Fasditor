@@ -785,7 +785,14 @@ impl Editor {
     }
 
     /// List one directory level off the UI thread (`None` = project root).
+    /// The project root itself also means the root level: its children live
+    /// in `tree_roots`, not in a node, so `Some(root)` must normalize to
+    /// `None` or the fresh entries would be dropped on apply.
     fn load_tree_level(&mut self, parent: Option<PathBuf>, cx: &mut Context<Self>) {
+        let parent = match parent {
+            Some(dir) if self.project_root.as_deref() == Some(dir.as_path()) => None,
+            other => other,
+        };
         let Some(dir) = parent.clone().or_else(|| self.project_root.clone()) else {
             return;
         };
@@ -1174,6 +1181,11 @@ impl Editor {
             PromptAction::NewFile(dir) => match create_new_file(&dir, &name) {
                 Ok(path) => {
                     self.close_prompt(window, cx);
+                    if let Some(node) = find_node_mut(&mut self.tree_roots, &dir) {
+                        node.expanded = true;
+                    }
+                    self.selected_path = Some(path.clone());
+                    self.load_tree_level(Some(dir), cx);
                     self.open_path(path, cx);
                 }
                 Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
@@ -1526,6 +1538,26 @@ impl Editor {
             return false;
         }
 
+        // Printable characters insert directly from the keydown. Relying on
+        // the platform character/IME path alone left prefilled fields (where
+        // an IME selection exists) ignoring typed letters. When the platform
+        // prefers character input (IME composition), that path still handles
+        // the text, and returning true stops propagation so no second
+        // character arrives through it.
+        if !control
+            && !alt
+            && !event.keystroke.modifiers.platform
+            && !event.prefer_character_input
+            && let Some(chars) = event.keystroke.key_char.clone()
+        {
+            self.with_active_field(|field| field.replace_selection(&chars));
+            if kind == PromptKind::Input {
+                self.refresh_input_error();
+            }
+            cx.notify();
+            return true;
+        }
+
         match (key, control) {
             ("escape", _) => {
                 self.close_prompt(window, cx);
@@ -1600,6 +1632,9 @@ impl Editor {
                 cx.notify();
                 true
             }
+            // Single-line fields: swallow Up/Down so the document caret
+            // behind the prompt does not move.
+            ("up", _) | ("down", _) => true,
             ("a", true) => {
                 self.with_active_field(|f| f.select_all());
                 cx.notify();
@@ -2338,6 +2373,12 @@ impl Editor {
                 return true;
             }
         }
+        // While the prompt is open it owns the keyboard, even when focus is
+        // on the editor root rather than the prompt bar itself. Unhandled
+        // keys (IME character input) fall through to the platform path.
+        if self.prompt.is_some() && self.prompt_key_down(event, window, cx) {
+            return true;
+        }
         // Tab/prompt management comes first: it must work with no document
         // ready (empty window, or the active tab still loading).
         match (key, control) {
@@ -3026,7 +3067,7 @@ impl Editor {
     }
 
     /// One prompt-bar text field: selection painted with the theme's selected
-    /// colour, an empty selection gets a block caret on the active field.
+    /// colour, an empty selection gets a thin line caret on the active field.
     fn field_view(&self, field: &FieldState, is_active: bool) -> gpui::Div {
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
         let border = crate::theme::to_rgba(self.theme.ui.border);
@@ -3062,13 +3103,16 @@ impl Editor {
         if sel.is_empty() {
             row = row.child(span(text_of(0..field.caret), None, text_color));
             if is_active {
-                let caret_text = chars
-                    .get(field.caret)
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| " ".to_string());
-                row = row.child(span(caret_text, Some(cursor_bg), editor_bg));
+                // Thin line caret like the editor's, not a block.
+                row = row.child(
+                    gpui::div()
+                        .flex_none()
+                        .w(gpui::px(2.0))
+                        .h(gpui::px(16.0))
+                        .bg(cursor_bg),
+                );
                 row = row.child(span(
-                    text_of((field.caret + 1).min(chars.len())..chars.len()),
+                    text_of(field.caret.min(chars.len())..chars.len()),
                     None,
                     text_color,
                 ));
@@ -3644,6 +3688,11 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window size is authoritative. The editor element also reports
+        // it when painted, but with no tab open that element never paints
+        // and the viewport would stay (0, 0) — breaking menu clamping.
+        let size = window.viewport_size();
+        self.viewport = (f32::from(size.width), f32::from(size.height));
         self.maybe_reparse(cx);
         self.refresh_matches();
         if self.refocus_editor {
@@ -3664,11 +3713,16 @@ impl Render for Editor {
         }
 
         let entity = cx.entity();
-        let mut column = gpui::div().flex_1().flex().flex_col().h_full();
+        let mut column = gpui::div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .h_full()
+            .min_h(gpui::px(0.0));
         if !self.tabs.is_empty() {
             column = column.child(self.tab_strip(cx));
         }
-        let body = gpui::div().flex_1().size_full();
+        let body = gpui::div().flex_1().size_full().min_h(gpui::px(0.0));
         column = match self.state() {
             EditorStateView::Ready(_, _) => column.child(body.child(EditorElement::new(entity))),
             EditorStateView::Hint => column.child(body.child(self.message_view(
@@ -3689,7 +3743,10 @@ impl Render for Editor {
             }
         };
 
-        let mut workspace = gpui::div().flex().flex_1().w_full();
+        // min_h(0) lets the workspace shrink when the prompt bar appears;
+        // without it the full-height editor content pushes the bar below
+        // the window.
+        let mut workspace = gpui::div().flex().flex_1().w_full().min_h(gpui::px(0.0));
         if self.sidebar_visible {
             workspace = workspace
                 .child(self.sidebar_view(cx))
@@ -3704,7 +3761,9 @@ impl Render for Editor {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, event, window, cx| {
-                this.key_down(event, window, cx);
+                if this.key_down(event, window, cx) {
+                    cx.stop_propagation();
+                }
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let shift = event.modifiers.shift;

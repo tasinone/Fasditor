@@ -557,6 +557,8 @@ pub struct Editor {
     /// Set when a save completes without a Window at hand; the next render
     /// (which has one) returns focus to the editor.
     refocus_editor: bool,
+    /// Tab whose modified-dot is being hovered (hover swaps dot for ×).
+    hovered_close_tab: Option<u64>,
 }
 
 impl Editor {
@@ -593,6 +595,7 @@ impl Editor {
             pending_close: None,
             modal_handle: cx.focus_handle(),
             refocus_editor: false,
+            hovered_close_tab: None,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -2624,8 +2627,8 @@ impl Editor {
     }
 
     /// The tab strip: one item per tab, active tab joined to the editor
-    /// surface. Clicking activates; the × (or the • on a modified tab, which
-    /// refuses to close) is the close affordance.
+    /// surface. Clicking activates. A modified tab shows a • that swaps to
+    /// × on hover (VS Code style), so it stays closable by mouse.
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
@@ -2686,17 +2689,41 @@ impl Editor {
                 }))
                 .child(gpui::SharedString::from(title));
             if modified {
+                let hovered = self.hovered_close_tab == Some(tab.id);
+                let tab_id = tab.id;
                 item = item.child(
                     gpui::div()
+                        .id(("tab-close", tab.id))
+                        .flex()
                         .flex_none()
-                        .text_color(accent)
-                        .child(gpui::SharedString::from("•")),
+                        .w(gpui::px(14.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(if hovered { muted } else { accent })
+                        .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                            if *hovered {
+                                this.hovered_close_tab = Some(tab_id);
+                            } else if this.hovered_close_tab == Some(tab_id) {
+                                this.hovered_close_tab = None;
+                            }
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(index, window, cx);
+                        }))
+                        .child(gpui::SharedString::from(if hovered { "×" } else { "•" })),
                 );
             } else {
                 item = item.child(
                     gpui::div()
                         .id(("tab-close", tab.id))
+                        .flex()
                         .flex_none()
+                        .w(gpui::px(14.0))
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .text_color(muted)
                         .on_click(cx.listener(move |this, _event, window, cx| {

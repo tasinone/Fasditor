@@ -1344,11 +1344,69 @@ impl Editor {
         cx.notify();
     }
 
+    /// Scroll the view while a drag pointer is beyond an editor edge, by the
+    /// overshoot amount. Event-driven (mouse-move only): holding the pointer
+    /// perfectly still past the edge will not keep scrolling — a later
+    /// refinement can add a frame loop for that.
+    fn auto_scroll_for_drag(&mut self, position: gpui::Point<gpui::Pixels>) {
+        if self.viewport.0 <= 0.0 || self.viewport.1 <= 0.0 {
+            return;
+        }
+        let (origin_x, origin_y) = self.editor_origin();
+        let rel_x = f32::from(position.x) - origin_x;
+        let rel_y = f32::from(position.y) - origin_y;
+        let Some(text_x0) = self
+            .document()
+            .map(|d| self.gutter_width(d.buffer.line_count()) + TEXT_PADDING)
+        else {
+            return;
+        };
+        // GPUI clamps the pointer inside the window, so past-the-right/bottom
+        // positions never exceed the viewport size: those edges need a zone
+        // (last line / last few columns) instead of an overshoot test. The
+        // top/left edges have real overshoot space (tab strip / gutter).
+        let dline: isize = if rel_y < 0.0 {
+            -(((-rel_y) / LINE_HEIGHT) as isize).max(1)
+        } else if rel_y >= self.viewport.1 - LINE_HEIGHT {
+            1 + ((rel_y - (self.viewport.1 - LINE_HEIGHT)) / LINE_HEIGHT) as isize
+        } else {
+            0
+        };
+        let edge_step = self.advance() * 3.0;
+        let dx = if rel_x >= self.viewport.0 - edge_step {
+            (rel_x - (self.viewport.0 - edge_step)).max(edge_step)
+        } else if rel_x < text_x0 {
+            -(text_x0 - rel_x)
+        } else {
+            0.0
+        };
+        if dline == 0 && dx == 0.0 {
+            return;
+        }
+        if let Some(document) = self.document_mut() {
+            let dline = dline.clamp(-100, 100);
+            if dline < 0 {
+                document.scroll_line = document.scroll_line.saturating_sub((-dline) as usize);
+            } else if dline > 0 {
+                let last = document.buffer.line_count().saturating_sub(1);
+                document.scroll_line = (document.scroll_line + dline as usize).min(last);
+            }
+            document.scroll_x = (document.scroll_x + dx).max(0.0);
+        }
+        // Keep the horizontal offset within the content (caret-aware clamp).
+        if dx != 0.0
+            && let Some((caret_col, longest, caret_line)) = self.caret_and_longest()
+        {
+            self.reclamp_horizontal(caret_line, caret_col, longest);
+        }
+    }
+
     /// Extend the selection while a mouse drag is in progress.
     fn mouse_drag(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         let Some(anchor) = self.drag_anchor else {
             return;
         };
+        self.auto_scroll_for_drag(position);
         let Some(index) = self.point_to_char(position) else {
             return;
         };

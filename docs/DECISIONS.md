@@ -164,3 +164,33 @@ unit-tested, including against the shipped theme files.
   per-frame cost.
 - The app crate does not depend on `serde_json` directly; it receives parsed
   `Theme` values from core.
+
+## 0007 — `trash` crate for Recycle Bin deletes
+
+**Date:** 2026-12-12
+**Status:** Accepted (owner approval, 2026-12-12)
+
+### Context
+
+AGENTS.md section 2: never permanently delete user files — deleting means
+moving to the recycle bin and asking first. The standard library only offers
+permanent deletion (`fs::remove_file` / `remove_dir_all`), which would break
+that rule, so an OS-level recycle-bin call is needed on Windows and Linux.
+
+### Decision
+
+Add `trash = "5"` (locked 5.4.0, MIT) to `fasditor-app` only — deletes are a
+UI-triggered operation, core stays free of it. The crate moves files to the
+Windows Recycle Bin or the freedesktop trash on Linux. Deletes run on a
+background thread after a confirmation modal; open tabs under a deleted path
+become untitled modified tabs so no text is lost.
+
+### Consequences
+
+- New transitive dependencies include `jiff` (default feature), `log`,
+  `scopeguard`, `urlencoding`, and the `windows` crate family already used by
+  GPUI's Windows platform layer (see `THIRD_PARTY_LICENSES.md`).
+- Binary-size cost is to be measured at the next release build and recorded
+  in `docs/PERF.md`.
+- Permanent deletion remains impossible through this path by construction:
+  the only call site uses `trash::delete`.

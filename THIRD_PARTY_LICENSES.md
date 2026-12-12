@@ -36,6 +36,13 @@ the crate sources.
 - Licenses: serde_json and itoa — MIT OR Apache-2.0; ryu — Apache-2.0 OR
   BSL-1.0; memchr — Unlicense OR MIT. License texts ship with the crates.
 
+### trash 5.4.0 (with jiff, log, scopeguard, urlencoding and the windows crates)
+
+- Copyright: the trash crate contributors (https://github.com/ArturKovacs/trash).
+- License: MIT. License text ships with the crate. Used only to move deleted
+  files and folders to the Recycle Bin / freedesktop trash, never to erase
+  them permanently.
+
 ### Rust standard library and crates.io dependencies
 
 All other dependencies are pulled from crates.io under their own licenses; run

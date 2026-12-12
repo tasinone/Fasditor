@@ -139,6 +139,15 @@ impl History {
         self.saved_id = self.last_undo_id();
     }
 
+    /// Mark the current state as differing from disk even when the undo
+    /// position matches the saved one (for example the backing file was
+    /// deleted or moved to the recycle bin, so the buffer no longer has a
+    /// saved form). Uses a sentinel id no real step can reach in practice;
+    /// `mark_saved` clears it again.
+    pub fn mark_modified(&mut self) {
+        self.saved_id = u64::MAX;
+    }
+
     /// Apply the oldest? no: the most recent undo step. Returns the selection to restore.
     pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<Selection> {
         let step = self.undo.pop()?;
@@ -380,6 +389,23 @@ mod tests {
         let mut h = History::new();
         type_char(&mut b, &mut h, 0, "a");
         assert!(h.is_modified());
+        h.mark_saved();
+        assert!(!h.is_modified());
+    }
+
+    #[test]
+    fn mark_modified_sticks_until_saved() {
+        let mut b = buffer("ab");
+        let mut h = History::new();
+        assert!(!h.is_modified());
+        h.mark_modified();
+        assert!(h.is_modified(), "forced modified on a clean buffer");
+        type_char(&mut b, &mut h, 2, "c");
+        h.undo(&mut b);
+        assert!(
+            h.is_modified(),
+            "undoing back to the start does not clear forced modified"
+        );
         h.mark_saved();
         assert!(!h.is_modified());
     }

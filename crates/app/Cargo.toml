@@ -17,6 +17,9 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 
 # Syntax highlighting grammars, one feature per language (AGENTS.md section 3).
 # Grammar crates must all accept the same tree-sitter major version.
+# Recycle-bin deletes (never permanent): see docs/DECISIONS.md 0007.
+trash = "5"
+
 tree-sitter = "0.23"
 tree-sitter-html = { version = "0.23", optional = true }
 tree-sitter-css = { version = "0.23", optional = true }

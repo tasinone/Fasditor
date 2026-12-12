@@ -454,6 +454,14 @@ enum ContextMenuAction {
     CopyPath,
     NewFile,
     NewFolder,
+    Delete,
+}
+
+/// A file or folder awaiting delete confirmation in the modal.
+struct PendingDelete {
+    path: PathBuf,
+    is_dir: bool,
+    error: Option<String>,
 }
 
 /// The open sidebar context menu: the row it belongs to and where (in
@@ -580,6 +588,8 @@ pub struct Editor {
     hovered_close_tab: Option<u64>,
     /// The open sidebar context menu, when any.
     context_menu: Option<ContextMenuState>,
+    /// File/folder whose delete awaits confirmation in the modal.
+    pending_delete: Option<PendingDelete>,
 }
 
 impl Editor {
@@ -618,6 +628,7 @@ impl Editor {
             refocus_editor: false,
             hovered_close_tab: None,
             context_menu: None,
+            pending_delete: None,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -912,6 +923,130 @@ impl Editor {
             ContextMenuAction::CopyPath => {
                 cx.write_to_clipboard(ClipboardItem::new_string(menu.path.display().to_string()));
                 window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            ContextMenuAction::Delete => {
+                self.pending_delete = Some(PendingDelete {
+                    path: menu.path,
+                    is_dir: menu.is_dir,
+                    error: None,
+                });
+                window.focus(&self.modal_handle, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Move the pending file/folder to the Recycle Bin on a background
+    /// thread (the only delete path in the app; never permanent).
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending_delete else {
+            return;
+        };
+        let path = pending.path.clone();
+        let shown = path.clone();
+        let is_dir = pending.is_dir;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { trash::delete(&path) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.apply_delete_result(shown, is_dir, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Apply a finished trash operation. On failure the modal stays open
+    /// with the error; on success open tabs under the path detach to
+    /// untitled modified tabs (no text lost) and the tree reloads.
+    fn apply_delete_result(
+        &mut self,
+        path: PathBuf,
+        _is_dir: bool,
+        result: Result<(), trash::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Err(error) => {
+                eprintln!(
+                    "Fasditor: could not move {} to the Recycle Bin: {error}",
+                    path.display()
+                );
+                if let Some(pending) = &mut self.pending_delete {
+                    pending.error =
+                        Some(format!("Could not move it to the Recycle Bin. ({error})"));
+                }
+                cx.notify();
+            }
+            Ok(()) => {
+                self.pending_delete = None;
+                // Tabs under the path: ready ones detach in place; still
+                // loading ones are dropped (their read result would
+                // resurrect the deleted path, and nothing was loaded yet).
+                let loading_ids: Vec<u64> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| matches!(tab.state, TabState::Loading))
+                    .filter(|tab| {
+                        tab.path
+                            .as_deref()
+                            .map(|p| p.starts_with(&path))
+                            .unwrap_or(false)
+                    })
+                    .map(|tab| tab.id)
+                    .collect();
+                let ready_indices: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| matches!(tab.state, TabState::Ready(_)))
+                    .filter(|(_, tab)| {
+                        tab.path
+                            .as_deref()
+                            .map(|p| p.starts_with(&path))
+                            .unwrap_or(false)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                for index in ready_indices {
+                    let title = self.untitled_title();
+                    let tab = &mut self.tabs[index];
+                    tab.path = None;
+                    if let TabState::Ready(document) = &mut tab.state {
+                        document.path = None;
+                        document.title = title;
+                        document.has_bom = false;
+                        document.language = Language::PlainText;
+                        document.history.mark_modified();
+                        document.syntax_tree = None;
+                        document.highlight_spans = Arc::new(Vec::new());
+                        document.parsed_revision = None;
+                        document.spans_revision = None;
+                        document.pending_tree_edits.clear();
+                    }
+                }
+                for id in loading_ids {
+                    self.remove_tab_by_id(id);
+                }
+                if self
+                    .selected_path
+                    .as_deref()
+                    .map(|p| p.starts_with(path.as_path()))
+                    .unwrap_or(false)
+                {
+                    self.selected_path = path.parent().map(|p| p.to_path_buf());
+                }
+                self.load_tree_level(path.parent().map(|p| p.to_path_buf()), cx);
+                self.title_cache = None;
+                self.refocus_editor = true;
                 cx.notify();
             }
         }
@@ -2932,21 +3067,22 @@ impl Editor {
                                             this.open_new_folder(window, cx);
                                         }))
                                         .child(gpui::SharedString::from("New Folder")),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("collapse-all")
+                                        .flex_none()
+                                        .px_1()
+                                        .cursor_pointer()
+                                        .text_color(muted)
+                                        .on_click(cx.listener(|this, _event, window, cx| {
+                                            window.focus(&this.focus_handle, cx);
+                                            this.collapse_all_folders(cx);
+                                        }))
+                                        .child(gpui::SharedString::from("Collapse")),
                                 );
                         }
-                        buttons.child(
-                            gpui::div()
-                                .id("collapse-all")
-                                .flex_none()
-                                .px_1()
-                                .cursor_pointer()
-                                .text_color(muted)
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    window.focus(&this.focus_handle, cx);
-                                    this.collapse_all_folders(cx);
-                                }))
-                                .child(gpui::SharedString::from("Collapse")),
-                        )
+                        buttons
                     }),
             );
 
@@ -3391,8 +3527,14 @@ impl Editor {
         id: &'static str,
         label: &str,
         action: ContextMenuAction,
+        danger: bool,
     ) -> impl IntoElement {
         let text = crate::theme::to_rgba(self.theme.ui.text);
+        let fg = if danger {
+            crate::theme::to_rgba(self.theme.ui.error)
+        } else {
+            text
+        };
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         gpui::div()
             .id(id)
@@ -3403,7 +3545,7 @@ impl Editor {
             .px_2()
             .cursor_pointer()
             .text_size(gpui::px(13.0))
-            .text_color(text)
+            .text_color(fg)
             .hover(|style| style.bg(hover_bg))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.context_menu_action(action, window, cx);
@@ -3431,7 +3573,7 @@ impl Editor {
             .bg(panel)
             .border_1()
             .border_color(border);
-        let item_count = if menu.is_dir { 5.0 } else { 3.0 };
+        let item_count = if menu.is_dir { 6.0 } else { 4.0 };
         if menu.is_dir {
             card = card
                 .child(self.context_menu_item(
@@ -3439,12 +3581,28 @@ impl Editor {
                     "ctx-new-file",
                     "New File…",
                     ContextMenuAction::NewFile,
+                    false,
                 ))
                 .child(self.context_menu_item(
                     cx,
-                    "ctx-new-folder",
-                    "New Folder…",
-                    ContextMenuAction::NewFolder,
+                    "ctx-rename",
+                    "Rename…",
+                    ContextMenuAction::Rename,
+                    false,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-open",
+                    "Open Folder…",
+                    ContextMenuAction::Reveal,
+                    false,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-copy-path",
+                    "Copy Path",
+                    ContextMenuAction::CopyPath,
+                    false,
                 ))
                 .child(
                     gpui::div()
@@ -3456,21 +3614,17 @@ impl Editor {
                 )
                 .child(self.context_menu_item(
                     cx,
-                    "ctx-rename",
-                    "Rename…",
-                    ContextMenuAction::Rename,
+                    "ctx-new-folder",
+                    "New Folder…",
+                    ContextMenuAction::NewFolder,
+                    false,
                 ))
                 .child(self.context_menu_item(
                     cx,
-                    "ctx-open",
-                    "Open Folder…",
-                    ContextMenuAction::Reveal,
-                ))
-                .child(self.context_menu_item(
-                    cx,
-                    "ctx-copy-path",
-                    "Copy Path",
-                    ContextMenuAction::CopyPath,
+                    "ctx-delete",
+                    "Delete Folder",
+                    ContextMenuAction::Delete,
+                    true,
                 ));
         } else {
             card = card
@@ -3479,18 +3633,28 @@ impl Editor {
                     "ctx-rename",
                     "Rename…",
                     ContextMenuAction::Rename,
+                    false,
+                ))
+                .child(self.context_menu_item(
+                    cx,
+                    "ctx-delete",
+                    "Delete File",
+                    ContextMenuAction::Delete,
+                    true,
                 ))
                 .child(self.context_menu_item(
                     cx,
                     "ctx-open",
                     "Open Containing Folder…",
                     ContextMenuAction::Reveal,
+                    false,
                 ))
                 .child(self.context_menu_item(
                     cx,
                     "ctx-copy-path",
                     "Copy Path",
                     ContextMenuAction::CopyPath,
+                    false,
                 ));
         }
         // 28 px per item, ~9 px for the separator, 8 px of card padding.
@@ -3535,6 +3699,131 @@ impl Editor {
                     this.close_context_menu(window, cx);
                 }),
             )
+            .child(card)
+            .into_any_element()
+    }
+
+    /// Delete confirmation modal: same shape as the close modal. Enter
+    /// deletes, Esc cancels; the file only moves to the Recycle Bin.
+    fn delete_modal_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pending) = &self.pending_delete else {
+            return gpui::div().into_any_element();
+        };
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text_color = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let error_color = crate::theme::to_rgba(self.theme.ui.error);
+
+        let name = pending
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("item");
+        let title = if pending.is_dir {
+            "Delete Folder?"
+        } else {
+            "Delete File?"
+        };
+        let message = format!("\"{name}\" will be moved to the Recycle Bin.");
+
+        let button = |cx: &mut Context<Self>, id: &'static str, label: &str, delete: bool| {
+            let mut div = gpui::div()
+                .id(id)
+                .flex_none()
+                .h(gpui::px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .text_size(gpui::px(13.0))
+                .child(gpui::SharedString::from(label.to_string()));
+            div = if delete {
+                div.bg(error_color).text_color(editor_bg)
+            } else {
+                div.bg(panel).text_color(text_color)
+            };
+            div.on_click(cx.listener(move |this, _event, window, cx| {
+                if delete {
+                    this.confirm_delete(cx);
+                } else {
+                    this.cancel_delete(window, cx);
+                }
+            }))
+        };
+
+        let mut card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(gpui::px(380.0))
+            .p_4()
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(14.0))
+                    .text_color(text_color)
+                    .child(gpui::SharedString::from(title)),
+            )
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(13.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from(message)),
+            );
+        if let Some(error) = &pending.error {
+            card = card.child(
+                gpui::div()
+                    .text_size(gpui::px(12.0))
+                    .text_color(error_color)
+                    .child(gpui::SharedString::from(error.clone())),
+            );
+        }
+        card = card.child(
+            gpui::div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(button(cx, "delete-cancel", "Cancel", false))
+                .child(button(cx, "delete-confirm", "Delete", true)),
+        );
+
+        gpui::div()
+            .id("delete-modal")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .track_focus(&self.modal_handle)
+            .bg(gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => this.cancel_delete(window, cx),
+                    "enter" => this.confirm_delete(cx),
+                    _ => {}
+                }
+                cx.stop_propagation();
+            }))
             .child(card)
             .into_any_element()
     }
@@ -3799,6 +4088,11 @@ impl Render for Editor {
                 self.pending_close
                     .is_some()
                     .then(|| self.close_modal_view(cx)),
+            )
+            .children(
+                self.pending_delete
+                    .is_some()
+                    .then(|| self.delete_modal_view(cx)),
             )
             .children(
                 self.context_menu

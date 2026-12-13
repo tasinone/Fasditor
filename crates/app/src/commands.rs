@@ -350,7 +350,7 @@ pub static COMMANDS: &[CommandDef] = &[
         "Ctrl+G",
     ),
     // View
-    cmd(Appearance, View, "Appearance", None, ""),
+    cmd(Appearance, View, "Theme", None, ""),
     sep(View),
     cmd(WordWrap, View, "Word Wrap", Some(alt("z")), "Alt+Z"),
     sep(View),

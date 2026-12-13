@@ -2327,6 +2327,12 @@ impl Editor {
     /// calls close the menu first; keyboard calls find it already closed.
     fn dispatch_command(&mut self, id: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         use CommandId::*;
+        // The Theme row toggles its flyout instead of closing the menu.
+        if id == CommandId::Appearance {
+            self.appearance_open = !self.appearance_open;
+            cx.notify();
+            return;
+        }
         self.open_menu = None;
         self.appearance_open = false;
         match id {
@@ -3083,7 +3089,17 @@ impl Editor {
     /// sidebar/tab strip never reach here (region guard) and keep their own
     /// handlers.
     fn mouse_down(&mut self, event: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
-        if event.button != gpui::MouseButton::Left || self.prompt.is_some() {
+        if event.button != gpui::MouseButton::Left {
+            return;
+        }
+        // Any press outside the open menu (title-bar titles stop propagation
+        // themselves) closes it, then the press acts normally.
+        if self.open_menu.is_some() {
+            self.open_menu = None;
+            self.appearance_open = false;
+            cx.notify();
+        }
+        if self.prompt.is_some() {
             return;
         }
         let (origin_x, origin_y) = self.editor_origin();
@@ -4189,6 +4205,7 @@ impl Editor {
         index: usize,
         checked: bool,
         enabled: bool,
+        in_flyout: bool,
     ) -> impl IntoElement {
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
@@ -4206,7 +4223,8 @@ impl Editor {
             .text_size(gpui::px(13.0))
             .text_color(if enabled { text } else { dim })
             .on_hover(cx.listener(move |this, hovered, _window, cx| {
-                if *hovered {
+                // Flyout rows must not close their own flyout on hover.
+                if *hovered && !in_flyout {
                     let show = id == Some(CommandId::Appearance);
                     if this.appearance_open != show {
                         this.appearance_open = show;
@@ -4271,7 +4289,16 @@ impl Editor {
             .p_1()
             .bg(panel)
             .border_1()
-            .border_color(border);
+            .border_color(border)
+            // Presses inside the dropdown must not reach the root handler
+            // (which closes the menu on any outside press) before the
+            // item's click lands.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
         for (index, def) in crate::commands::menu_commands(kind).enumerate() {
             if def.separator {
                 card = card.child(
@@ -4286,12 +4313,12 @@ impl Editor {
             }
             let checked = self.menu_checked(def.id);
             let enabled = self.menu_enabled(def.id);
-            card = card.child(self.menu_item(cx, def, index, checked, enabled));
+            card = card.child(self.menu_item(cx, def, index, checked, enabled, false));
             if def.id == Some(CommandId::Appearance) && self.appearance_open {
                 let mut flyout = gpui::div()
                     .id("menu-appearance-flyout")
                     .absolute()
-                    .left(gpui::px(226.0))
+                    .left(gpui::px(220.0))
                     .top(gpui::px(2.0))
                     .flex()
                     .flex_col()
@@ -4320,7 +4347,8 @@ impl Editor {
                     if let Some(fdef) = crate::commands::COMMANDS.iter().find(|d| d.id == Some(fid))
                     {
                         let fchecked = self.menu_checked(Some(fid));
-                        flyout = flyout.child(self.menu_item(cx, fdef, fly_index, fchecked, true));
+                        flyout =
+                            flyout.child(self.menu_item(cx, fdef, fly_index, fchecked, true, true));
                         fly_index += 1;
                     }
                 }

@@ -636,6 +636,48 @@ fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Spawn the system terminal in `dir`. Paths and flags go through
+/// `Command` arguments only (never a shell command string).
+#[cfg(windows)]
+fn spawn_terminal(dir: &Path) -> std::io::Result<()> {
+    // The classic Command Prompt, started in the folder itself.
+    std::process::Command::new("cmd.exe")
+        .current_dir(dir)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Spawn a common Linux terminal in `dir` (first one found wins).
+#[cfg(not(windows))]
+fn spawn_terminal(dir: &Path) -> std::io::Result<()> {
+    let mut last_error: Option<std::io::Error> = None;
+    for prog in [
+        "x-terminal-emulator",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "foot",
+        "st",
+    ] {
+        let mut command = std::process::Command::new(prog);
+        command.current_dir(dir);
+        if prog == "gnome-terminal" || prog == "alacritty" {
+            command.arg("--working-directory").arg(dir);
+        } else if prog == "kitty" {
+            command.arg("--directory").arg(dir);
+        }
+        match command.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no terminal found")))
+}
+
 /// Short user-facing message for a failed prompt-started file operation.
 fn prompt_error_of(error: &FileError) -> String {
     match error {
@@ -3070,7 +3112,7 @@ impl Editor {
             ZoomIn => self.set_font_size(self.font_size + 1.0, cx),
             ZoomOut => self.set_font_size(self.font_size - 1.0, cx),
             ZoomReset => self.set_font_size(FONT_SIZE, cx),
-            Terminal => self.set_status_message("Terminal arrives in M4", false, cx),
+            Terminal => self.open_terminal(cx),
             ViewLicense => cx.open_url("https://github.com/tasinone/Fasditor/blob/native/LICENSE"),
             About => {
                 self.about_open = true;
@@ -3238,6 +3280,28 @@ impl Editor {
             bounds.start
         };
         Selection::new(if extend { next.anchor() } else { target }, target)
+    }
+
+    /// Open the system terminal: project folder first, then the active
+    /// file's folder, then home (spec order).
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let dir = self
+            .project_root
+            .clone()
+            .or_else(|| {
+                self.document()
+                    .and_then(|document| document.path.clone())
+                    .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+            })
+            .unwrap_or_else(home_dir);
+        match spawn_terminal(&dir) {
+            Ok(()) => {
+                self.set_status_message(format!("Terminal opened in {}", dir.display()), false, cx)
+            }
+            Err(error) => {
+                self.set_status_message(format!("Could not open terminal. ({error})"), true, cx)
+            }
+        }
     }
 
     /// Show or hide the sidebar (status-bar icon and Ctrl+B share this).
@@ -4577,16 +4641,27 @@ impl Editor {
     /// The 5 px drag handle at the sidebar's right edge (takes no layout
     /// space beyond its own width). Double-click resets to the default.
     fn divider_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rest = crate::theme::to_rgba(self.theme.ui.line_number);
+        // 5px grab area, but only a 1px hairline shows at rest (VS Code
+        // style): the handle is easy to hit without looking thick.
+        let line = crate::theme::to_rgba(self.theme.ui.border);
         let hover = crate::theme::to_rgba(self.theme.ui.hover);
         gpui::div()
             .id("sidebar-divider")
             .flex_none()
             .w(gpui::px(5.0))
             .h_full()
-            .bg(rest)
+            .relative()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .hover(|style| style.bg(hover))
+            .child(
+                gpui::div()
+                    .absolute()
+                    .left(gpui::px(2.0))
+                    .top(gpui::px(0.0))
+                    .w(gpui::px(1.0))
+                    .h_full()
+                    .bg(line),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -4615,16 +4690,26 @@ impl Editor {
     /// combined flex weight is preserved), double-click resets all
     /// columns to equal widths.
     fn group_divider_view(&self, left: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let rest = crate::theme::to_rgba(self.theme.ui.line_number);
+        // Same hairline-in-grab-area treatment as the sidebar divider.
+        let line = crate::theme::to_rgba(self.theme.ui.border);
         let hover = crate::theme::to_rgba(self.theme.ui.hover);
         gpui::div()
             .id(("group-divider", left))
             .flex_none()
             .w(gpui::px(5.0))
             .h_full()
-            .bg(rest)
+            .relative()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .hover(|style| style.bg(hover))
+            .child(
+                gpui::div()
+                    .absolute()
+                    .left(gpui::px(2.0))
+                    .top(gpui::px(0.0))
+                    .w(gpui::px(1.0))
+                    .h_full()
+                    .bg(line),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -5739,7 +5824,7 @@ impl Editor {
             "status-terminal",
             include_bytes!("../../../assets/icons/terminal.svg"),
             |this, _window, cx| {
-                this.set_status_message("Terminal button arrives in M4", false, cx);
+                this.open_terminal(cx);
             },
         ))
     }

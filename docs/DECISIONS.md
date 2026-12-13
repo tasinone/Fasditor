@@ -223,3 +223,17 @@ the PNG through a `.desktop` file later.
   needed to build GPUI on Windows. A failed embed fails the build loudly
   instead of shipping the wrong icon.
 - Recorded in `THIRD_PARTY_LICENSES.md`.
+
+## 0009 — App identifier: `com.tasinone.fasditor`
+
+**Date:** 2026-12-13
+**Status:** Accepted (owner ruling, 2026-12-13)
+
+The identifier in AGENTS.md section 8 changes from `com.fasditor.tasin` to
+`com.tasinone.fasditor` — company segment first, product second. The owner
+currently holds `tasin.is-cool.dev` and may buy `tasinone.com` later; this
+identifier anticipates that domain and stays fixed either way. Nothing in
+code uses it yet — it binds at packaging time (Linux `.desktop` file name,
+macOS bundle id, installer identity). Changing it after a first release
+would make the OS treat Fasditor as a different app, so it is settled now,
+before any packaging exists.

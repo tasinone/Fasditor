@@ -97,7 +97,7 @@ Create folders and files only when needed.
 
 Follow this without re-asking. Ask the owner only when something here conflicts with reality.
 
-**Name:** Fasditor (capital F for display, lowercase `fasditor` for crates and the binary). App identifier: `com.fasditor.tasin`.
+**Name:** Fasditor (capital F for display, lowercase `fasditor` for crates and the binary). App identifier: `com.tasinone.fasditor`.
 
 ### Layout (VS Code style title bar)
 
@@ -272,6 +272,7 @@ Work in order and stop after each milestone for review.
 
 - **M0, prove it:** one window that opens a file, scrolls it smoothly, and lets you type, select and undo. Record all numbers in `docs/PERF.md`. The owner decides whether to continue based on them.
 - **M1, editor core:** rope buffer, selections, undo/redo, clipboard, line endings, indentation, save and open.
+- **M1b, syntax highlighting:** load the real theme JSON (replacing theme_tmp.rs), then tree-sitter with incremental parsing on a background thread and highlights for the visible lines only. Colors come from the theme's `syntax` keys. Start with JSON, JavaScript, Python, HTML, CSS and Markdown behind cargo features, adding one language at a time and recording the size cost. Skip highlighting for files over a size limit.
 - **M2, workspace:** file tree, tabs, open folder, prompt bar, right-click menu, file operations.
 - **M3, look and feel:** title bar with menus, tab arrows and split icon, themes, fonts, status bar, search in the prompt bar, zoom, folding.
 - **M4, more:** split view, terminal button, live server.

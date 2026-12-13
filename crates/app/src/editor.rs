@@ -640,7 +640,18 @@ fn home_dir() -> PathBuf {
 /// `Command` arguments only (never a shell command string).
 #[cfg(windows)]
 fn spawn_terminal(dir: &Path) -> std::io::Result<()> {
-    // The classic Command Prompt, started in the folder itself.
+    // Classic Command Prompt in a NEW window, in the folder itself.
+    // Launching through conhost.exe forces the classic console host even
+    // when Windows Terminal is the default terminal app (a plain cmd.exe
+    // spawn would silently open inside an existing terminal window).
+    if std::process::Command::new("conhost.exe")
+        .arg("cmd.exe")
+        .current_dir(dir)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
     std::process::Command::new("cmd.exe")
         .current_dir(dir)
         .spawn()
@@ -3294,13 +3305,8 @@ impl Editor {
                     .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
             })
             .unwrap_or_else(home_dir);
-        match spawn_terminal(&dir) {
-            Ok(()) => {
-                self.set_status_message(format!("Terminal opened in {}", dir.display()), false, cx)
-            }
-            Err(error) => {
-                self.set_status_message(format!("Could not open terminal. ({error})"), true, cx)
-            }
+        if let Err(error) = spawn_terminal(&dir) {
+            self.set_status_message(format!("Could not open terminal. ({error})"), true, cx);
         }
     }
 

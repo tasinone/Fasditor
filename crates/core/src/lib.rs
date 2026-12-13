@@ -25,7 +25,7 @@ pub use search::{SearchError, SearchOptions, apply_replacements, find_matches};
 pub use selection::Selection;
 pub use settings::Settings;
 pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings, wrap_line_ranges};
-pub use text_buffer::TextBuffer;
+pub use text_buffer::{FoldRange, TextBuffer, fold_ranges};
 pub use theme::{
     Color, SyntaxColor, SyntaxColors, SyntaxKey, Theme, ThemeError, ThemeKind, UiColors,
     parse_theme,

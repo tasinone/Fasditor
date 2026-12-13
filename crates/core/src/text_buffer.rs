@@ -166,9 +166,100 @@ impl std::fmt::Display for TextBuffer {
     }
 }
 
+/// One foldable block: lines `start_line + 1 ..= end_line` are hidden when
+/// folded; the start line itself stays visible (with the toggle arrow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldRange {
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+/// Indentation-based fold ranges for a buffer: a non-blank line starts a
+/// fold when the following lines are blank or more indented, and the fold
+/// hides them up to the last more-indented line. Trailing blank lines stay
+/// visible, as does the first dedented line (usually a closing brace).
+/// Tabs count as 4 columns, spaces as 1, which preserves ordering for both
+/// space- and tab-indented files.
+pub fn fold_ranges(buffer: &TextBuffer) -> Vec<FoldRange> {
+    let indent_of = |index: usize| -> Option<usize> {
+        let text = buffer.line(index);
+        if text.trim().is_empty() {
+            return None;
+        }
+        let mut width = 0usize;
+        for ch in text.chars() {
+            match ch {
+                ' ' => width += 1,
+                '\t' => width += 4,
+                _ => break,
+            }
+        }
+        Some(width)
+    };
+
+    let line_count = buffer.line_count();
+    let indents: Vec<Option<usize>> = (0..line_count).map(indent_of).collect();
+    let mut folds = Vec::new();
+    for start in 0..line_count {
+        let Some(indent) = indents[start] else {
+            continue;
+        };
+        let mut end = start;
+        for (next, next_indent) in indents.iter().enumerate().skip(start + 1) {
+            match next_indent {
+                Some(width) if *width > indent => end = next,
+                Some(_) => break,
+                None => {}
+            }
+        }
+        if end > start {
+            folds.push(FoldRange {
+                start_line: start,
+                end_line: end,
+            });
+        }
+    }
+    folds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folds_of(text: &str) -> Vec<(usize, usize)> {
+        fold_ranges(&TextBuffer::from_string(text.to_string()))
+            .iter()
+            .map(|range| (range.start_line, range.end_line))
+            .collect()
+    }
+
+    #[test]
+    fn folds_nested_indented_blocks() {
+        let text = "fn main() {\n    if x {\n        a();\n        while y {\n            b();\n        }\n    }\n    done();\n}\n";
+        // Outer fold hides through done(); (its closing brace stays visible),
+        // inner folds end before their own closing brace line.
+        assert_eq!(folds_of(text), vec![(0, 7), (1, 5), (3, 4)]);
+    }
+
+    #[test]
+    fn folds_include_inner_blanks_but_not_trailing_blanks() {
+        let text = "a {\n  b\n\n  c\n\n\nd\n";
+        assert_eq!(folds_of(text), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn folds_none_for_flat_or_single_lines() {
+        assert_eq!(folds_of(""), Vec::<(usize, usize)>::new());
+        assert_eq!(folds_of("one\ntwo\nthree\n"), Vec::<(usize, usize)>::new());
+        // A longer line after a same-indent line is not a block.
+        assert_eq!(folds_of("a\nlonger line\n"), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn folds_work_with_tab_indentation() {
+        let text = "\ta\n\t\tb\nc\n";
+        assert_eq!(folds_of(text), vec![(0, 1)]);
+    }
 
     #[test]
     fn empty_file_is_one_empty_line() {

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    Change, DirEntryInfo, EditKind, FileError, History, Indent, Language, LoadedText,
+    Change, DirEntryInfo, EditKind, FileError, FoldRange, History, Indent, Language, LoadedText,
     SearchOptions, Selection, Settings, TextBuffer, Theme, ThemeKind, create_folder,
-    create_new_file, detect_indent, edit, list_dir, movement, normalize_line_endings,
+    create_new_file, detect_indent, edit, fold_ranges, list_dir, movement, normalize_line_endings,
     read_text_file, rename_path, save_text_file, validate_name,
 };
 use gpui::{
@@ -139,6 +139,11 @@ pub struct Document {
     pub scroll_seg: usize,
     /// Horizontal scroll offset in pixels, kept per tab like `scroll_line`.
     pub scroll_x: f32,
+    /// Fold ranges for `folds_revision`, recomputed lazily in render.
+    pub folds: Vec<FoldRange>,
+    /// Start lines currently folded (their bodies are hidden).
+    pub folded: std::collections::HashSet<usize>,
+    folds_revision: Option<u64>,
     /// True while a background save of this tab is running.
     save_in_flight: bool,
     /// Previous syntax tree, handed to the next background parse so it only
@@ -174,6 +179,9 @@ impl Document {
             scroll_line: 0,
             scroll_seg: 0,
             scroll_x: 0.0,
+            folds: Vec::new(),
+            folded: std::collections::HashSet::new(),
+            folds_revision: None,
             save_in_flight: false,
             syntax_tree: None,
             highlight_spans: Arc::new(Vec::new()),
@@ -182,6 +190,53 @@ impl Document {
             parse_in_flight: false,
             pending_tree_edits: Vec::new(),
         }
+    }
+
+    /// Whether `line` is currently hidden inside a folded block.
+    pub fn is_hidden_line(&self, line: usize) -> bool {
+        self.folded.iter().any(|&start| {
+            start < line
+                && self
+                    .folds
+                    .iter()
+                    .any(|fold| fold.start_line == start && line <= fold.end_line)
+        })
+    }
+
+    /// The end line of the fold starting at `start_line`, if that line can fold.
+    pub fn fold_end_at(&self, start_line: usize) -> Option<usize> {
+        self.folds
+            .iter()
+            .find(|fold| fold.start_line == start_line)
+            .map(|fold| fold.end_line)
+    }
+
+    /// First visible line at or after `line` (falling back to the last
+    /// visible line when everything below is folded).
+    pub fn visible_line_forward(&self, line: usize) -> usize {
+        let last = self.buffer.line_count().saturating_sub(1);
+        let mut probe = line.min(last);
+        while probe <= last && self.is_hidden_line(probe) {
+            probe += 1;
+        }
+        if probe <= last {
+            return probe;
+        }
+        let mut probe = last;
+        while probe > 0 && self.is_hidden_line(probe) {
+            probe -= 1;
+        }
+        probe
+    }
+
+    /// Last visible line at or before `line` (line 0 is never hidden, so
+    /// the walk always ends on a visible line).
+    pub fn visible_line_backward(&self, line: usize) -> usize {
+        let mut probe = line.min(self.buffer.line_count().saturating_sub(1));
+        while probe > 0 && self.is_hidden_line(probe) {
+            probe -= 1;
+        }
+        probe
     }
 }
 
@@ -675,6 +730,9 @@ pub struct Editor {
     resume_window_close: bool,
     /// Horizontal scroll offset of the tab strip in pixels.
     tab_scroll_x: f32,
+    /// Whether the pointer is over the line-number gutter (fold chevrons
+    /// only paint then).
+    pub gutter_hovered: bool,
 }
 
 impl Editor {
@@ -752,6 +810,7 @@ impl Editor {
             close_window_pending: false,
             resume_window_close: false,
             tab_scroll_x: 0.0,
+            gutter_hovered: false,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -2005,14 +2064,22 @@ impl Editor {
         )
     }
 
-    /// The scroll position clamped into the buffer: (line, segment).
+    /// The scroll position clamped into the buffer: (line, segment), with
+    /// the line snapped forward out of any folded block.
     fn clamped_scroll(&self, document: &Document) -> (usize, usize) {
         let last = document.buffer.line_count().saturating_sub(1);
-        let line = document.scroll_line.min(last);
-        let seg = document
-            .scroll_seg
-            .min(self.line_segments(document, line).len().saturating_sub(1));
-        (line, seg)
+        let snapped = document.visible_line_forward(document.scroll_line.min(last));
+        let forward = snapped == document.scroll_line.min(last);
+        let seg = if forward {
+            document.scroll_seg.min(
+                self.line_segments(document, snapped)
+                    .len()
+                    .saturating_sub(1),
+            )
+        } else {
+            0
+        };
+        (snapped, seg)
     }
 
     /// Move a (line, segment) position by `delta` visual rows, clamped to
@@ -2026,12 +2093,14 @@ impl Editor {
     ) -> (usize, usize) {
         let last = document.buffer.line_count().saturating_sub(1);
         let (mut line, mut seg) = (line.min(last), seg);
+        // Stepping treats folded lines as nonexistent: crossing between
+        // visible lines jumps over hidden blocks in the same step.
         let mut remaining = delta;
         while remaining > 0 {
             if seg + 1 < self.line_segments(document, line).len() {
                 seg += 1;
             } else if line < last {
-                line += 1;
+                line = document.visible_line_forward(line + 1);
                 seg = 0;
             } else {
                 break;
@@ -2042,7 +2111,7 @@ impl Editor {
             if seg > 0 {
                 seg -= 1;
             } else if line > 0 {
-                line -= 1;
+                line = document.visible_line_backward(line - 1);
                 seg = self.line_segments(document, line).len().saturating_sub(1);
             } else {
                 break;
@@ -2068,7 +2137,9 @@ impl Editor {
         }
         let mut rows = (self.line_segments(document, from.0).len() - from.1) as isize;
         for line in from.0 + 1..to.0 {
-            rows += self.line_segments(document, line).len() as isize;
+            if !document.is_hidden_line(line) {
+                rows += self.line_segments(document, line).len() as isize;
+            }
         }
         rows + to.1 as isize
     }
@@ -2078,18 +2149,23 @@ impl Editor {
     /// `max_chars` is precomputed by the caller.
     fn scroll_visual_by(document: &mut Document, max_chars: usize, delta: isize) {
         let last = document.buffer.line_count().saturating_sub(1);
-        let mut line = document.scroll_line.min(last);
-        let mut seg = document.scroll_seg.min(
-            segments_of(document, line, true, max_chars)
-                .len()
-                .saturating_sub(1),
-        );
+        let mut line = document.visible_line_forward(document.scroll_line.min(last));
+        let seg_reset = line != document.scroll_line.min(last);
+        let mut seg = if seg_reset {
+            0
+        } else {
+            document.scroll_seg.min(
+                segments_of(document, line, true, max_chars)
+                    .len()
+                    .saturating_sub(1),
+            )
+        };
         let mut remaining = delta;
         while remaining > 0 {
             if seg + 1 < segments_of(document, line, true, max_chars).len() {
                 seg += 1;
             } else if line < last {
-                line += 1;
+                line = document.visible_line_forward(line + 1);
                 seg = 0;
             } else {
                 break;
@@ -2100,7 +2176,7 @@ impl Editor {
             if seg > 0 {
                 seg -= 1;
             } else if line > 0 {
-                line -= 1;
+                line = document.visible_line_backward(line - 1);
                 seg = segments_of(document, line, true, max_chars)
                     .len()
                     .saturating_sub(1);
@@ -2209,7 +2285,17 @@ impl Editor {
     /// Width of the line-number gutter for the current line count.
     pub fn gutter_width(&self, line_count: usize) -> f32 {
         let digits = line_count.to_string().len().max(2);
-        digits as f32 * self.advance() + TEXT_PADDING * 2.0
+        // Reserve room for fold chevrons whenever the document has folds,
+        // so numbers never collide with the arrow on hover.
+        let chevron_space = if self
+            .document()
+            .is_some_and(|document| !document.folds.is_empty())
+        {
+            16.0
+        } else {
+            0.0
+        };
+        digits as f32 * self.advance() + TEXT_PADDING * 2.0 + chevron_space
     }
 
     pub fn document(&self) -> Option<&Document> {
@@ -2847,6 +2933,79 @@ impl Editor {
         cx.notify();
     }
 
+    /// Recompute the active document's fold ranges after edits (revision
+    /// change), pruning folded starts that no longer exist.
+    fn refresh_folds(&mut self) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let revision = document.history.revision();
+        if document.folds_revision == Some(revision) {
+            return;
+        }
+        document.folds = fold_ranges(&document.buffer);
+        document.folds_revision = Some(revision);
+        let folds = &document.folds;
+        document
+            .folded
+            .retain(|start| folds.iter().any(|fold| fold.start_line == *start));
+    }
+
+    /// Fold or unfold the block starting at `line`. Folding rescues a caret
+    /// inside the block to the end of the start line.
+    fn toggle_fold_at(&mut self, line: usize, cx: &mut Context<Self>) {
+        let caret = self.document().map(|document| document.selection.head());
+        if let Some(document) = self.document_mut() {
+            let Some(end) = document.fold_end_at(line) else {
+                return;
+            };
+            if document.folded.contains(&line) {
+                document.folded.remove(&line);
+            } else {
+                document.folded.insert(line);
+                if let Some(head) = caret {
+                    let caret_line = document.buffer.line_of(head);
+                    if caret_line > line && caret_line <= end {
+                        let target = document.buffer.line_content_bounds(line).end;
+                        document.selection = Selection::caret(target);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// After a logical-line vertical move, walk the head out of any folded
+    /// block it landed in (wrapped moves already skip hidden lines).
+    fn skip_hidden_selection(
+        &self,
+        document: &Document,
+        next: Selection,
+        direction: isize,
+        extend: bool,
+    ) -> Selection {
+        if direction == 0 {
+            return next;
+        }
+        let head = next.head();
+        let line = document.buffer.line_of(head);
+        if !document.is_hidden_line(line) {
+            return next;
+        }
+        let target_line = if direction < 0 {
+            document.visible_line_backward(line)
+        } else {
+            document.visible_line_forward(line)
+        };
+        let bounds = document.buffer.line_content_bounds(target_line);
+        let target = if direction < 0 {
+            bounds.end
+        } else {
+            bounds.start
+        };
+        Selection::new(if extend { next.anchor() } else { target }, target)
+    }
+
     /// Show or hide the sidebar (status-bar icon and Ctrl+B share this).
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
@@ -3318,6 +3477,12 @@ impl Editor {
                 }
             }
         };
+        let direction = match key {
+            "up" | "pageup" => -1,
+            "down" | "pagedown" => 1,
+            _ => 0,
+        };
+        let next = self.skip_hidden_selection(document, next, direction, extend);
         self.move_selection(next, cx);
         self.scroll_caret_into_view();
         true
@@ -3429,8 +3594,16 @@ impl Editor {
             && let Some(document) = self.document_mut()
         {
             let last = document.buffer.line_count().saturating_sub(1);
-            let next = (document.scroll_line as f32 - vertical).clamp(0.0, last as f32) as usize;
-            document.scroll_line = next;
+            let raw = (document.scroll_line as f32 - vertical).clamp(0.0, last as f32) as usize;
+            // Keep the first visible line visible: snap out of folds in the
+            // direction of travel.
+            document.scroll_line = if raw < document.scroll_line {
+                document.visible_line_backward(raw)
+            } else if raw > document.scroll_line {
+                document.visible_line_forward(raw)
+            } else {
+                raw
+            };
         }
         cx.notify();
     }
@@ -3507,6 +3680,50 @@ impl Editor {
         bounds.start + lo..bounds.start + hi
     }
 
+    /// The visible line under a window-space point (for gutter clicks),
+    /// following the same visual-row walk as `point_to_char`.
+    fn visible_line_at(&self, point: gpui::Point<gpui::Pixels>) -> Option<usize> {
+        let document = self.document()?;
+        let (_origin_x, origin_y) = self.editor_origin();
+        let rel_y = (f32::from(point.y) - origin_y).max(0.0);
+        let rel_row = (rel_y / self.line_height()) as usize;
+        if self.settings.word_wrap {
+            let from = self.clamped_scroll(document);
+            Some(
+                self.step_visual(document, from.0, from.1, rel_row as isize)
+                    .0,
+            )
+        } else {
+            let last = document.buffer.line_count().saturating_sub(1);
+            let mut line = document.visible_line_forward(document.scroll_line);
+            for _ in 0..rel_row {
+                if line >= last {
+                    break;
+                }
+                line = document.visible_line_forward(line + 1);
+            }
+            Some(line)
+        }
+    }
+
+    /// Track whether the pointer is over the line-number gutter (fold
+    /// chevrons paint only then). Notifies only on change.
+    fn update_gutter_hover(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let hovered = self.document().is_some_and(|document| {
+            let (origin_x, origin_y) = self.editor_origin();
+            let x = f32::from(position.x);
+            let y = f32::from(position.y);
+            x >= origin_x
+                && x < origin_x + self.gutter_width(document.buffer.line_count())
+                && y >= origin_y
+                && y < origin_y + self.viewport.1
+        });
+        if hovered != self.gutter_hovered {
+            self.gutter_hovered = hovered;
+            cx.notify();
+        }
+    }
+
     /// Mouse press in the editor area: place the caret (click), select a word
     /// (double-click), or select the line (triple-click). Presses on the
     /// sidebar/tab strip never reach here (region guard) and keep their own
@@ -3530,6 +3747,19 @@ impl Editor {
         let rel_y = f32::from(event.position.y) - origin_y;
         // Outside the editor element (prompt bar zone, window edges): ignore.
         if rel_x < 0.0 || rel_y < 0.0 || rel_x > self.viewport.0 || rel_y > self.viewport.1 {
+            return;
+        }
+        // A press on a fold chevron in the gutter toggles the fold instead
+        // of placing the caret.
+        let fold_line = self.document().and_then(|document| {
+            let gutter = self.gutter_width(document.buffer.line_count());
+            (rel_x < gutter && (gutter - 20.0..gutter - 4.0).contains(&rel_x))
+                .then(|| self.visible_line_at(event.position))
+                .flatten()
+                .filter(|line| document.fold_end_at(*line).is_some())
+        });
+        if let Some(line) = fold_line {
+            self.toggle_fold_at(line, cx);
             return;
         }
         let Some(index) = self.point_to_char(event.position) else {
@@ -5590,6 +5820,7 @@ impl Render for Editor {
         let size = window.viewport_size();
         self.viewport = (f32::from(size.width), f32::from(size.height));
         self.maybe_reparse(cx);
+        self.refresh_folds();
         self.refresh_matches();
         if self.refocus_editor {
             self.refocus_editor = false;
@@ -5685,10 +5916,17 @@ impl Render for Editor {
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
                     let x = f32::from(event.position.x);
+                    this.update_gutter_hover(event.position, cx);
                     this.divider_move(x, cx);
                     this.mouse_drag(event.position, cx);
                 }),
             )
+            .on_mouse_exit(cx.listener(|this, _event, _window, cx| {
+                if this.gutter_hovered {
+                    this.gutter_hovered = false;
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {

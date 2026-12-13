@@ -9,8 +9,8 @@
 
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, SharedString, Style, TextAlign, TextRun, Window, fill,
-    point, px, relative, size,
+    InspectorElementId, LayoutId, PathBuilder, Pixels, SharedString, Style, TextAlign, TextRun,
+    Window, fill, point, px, relative, size,
 };
 
 use crate::editor::{
@@ -49,6 +49,9 @@ struct Row {
     selection: Option<SelectionPart>,
     /// Find-match segments on this line: (start col, end col, is current).
     search: Vec<(usize, usize, bool)>,
+    /// Fold chevron for this row when the gutter is hovered: `Some(true)`
+    /// expanded (down), `Some(false)` folded (right), `None` no chevron.
+    fold_arrow: Option<bool>,
 }
 
 impl Element for EditorElement {
@@ -137,6 +140,13 @@ impl Element for EditorElement {
         let advance = self.editor.read(cx).advance();
         let font_family = self.editor.read(cx).font.family.clone();
         font.family = font_family;
+        // When folds exist the gutter reserves a chevron slot to the RIGHT
+        // of the numbers; numbers must end before that slot.
+        let has_folds = self
+            .editor
+            .read(cx)
+            .document()
+            .is_some_and(|document| !document.folds.is_empty());
 
         // Extract this frame's rows as owned data, then drop the borrow on `cx`.
         let (rows, gutter, scroll_x, font_error) = {
@@ -182,6 +192,11 @@ impl Element for EditorElement {
             let mut line = state.scroll_line.min(last_line);
             let mut seg = state.scroll_seg;
             while rows.len() < rows_visible && line <= last_line {
+                if document.is_hidden_line(line) {
+                    line += 1;
+                    seg = 0;
+                    continue;
+                }
                 let content = document.buffer.line_content_bounds(line);
                 let text = document.buffer.slice(content.clone());
                 // Highlight runs for the whole logical line (byte lengths,
@@ -255,6 +270,16 @@ impl Element for EditorElement {
                         }
                     }
 
+                    // Chevrons live on a fold's first row and paint only
+                    // while the gutter is hovered.
+                    let fold_arrow = if seg_idx == 0 && editor.gutter_hovered {
+                        document
+                            .fold_end_at(line)
+                            .map(|_| !document.folded.contains(&line))
+                    } else {
+                        None
+                    };
+
                     rows.push(Row {
                         key: line_key(&seg_text, f32::from(font_size), &seg_runs),
                         number: if seg_idx == 0 {
@@ -268,6 +293,7 @@ impl Element for EditorElement {
                         caret_col,
                         selection: selection_part,
                         search,
+                        fold_arrow,
                     });
                     seg_start_char = seg_end_char;
                 }
@@ -442,6 +468,16 @@ impl Element for EditorElement {
             |window| {
                 for (row_index, row) in rows.iter().enumerate() {
                     let top = bounds.top() + px(row_index as f32 * line_height);
+                    if let Some(expanded) = row.fold_arrow {
+                        paint_chevron(
+                            window,
+                            bounds.left() + gutter - px(17.0),
+                            top,
+                            line_height,
+                            expanded,
+                            line_number,
+                        );
+                    }
                     let number_runs = [TextRun {
                         len: row.number.len(),
                         font: font.clone(),
@@ -460,8 +496,10 @@ impl Element for EditorElement {
                         &number_runs,
                         None,
                     );
-                    let number_x =
-                        bounds.left() + gutter - px(TEXT_PADDING) - shaped_number.width();
+                    let number_right = bounds.left() + gutter
+                        - px(TEXT_PADDING)
+                        - if has_folds { px(16.0) } else { px(0.0) };
+                    let number_x = number_right - shaped_number.width();
                     shaped_number
                         .paint(
                             point(number_x, top),
@@ -506,6 +544,32 @@ impl Element for EditorElement {
                 )
                 .ok();
         }
+    }
+}
+
+/// Paint one fold chevron (down = expanded, right = folded) in a 10 px box
+/// right of the line number, vertically centered in the row.
+fn paint_chevron(
+    window: &mut Window,
+    x: Pixels,
+    top: Pixels,
+    line_height: f32,
+    expanded: bool,
+    color: gpui::Rgba,
+) {
+    let cy = top + px(line_height / 2.0);
+    let mut path = PathBuilder::stroke(px(1.5));
+    if expanded {
+        path.move_to(point(x, cy - px(3.0)));
+        path.line_to(point(x + px(5.0), cy + px(3.0)));
+        path.line_to(point(x + px(10.0), cy - px(3.0)));
+    } else {
+        path.move_to(point(x + px(2.0), cy - px(5.0)));
+        path.line_to(point(x + px(8.0), cy));
+        path.line_to(point(x + px(2.0), cy + px(5.0)));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
     }
 }
 

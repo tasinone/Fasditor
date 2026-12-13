@@ -338,6 +338,21 @@ carry the pid so simultaneous saves cannot corrupt each other.
 - Preferences (`settings.json`) and session (`session.json`) stay
   separate files, so neither write can clobber the other's data.
 
+## 0013 — Remaining grammars added; markdown block-level only
+
+**Date:** 2026-12-14
+**Status:** Accepted (roadmap item 2, 2026-12-14)
+
+TypeScript/TSX, Python, XML, PHP, JSON and Markdown grammars join
+HTML/CSS/JavaScript, each behind a `lang-*` cargo feature and enabled
+by default. Highlighting uses each grammar's bundled query plus small
+Athas-matching overrides (written from Athas's `.scm` files);
+tree-sitter-xml ships no query constant, so a compact query follows
+its node names. Markdown highlights at block level only (headings,
+fences, links) — inline emphasis/code spans need the inline grammar's
+injection pass and stay plain for now. SQL remains blocked: no release
+compatible with the pinned tree-sitter 0.23 runtime exists yet.
+
 ### Consequences
 
 - New transitive dependencies: `ascii`, `chunked_transfer`, `httpdate`,

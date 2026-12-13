@@ -265,6 +265,20 @@ struct TreeNode {
     children: Option<Vec<TreeNode>>,
 }
 
+fn find_node<'a>(nodes: &'a [TreeNode], path: &Path) -> Option<&'a TreeNode> {
+    for node in nodes {
+        if node.path == path {
+            return Some(node);
+        }
+        if let Some(children) = &node.children
+            && let Some(found) = find_node(children, path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn find_node_mut<'a>(nodes: &'a mut [TreeNode], path: &Path) -> Option<&'a mut TreeNode> {
     for node in nodes {
         if node.path == path {
@@ -884,6 +898,11 @@ pub struct Editor {
     /// A save-completed close finished without a Window at hand; the next
     /// render continues the window-close sequence.
     resume_window_close: bool,
+    /// Close All Files was requested; modified tabs are being confirmed
+    /// one by one before the rest finish closing.
+    close_all_pending: bool,
+    /// A save-completed close-all step finished without a Window at hand.
+    resume_close_all: bool,
     /// Last gutter-hover state, used only as a repaint trigger: chevrons
     /// paint from the live mouse position, but entering/leaving the gutter
     /// must request a repaint for them to appear or vanish.
@@ -1026,6 +1045,8 @@ impl Editor {
             about_open: false,
             close_window_pending: false,
             resume_window_close: false,
+            close_all_pending: false,
+            resume_close_all: false,
             gutter_hover: false,
             group_drag: None,
         };
@@ -3064,6 +3085,15 @@ impl Editor {
         let Some(tab_id) = self.active_tab_id() else {
             return;
         };
+        // Untitled tabs have nowhere to write yet: Ctrl+S opens Save As.
+        if self
+            .tab_document(tab_id)
+            .and_then(|d| d.path.clone())
+            .is_none()
+        {
+            self.save_as_tab(tab_id, cx);
+            return;
+        }
         self.start_save(tab_id, cx);
     }
 
@@ -3135,6 +3165,18 @@ impl Editor {
                 if let Some(server) = &self.live_server {
                     server.bump();
                 }
+                // A Save As may have created this file inside the project:
+                // reload its folder level when the tree doesn't show it yet.
+                if let Some(path) = self.tab_document(tab_id).and_then(|d| d.path.clone())
+                    && self
+                        .project_root
+                        .as_deref()
+                        .is_some_and(|root| path.starts_with(root))
+                    && find_node(&self.tree_roots, &path).is_none()
+                    && let Some(parent) = path.parent().map(|parent| parent.to_path_buf())
+                {
+                    self.load_tree_level(Some(parent), cx);
+                }
                 let completes_close = self
                     .pending_close
                     .as_ref()
@@ -3146,6 +3188,9 @@ impl Editor {
                     self.refocus_editor = true;
                     if self.close_window_pending {
                         self.resume_window_close = true;
+                    }
+                    if self.close_all_pending {
+                        self.resume_close_all = true;
                     }
                 } else if let Some(title) = self.tab_document(tab_id).map(|d| d.title.clone()) {
                     self.set_status_message(format!("Saved {title}"), false, cx);
@@ -3296,9 +3341,7 @@ impl Editor {
                 }
             }
             RevertFile => self.set_status_message("Revert File arrives in a later step", false, cx),
-            CloseAllFiles => {
-                self.set_status_message("Close All Files arrives in a later step", false, cx)
-            }
+            CloseAllFiles => self.close_all_files(window, cx),
             Undo => {
                 self.undo(cx);
                 self.scroll_caret_into_view();
@@ -3440,12 +3483,31 @@ impl Editor {
             .map(|tab| tab.id)
             .collect();
         let mut skipped = 0;
+        let mut untitled_modified: Vec<u64> = Vec::new();
         for id in ids {
-            if !self.start_save(id, cx) {
-                skipped += 1;
+            match self.tab_document(id) {
+                // Untitled tabs are asked for a path one by one below.
+                Some(document) if document.path.is_none() && document.history.is_modified() => {
+                    untitled_modified.push(id);
+                }
+                Some(document) if document.path.is_none() => {}
+                _ => {
+                    if !self.start_save(id, cx) {
+                        skipped += 1;
+                    }
+                }
             }
         }
-        if skipped > 0 {
+        if let Some(first) = untitled_modified.first().copied() {
+            self.save_as_tab(first, cx);
+            if untitled_modified.len() > 1 {
+                self.set_status_message(
+                    "More untitled tabs to save — press Ctrl+S for the next one",
+                    false,
+                    cx,
+                );
+            }
+        } else if skipped > 0 {
             self.set_status_message(
                 "Some tabs have no file yet — use Save As for those",
                 false,
@@ -3700,6 +3762,10 @@ impl Editor {
             self.continue_window_close(window, cx);
             return;
         }
+        if self.close_all_pending {
+            self.continue_close_all(window, cx);
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -3709,8 +3775,62 @@ impl Editor {
         // Cancelling aborts any whole-window close in progress.
         self.close_window_pending = false;
         self.resume_window_close = false;
+        self.close_all_pending = false;
+        self.resume_close_all = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// Close every tab in every group. Clean tabs close immediately;
+    /// modified ones are confirmed one by one through the same modal
+    /// flow as a window close, and cancelling stops the rest.
+    fn close_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut clean_ids = Vec::new();
+        let mut any_modified = false;
+        for tab in self.groups.iter().flat_map(|group| group.tabs.iter()) {
+            match &tab.state {
+                TabState::Ready(document) if document.history.is_modified() => any_modified = true,
+                _ => clean_ids.push(tab.id),
+            }
+        }
+        for tab_id in clean_ids {
+            self.remove_tab_by_id(tab_id);
+        }
+        if any_modified {
+            self.close_all_pending = true;
+            self.continue_close_all(window, cx);
+        } else {
+            self.save_session_now();
+            cx.notify();
+        }
+    }
+
+    /// Confirm the next remaining modified tab for Close All Files, or
+    /// finish the sequence when none are left.
+    fn continue_close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self
+            .groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .find_map(|tab| match &tab.state {
+                TabState::Ready(document) if document.history.is_modified() => Some(tab.id),
+                _ => None,
+            });
+        match next {
+            Some(tab_id) => {
+                self.pending_close = Some(PendingClose {
+                    tab_id,
+                    error: None,
+                });
+                window.focus(&self.modal_handle, cx);
+                cx.notify();
+            }
+            None => {
+                self.close_all_pending = false;
+                self.save_session_now();
+                cx.notify();
+            }
+        }
     }
 
     /// Start a background syntax parse for one group's active tab when its
@@ -4790,6 +4910,7 @@ impl Editor {
             .flex_none()
             .w(gpui::px(self.sidebar_width))
             .h_full()
+            .overflow_hidden()
             .bg(panel)
             .child(
                 gpui::div()
@@ -4930,6 +5051,8 @@ impl Editor {
                 .flex()
                 .items_center()
                 .flex_none()
+                .w_full()
+                .overflow_hidden()
                 .h(gpui::px(24.0))
                 .pl(gpui::px(6.0 + depth as f32 * 14.0))
                 .pr_2()
@@ -4961,7 +5084,16 @@ impl Editor {
                         .text_color(muted)
                         .child(gpui::SharedString::from(arrow)),
                 )
-                .child(gpui::SharedString::from(node.name.clone()));
+                // The name gets the row's remaining width and clips at
+                // the edge instead of painting over the editor: GPUI
+                // text does not shrink to fit its parent by itself.
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w(gpui::px(0.0))
+                        .truncate()
+                        .child(gpui::SharedString::from(node.name.clone())),
+                );
             list = list.child(row);
         }
         sidebar.child(list)
@@ -6739,6 +6871,12 @@ impl Render for Editor {
             self.resume_window_close = false;
             if self.close_window_pending {
                 self.continue_window_close(window, cx);
+            }
+        }
+        if self.resume_close_all {
+            self.resume_close_all = false;
+            if self.close_all_pending {
+                self.continue_close_all(window, cx);
             }
         }
         if let Some(pending) = &self.pending_close

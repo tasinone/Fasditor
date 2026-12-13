@@ -38,11 +38,29 @@ pub fn line_runs(
         relative
     };
 
+    // Spans arrive sorted by start byte. Binary-search the window that
+    // can intersect this line instead of scanning every span per line:
+    // a large JSON file holds ~3 spans per line in total, and the old
+    // full scan made every frame O(file) — the editor froze on open.
+    // A bounded lookback covers spans that start before the line but
+    // straddle its first byte (nesting depth in practice is a handful).
+    let mut first = spans.partition_point(|span| span.start <= line_start_byte);
+    let floor = first.saturating_sub(16);
+    while first > floor && spans[first - 1].end > line_start_byte {
+        first -= 1;
+    }
+    let last = spans.partition_point(|span| span.start < line_end_byte);
+    // Pathological lines (a minified whole file on one line) would need
+    // shaping hundreds of thousands of runs; leave them plain instead.
+    if last - first > 2048 {
+        return Vec::new();
+    }
+
     let mut runs = Vec::new();
     let mut cursor = 0usize;
-    for span in spans
+    for span in spans[first..last]
         .iter()
-        .filter(|span| span.end > line_start_byte && span.start < line_end_byte)
+        .filter(|span| span.end > line_start_byte)
     {
         let start = floor_boundary(span.start).max(cursor);
         let end = floor_boundary(span.end);
@@ -142,6 +160,20 @@ pub fn is_enabled(language: Language) -> bool {
         Language::Css => true,
         #[cfg(feature = "lang-javascript")]
         Language::JavaScript => true,
+        #[cfg(feature = "lang-typescript")]
+        Language::TypeScript => true,
+        #[cfg(feature = "lang-typescript")]
+        Language::Tsx => true,
+        #[cfg(feature = "lang-python")]
+        Language::Python => true,
+        #[cfg(feature = "lang-xml")]
+        Language::Xml => true,
+        #[cfg(feature = "lang-php")]
+        Language::Php => true,
+        #[cfg(feature = "lang-json")]
+        Language::Json => true,
+        #[cfg(feature = "lang-markdown")]
+        Language::Markdown => true,
         _ => false,
     }
 }
@@ -164,6 +196,34 @@ pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<
     if language == Language::JavaScript {
         return parse_javascript(text, old_tree);
     }
+    #[cfg(feature = "lang-typescript")]
+    if language == Language::TypeScript {
+        return parse_typescript(text, old_tree);
+    }
+    #[cfg(feature = "lang-typescript")]
+    if language == Language::Tsx {
+        return parse_tsx(text, old_tree);
+    }
+    #[cfg(feature = "lang-python")]
+    if language == Language::Python {
+        return parse_python(text, old_tree);
+    }
+    #[cfg(feature = "lang-xml")]
+    if language == Language::Xml {
+        return parse_xml(text, old_tree);
+    }
+    #[cfg(feature = "lang-php")]
+    if language == Language::Php {
+        return parse_php(text, old_tree);
+    }
+    #[cfg(feature = "lang-json")]
+    if language == Language::Json {
+        return parse_json(text, old_tree);
+    }
+    #[cfg(feature = "lang-markdown")]
+    if language == Language::Markdown {
+        return parse_markdown(text, old_tree);
+    }
     let _ = (language, text);
     (old_tree, Vec::new())
 }
@@ -175,7 +235,13 @@ pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<
 #[cfg(any(
     feature = "lang-html",
     feature = "lang-css",
-    feature = "lang-javascript"
+    feature = "lang-javascript",
+    feature = "lang-typescript",
+    feature = "lang-python",
+    feature = "lang-xml",
+    feature = "lang-php",
+    feature = "lang-json",
+    feature = "lang-markdown"
 ))]
 fn key_for_capture(name: &str) -> Option<SyntaxKey> {
     Some(match name {
@@ -222,6 +288,15 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
         "attribute" => SyntaxKey::Attribute,
         // CSS override captures (see parse_css).
         "class" | "id" => SyntaxKey::Type,
+        // Markdown captures (block query; see parse_markdown).
+        "text.title" => SyntaxKey::Heading,
+        "text.literal" => SyntaxKey::String,
+        "text.reference" | "text.uri" | "markup.link" => SyntaxKey::Link,
+        "text.emphasis" => SyntaxKey::Emphasis,
+        "text.strong" => SyntaxKey::Strong,
+        "punctuation.delimiter" | "punctuation.special" | "punctuation.bracket" => {
+            SyntaxKey::Punctuation
+        }
         _ => return None,
     })
 }
@@ -234,7 +309,13 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
 #[cfg(any(
     feature = "lang-html",
     feature = "lang-css",
-    feature = "lang-javascript"
+    feature = "lang-javascript",
+    feature = "lang-typescript",
+    feature = "lang-python",
+    feature = "lang-xml",
+    feature = "lang-php",
+    feature = "lang-json",
+    feature = "lang-markdown"
 ))]
 fn parse_with_query(
     language: &tree_sitter::Language,
@@ -243,6 +324,8 @@ fn parse_with_query(
     text: &str,
     old_tree: Option<Tree>,
 ) -> (Option<Tree>, Vec<Span>) {
+    // Safety valve: never collect more spans than this per parse.
+    const MAX_SPANS: usize = 2_000_000;
     use std::collections::HashSet;
     use tree_sitter::{Parser, Query, QueryCursor};
 
@@ -280,10 +363,20 @@ fn parse_with_query(
                         end: capture.node.end_byte(),
                         key,
                     };
-                    if taken.insert((span.start, span.end)) {
+                    // Empty captures (some grammars emit them) would
+                    // only confuse the painter's run segmentation.
+                    if span.end > span.start && taken.insert((span.start, span.end)) {
                         spans.push(span);
                     }
+                    // Safety valve for pathological files: partial
+                    // highlights beat a background thread that never ends.
+                    if spans.len() >= MAX_SPANS {
+                        break;
+                    }
                 }
+            }
+            if spans.len() >= MAX_SPANS {
+                break;
             }
         }
     }
@@ -359,6 +452,166 @@ fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Sp
     )
 }
 
+/// Athas-style TypeScript override (shared by TS and TSX): colour
+/// destructured/arrow parameters pink, namespace imports as types, enum
+/// members as constants. The JavaScript override covers the rest.
+#[cfg(feature = "lang-typescript")]
+const TS_OVERRIDE: &str = r#"
+    (required_parameter pattern: (rest_pattern (identifier) @variable.parameter))
+    (required_parameter pattern: (array_pattern (identifier) @variable.parameter))
+    (required_parameter
+      pattern: (object_pattern
+        [
+          (pair_pattern value: (identifier) @variable.parameter)
+          (shorthand_property_identifier_pattern) @variable.parameter
+        ]))
+    (arrow_function parameter: (identifier) @variable.parameter)
+    (internal_module name: (identifier) @namespace)
+    (enum_body name: (property_identifier) @constant)
+"#;
+
+#[cfg(feature = "lang-typescript")]
+fn parse_typescript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // The bundled TS query covers only TS-specific nodes; the JavaScript
+    // query underneath supplies the shared syntax (same layering Athas
+    // uses). Patterns the TS grammar rejects drop that source alone.
+    let language = tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT);
+    let mut sources = vec![tree_sitter_typescript::HIGHLIGHTS_QUERY];
+    #[cfg(feature = "lang-javascript")]
+    sources.insert(0, tree_sitter_javascript::HIGHLIGHT_QUERY);
+    sources.push(TS_OVERRIDE);
+    parse_with_query(&language, "TypeScript", &sources, text, old_tree)
+}
+
+#[cfg(feature = "lang-typescript")]
+fn parse_tsx(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    let language = tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TSX);
+    let mut sources = vec![tree_sitter_typescript::HIGHLIGHTS_QUERY];
+    #[cfg(feature = "lang-javascript")]
+    {
+        sources.insert(0, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY);
+        sources.insert(0, tree_sitter_javascript::HIGHLIGHT_QUERY);
+    }
+    sources.push(TS_OVERRIDE);
+    parse_with_query(&language, "TSX", &sources, text, old_tree)
+}
+
+#[cfg(feature = "lang-python")]
+fn parse_python(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // Override matching Athas: statement keywords as keyword.control
+    // (the bundled query leaves some plain), class names as types,
+    // imports as namespaces, parameters pink, self/cls as builtins.
+    const OVERRIDE: &str = r#"
+        [
+          "if" "elif" "else" "for" "while" "break" "continue" "return"
+          "try" "except" "finally" "raise" "with" "import" "from"
+          "yield" "await" "match" "case" "assert"
+        ] @keyword.control
+        [(true) (false)] @constant.builtin.boolean
+        (none) @constant.builtin.null
+        (class_definition name: (identifier) @type)
+        ((type (identifier) @type.builtin)
+         (#match? @type.builtin "^(int|float|complex|str|bytes|bytearray|bool|list|tuple|dict|set|frozenset|object|type)$"))
+        (import_statement name: (dotted_name (identifier) @namespace))
+        (import_from_statement module_name: (dotted_name (identifier) @namespace))
+        (parameters (identifier) @variable.parameter)
+        (lambda_parameters (identifier) @variable.parameter)
+        (default_parameter name: (identifier) @variable.parameter)
+        (typed_parameter (identifier) @variable.parameter)
+        (typed_default_parameter name: (identifier) @variable.parameter)
+        (parameters (list_splat_pattern (identifier) @variable.parameter))
+        (parameters (dictionary_splat_pattern (identifier) @variable.parameter))
+    "#;
+    // Separate source (highest priority): in one source the parameter
+    // patterns claim `self` first, but Athas colours a method's
+    // self/cls as a builtin.
+    const SELF_OVERRIDE: &str = r#"
+        ((identifier) @variable.builtin
+         (#match? @variable.builtin "^(self|cls)$"))
+    "#;
+    let language = tree_sitter::Language::new(tree_sitter_python::LANGUAGE);
+    parse_with_query(
+        &language,
+        "Python",
+        &[
+            tree_sitter_python::HIGHLIGHTS_QUERY,
+            OVERRIDE,
+            SELF_OVERRIDE,
+        ],
+        text,
+        old_tree,
+    )
+}
+
+#[cfg(feature = "lang-xml")]
+fn parse_xml(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // tree-sitter-xml exports no query constant; this compact query
+    // follows its node names (STag/ETag/Attribute/…).
+    const QUERY: &str = r#"
+        "xml" @keyword
+        [ "version" "encoding" "standalone" ] @property
+        (STag (Name) @tag)
+        (ETag (Name) @tag)
+        (EmptyElemTag (Name) @tag)
+        (Attribute (Name) @attribute)
+        (Attribute (AttValue) @string)
+        (Comment) @comment
+        (EntityRef) @constant
+        (CharRef) @constant
+        (doctypedecl "DOCTYPE" @keyword)
+        (doctypedecl (Name) @type)
+        (PI (PITarget) @keyword)
+    "#;
+    let language = tree_sitter::Language::new(tree_sitter_xml::LANGUAGE_XML);
+    parse_with_query(&language, "XML", &[QUERY], text, old_tree)
+}
+
+#[cfg(feature = "lang-php")]
+fn parse_php(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    let language = tree_sitter::Language::new(tree_sitter_php::LANGUAGE_PHP);
+    parse_with_query(
+        &language,
+        "PHP",
+        &[tree_sitter_php::HIGHLIGHTS_QUERY],
+        text,
+        old_tree,
+    )
+}
+
+#[cfg(feature = "lang-json")]
+fn parse_json(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // Athas-style override: booleans/null as constants (the bundled
+    // query captures them as @type.builtin, which paints yellow).
+    const OVERRIDE: &str = r#"
+        [(true) (false)] @constant.builtin.boolean
+        (null) @constant.builtin.null
+    "#;
+    let language = tree_sitter::Language::new(tree_sitter_json::LANGUAGE);
+    parse_with_query(
+        &language,
+        "JSON",
+        &[tree_sitter_json::HIGHLIGHTS_QUERY, OVERRIDE],
+        text,
+        old_tree,
+    )
+}
+
+#[cfg(feature = "lang-markdown")]
+fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    // Block grammar only (same as Athas): headings, code fences and
+    // links colour at block level. Inline emphasis/code spans inside
+    // paragraphs need the inline grammar's injection pass and stay
+    // plain for now.
+    let language = tree_sitter::Language::new(tree_sitter_md::LANGUAGE);
+    parse_with_query(
+        &language,
+        "Markdown",
+        &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
+        text,
+        old_tree,
+    )
+}
+
 #[cfg(all(test, feature = "lang-html"))]
 mod tests {
     use super::*;
@@ -401,6 +654,42 @@ mod tests {
         assert_eq!(
             line_runs(&spans, "xy", 100),
             vec![(1, Some(SyntaxKey::Tag)), (1, None)]
+        );
+    }
+
+    #[test]
+    fn line_runs_find_spans_among_many_and_straddlers() {
+        // 100k spans (3 per line over ~33k lines): the middle line must
+        // still resolve exactly its own spans via the binary search.
+        let mut spans = Vec::new();
+        for i in 0..100_000usize {
+            spans.push(Span {
+                start: i * 10,
+                end: i * 10 + 4,
+                key: SyntaxKey::String,
+            });
+        }
+        let runs = line_runs(&spans, "0123456789", 500_000);
+        assert_eq!(runs, vec![(4, Some(SyntaxKey::String)), (6, None)]);
+
+        // A span starting on a previous line and straddling into this one
+        // (nested inside which a shorter span ended before the line):
+        // the outer span covers the whole line.
+        let spans = [
+            Span {
+                start: 90,
+                end: 200,
+                key: SyntaxKey::String,
+            },
+            Span {
+                start: 95,
+                end: 98,
+                key: SyntaxKey::Property,
+            },
+        ];
+        assert_eq!(
+            line_runs(&spans, "wxyz", 96),
+            vec![(4, Some(SyntaxKey::String))]
         );
     }
 
@@ -713,5 +1002,121 @@ mod js_tests {
         let (tree2, spans) = parse_javascript("const b = 2;", tree);
         assert!(tree2.is_some());
         assert!(spans.iter().any(|span| span.key == SyntaxKey::Number));
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-xml",
+    feature = "lang-php",
+    feature = "lang-json",
+    feature = "lang-markdown"
+))]
+mod added_language_tests {
+    use super::*;
+
+    #[cfg(any(
+        feature = "lang-python",
+        feature = "lang-typescript",
+        feature = "lang-xml",
+        feature = "lang-php",
+        feature = "lang-json"
+    ))]
+    fn span_of<'a>(text: &str, spans: &'a [Span], needle: &str, key: SyntaxKey) -> &'a Span {
+        let start = text.find(needle).expect("needle in sample");
+        spans
+            .iter()
+            .find(|span| span.start == start && span.end == start + needle.len() && span.key == key)
+            .unwrap_or_else(|| panic!("no {key:?} span for {needle:?}: {spans:?}"))
+    }
+
+    #[cfg(feature = "lang-python")]
+    #[test]
+    fn python_spans_cover_keywords_types_parameters() {
+        let text = "class Foo:\n    def m(self, x):\n        if x:\n            return True";
+        let (_, spans) = parse_python(text, None);
+        span_of(text, &spans, "class", SyntaxKey::Keyword);
+        span_of(text, &spans, "Foo", SyntaxKey::Type);
+        span_of(text, &spans, "self", SyntaxKey::Tag);
+        span_of(text, &spans, "if", SyntaxKey::Keyword);
+        span_of(text, &spans, "return", SyntaxKey::Keyword);
+        span_of(text, &spans, "True", SyntaxKey::Constant);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.key == SyntaxKey::Invalid && &text[span.start..span.end] == "x")
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn typescript_spans_cover_types_and_values() {
+        let text = "const n: number = 42;";
+        let (_, spans) = parse_typescript(text, None);
+        span_of(text, &spans, "const", SyntaxKey::Keyword);
+        span_of(text, &spans, "number", SyntaxKey::Type);
+        span_of(text, &spans, "42", SyntaxKey::Number);
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn tsx_spans_cover_tags() {
+        let text = r#"const el = <div className="x">hi</div>;"#;
+        let (_, spans) = parse_tsx(text, None);
+        span_of(text, &spans, "div", SyntaxKey::Tag);
+    }
+
+    #[cfg(feature = "lang-xml")]
+    #[test]
+    fn xml_spans_cover_tags_attributes_values_comments() {
+        let text = r#"<root a="v">text</root><!-- c -->"#;
+        let (_, spans) = parse_xml(text, None);
+        span_of(text, &spans, "root", SyntaxKey::Tag);
+        span_of(text, &spans, "a", SyntaxKey::Attribute);
+        span_of(text, &spans, "\"v\"", SyntaxKey::String);
+        span_of(text, &spans, "<!-- c -->", SyntaxKey::Comment);
+    }
+
+    #[cfg(feature = "lang-php")]
+    #[test]
+    fn php_spans_cover_strings_and_comments() {
+        let text = "<?php echo \"hi\"; // c";
+        let (_, spans) = parse_php(text, None);
+        span_of(text, &spans, "\"hi\"", SyntaxKey::String);
+        span_of(text, &spans, "// c", SyntaxKey::Comment);
+    }
+
+    #[cfg(feature = "lang-json")]
+    #[test]
+    fn json_spans_cover_keys_constants_numbers() {
+        let text = r#"{"a": true, "b": null, "c": 1.5}"#;
+        let (_, spans) = parse_json(text, None);
+        // Bundled query paints keys as strings (Athas keeps this too).
+        span_of(text, &spans, "\"a\"", SyntaxKey::String);
+        span_of(text, &spans, "true", SyntaxKey::Constant);
+        span_of(text, &spans, "null", SyntaxKey::Constant);
+        span_of(text, &spans, "1.5", SyntaxKey::Number);
+    }
+
+    #[cfg(feature = "lang-markdown")]
+    #[test]
+    fn markdown_block_spans_cover_headings_and_fences() {
+        let text = "# Title\n\n```\ncode\n```";
+        let (_, spans) = parse_markdown(text, None);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.key == SyntaxKey::Heading && span.start < 8),
+            "heading span on the first line: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.key == SyntaxKey::String
+                    && text[span.start..span.end].contains("code")),
+            "fenced code span: {spans:?}"
+        );
     }
 }

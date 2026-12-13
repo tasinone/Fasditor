@@ -27,12 +27,34 @@ tree-sitter = "0.23"
 tree-sitter-html = { version = "0.23", optional = true }
 tree-sitter-css = { version = "0.23", optional = true }
 tree-sitter-javascript = { version = "0.23", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-python = { version = "0.23", optional = true }
+tree-sitter-xml = { version = "0.7", optional = true }
+tree-sitter-php = { version = "0.23", optional = true }
+tree-sitter-json = { version = "0.24", optional = true }
+tree-sitter-md = { version = "0.3", optional = true }
 
 [features]
-default = ["lang-html", "lang-css", "lang-javascript"]
+default = [
+    "lang-html",
+    "lang-css",
+    "lang-javascript",
+    "lang-typescript",
+    "lang-python",
+    "lang-xml",
+    "lang-php",
+    "lang-json",
+    "lang-markdown",
+]
 lang-html = ["dep:tree-sitter-html"]
 lang-css = ["dep:tree-sitter-css"]
 lang-javascript = ["dep:tree-sitter-javascript"]
+lang-typescript = ["dep:tree-sitter-typescript"]
+lang-python = ["dep:tree-sitter-python"]
+lang-xml = ["dep:tree-sitter-xml"]
+lang-php = ["dep:tree-sitter-php"]
+lang-json = ["dep:tree-sitter-json"]
+lang-markdown = ["dep:tree-sitter-md"]
 
 # Windows exe icon embedding (build-time only): see docs/DECISIONS.md 0008.
 [target.'cfg(windows)'.build-dependencies]

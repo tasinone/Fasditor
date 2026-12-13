@@ -11,6 +11,13 @@ pub enum Language {
     Html,
     Css,
     JavaScript,
+    TypeScript,
+    Tsx,
+    Python,
+    Xml,
+    Php,
+    Json,
+    Markdown,
 }
 
 impl Language {
@@ -27,6 +34,31 @@ impl Language {
             || extension.eq_ignore_ascii_case("cjs")
         {
             Language::JavaScript
+        } else if extension.eq_ignore_ascii_case("ts") {
+            Language::TypeScript
+        } else if extension.eq_ignore_ascii_case("tsx") {
+            Language::Tsx
+        } else if extension.eq_ignore_ascii_case("py")
+            || extension.eq_ignore_ascii_case("pyi")
+            || extension.eq_ignore_ascii_case("pyw")
+        {
+            Language::Python
+        } else if extension.eq_ignore_ascii_case("xml")
+            || extension.eq_ignore_ascii_case("xsl")
+            || extension.eq_ignore_ascii_case("xsd")
+            || extension.eq_ignore_ascii_case("svg")
+        {
+            Language::Xml
+        } else if extension.eq_ignore_ascii_case("php") || extension.eq_ignore_ascii_case("phtml") {
+            Language::Php
+        } else if extension.eq_ignore_ascii_case("json")
+            || extension.eq_ignore_ascii_case("jsonc")
+            || extension.eq_ignore_ascii_case("jsonl")
+        {
+            Language::Json
+        } else if extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        {
+            Language::Markdown
         } else {
             Language::PlainText
         }
@@ -39,6 +71,13 @@ impl Language {
             Language::Html => "HTML",
             Language::Css => "CSS",
             Language::JavaScript => "JavaScript",
+            Language::TypeScript => "TypeScript",
+            Language::Tsx => "TSX",
+            Language::Python => "Python",
+            Language::Xml => "XML",
+            Language::Php => "PHP",
+            Language::Json => "JSON",
+            Language::Markdown => "Markdown",
         }
     }
 }
@@ -69,8 +108,25 @@ mod tests {
     }
 
     #[test]
+    fn detects_added_languages() {
+        for (exts, want) in [
+            (vec!["ts", "TS", ".ts"], Language::TypeScript),
+            (vec!["tsx"], Language::Tsx),
+            (vec!["py", "pyi", "pyw"], Language::Python),
+            (vec!["xml", "xsl", "xsd", "svg"], Language::Xml),
+            (vec!["php", "phtml"], Language::Php),
+            (vec!["json", "jsonc", "jsonl"], Language::Json),
+            (vec!["md", "markdown"], Language::Markdown),
+        ] {
+            for ext in exts {
+                assert_eq!(Language::from_extension(ext), want, "{ext}");
+            }
+        }
+    }
+
+    #[test]
     fn everything_else_is_plain_text() {
-        for ext in ["", "txt", "rs", "json", "md", "unknown"] {
+        for ext in ["", "txt", "rs", "unknown"] {
             assert_eq!(Language::from_extension(ext), Language::PlainText, "{ext}");
         }
     }
@@ -81,5 +137,12 @@ mod tests {
         assert_eq!(Language::Html.display_name(), "HTML");
         assert_eq!(Language::Css.display_name(), "CSS");
         assert_eq!(Language::JavaScript.display_name(), "JavaScript");
+        assert_eq!(Language::TypeScript.display_name(), "TypeScript");
+        assert_eq!(Language::Tsx.display_name(), "TSX");
+        assert_eq!(Language::Python.display_name(), "Python");
+        assert_eq!(Language::Xml.display_name(), "XML");
+        assert_eq!(Language::Php.display_name(), "PHP");
+        assert_eq!(Language::Json.display_name(), "JSON");
+        assert_eq!(Language::Markdown.display_name(), "Markdown");
     }
 }

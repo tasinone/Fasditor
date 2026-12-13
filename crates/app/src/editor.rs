@@ -655,10 +655,63 @@ pub struct EditorState {
     pub scroll_x: f32,
 }
 
-pub struct Editor {
+/// One editor group (column): its own tabs, active tab, strip scroll and
+/// last painted size. There is always at least one group.
+struct Group {
     tabs: Vec<Tab>,
     /// Index into `tabs`; meaningless when `tabs` is empty.
     active: usize,
+    tab_scroll_x: f32,
+    viewport: (f32, f32),
+}
+
+impl Group {
+    fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            tab_scroll_x: 0.0,
+            viewport: (0.0, 0.0),
+        }
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn document(&self) -> Option<&Document> {
+        match self.active_tab().map(|tab| &tab.state) {
+            Some(TabState::Ready(document)) => Some(document),
+            _ => None,
+        }
+    }
+}
+
+/// Plain-text tooltip view (title-bar split icon at the group limit).
+struct TextTooltip {
+    text: gpui::SharedString,
+    bg: gpui::Rgba,
+    fg: gpui::Rgba,
+}
+
+impl Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .id("text-tooltip")
+            .px_2()
+            .py_1()
+            .bg(self.bg)
+            .text_size(gpui::px(12.0))
+            .text_color(self.fg)
+            .child(self.text.clone())
+    }
+}
+
+pub struct Editor {
+    /// Editor groups, left to right (at most 3).
+    groups: Vec<Group>,
+    /// Index into `groups`.
+    active_group: usize,
     next_tab_id: u64,
     pub focus_handle: FocusHandle,
     /// The embedded editor font and its measured monospace advance.
@@ -728,11 +781,6 @@ pub struct Editor {
     /// A save-completed close finished without a Window at hand; the next
     /// render continues the window-close sequence.
     resume_window_close: bool,
-    /// Horizontal scroll offset of the tab strip in pixels.
-    tab_scroll_x: f32,
-    /// Whether the pointer is over the line-number gutter (fold chevrons
-    /// only paint then).
-    pub gutter_hovered: bool,
 }
 
 impl Editor {
@@ -770,8 +818,8 @@ impl Editor {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let mut editor = Self {
-            tabs: Vec::new(),
-            active: 0,
+            groups: vec![Group::new()],
+            active_group: 0,
             next_tab_id: 1,
             focus_handle,
             font,
@@ -809,8 +857,6 @@ impl Editor {
             about_open: false,
             close_window_pending: false,
             resume_window_close: false,
-            tab_scroll_x: 0.0,
-            gutter_hovered: false,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -821,22 +867,26 @@ impl Editor {
     /// Open `path` in a tab, or activate its existing tab when it is already
     /// open (a file lives in only one tab). The new tab becomes active.
     pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.path.as_deref() == Some(path.as_path()))
-        {
-            self.activate_tab(index, cx);
-            return;
+        // A file lives in only one tab, in whichever group has it.
+        for group_index in 0..self.groups.len() {
+            if let Some(index) = self.groups[group_index]
+                .tabs
+                .iter()
+                .position(|tab| tab.path.as_deref() == Some(path.as_path()))
+            {
+                self.activate_tab(group_index, index, cx);
+                return;
+            }
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab {
+        let group = self.group_mut();
+        group.tabs.push(Tab {
             id,
             path: Some(path.clone()),
             state: TabState::Loading,
         });
-        self.active = self.tabs.len() - 1;
+        group.active = group.tabs.len() - 1;
         load_in_background(path, id, cx);
         cx.notify();
     }
@@ -846,12 +896,13 @@ impl Editor {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let title = self.untitled_title();
-        self.tabs.push(Tab {
+        let group = self.group_mut();
+        group.tabs.push(Tab {
             id,
             path: None,
             state: TabState::Ready(Box::new(Document::blank(title))),
         });
-        self.active = self.tabs.len() - 1;
+        group.active = group.tabs.len() - 1;
         self.title_cache = None;
         self.scroll_caret_into_view();
         cx.notify();
@@ -859,8 +910,9 @@ impl Editor {
 
     fn untitled_title(&self) -> String {
         let taken: Vec<&str> = self
-            .tabs
+            .groups
             .iter()
+            .flat_map(|group| group.tabs.iter())
             .filter_map(|tab| match &tab.state {
                 TabState::Ready(document) => Some(document.title.as_str()),
                 _ => None,
@@ -876,11 +928,19 @@ impl Editor {
         }
     }
 
-    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() || index == self.active {
+    fn activate_tab(&mut self, group_index: usize, index: usize, cx: &mut Context<Self>) {
+        let Some(group) = self.groups.get_mut(group_index) else {
+            return;
+        };
+        if index >= group.tabs.len() {
             return;
         }
-        self.active = index;
+        let changed = self.active_group != group_index || group.active != index;
+        group.active = index;
+        self.switch_group(group_index);
+        if !changed {
+            return;
+        }
         self.title_cache = None;
         self.scroll_caret_into_view();
         cx.notify();
@@ -888,8 +948,18 @@ impl Editor {
 
     /// Ask to close a tab. A modified tab opens the confirmation modal
     /// instead — user data is never silently discarded.
-    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(index) else {
+    fn close_tab(
+        &mut self,
+        group_index: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .groups
+            .get(group_index)
+            .and_then(|group| group.tabs.get(index))
+        else {
             return;
         };
         let (tab_id, modified) = match &tab.state {
@@ -905,55 +975,117 @@ impl Editor {
             cx.notify();
             return;
         }
-        self.remove_tab(index);
+        self.remove_tab(group_index, index);
         cx.notify();
     }
 
     /// Remove a tab unconditionally (the modified check lives in `close_tab`
-    /// and in the modal's Don't Save path).
-    fn remove_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() {
+    /// and in the modal's Don't Save path). A group emptied this way is
+    /// removed too, unless it is the only group left.
+    fn remove_tab(&mut self, group_index: usize, index: usize) {
+        let Some(group) = self.groups.get_mut(group_index) else {
+            return;
+        };
+        if index >= group.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
-        if self.tabs.is_empty() {
-            self.active = 0;
-        } else if index < self.active {
-            self.active -= 1;
-        } else if index == self.active {
-            self.active = self.active.min(self.tabs.len() - 1);
+        group.tabs.remove(index);
+        if group.tabs.is_empty() {
+            group.active = 0;
+        } else if index < group.active {
+            group.active -= 1;
+        } else if index == group.active {
+            group.active = group.active.min(group.tabs.len() - 1);
         }
+        let emptied = group.tabs.is_empty();
+        if emptied && self.groups.len() > 1 {
+            self.groups.remove(group_index);
+            if group_index < self.active_group {
+                self.active_group -= 1;
+            } else if group_index == self.active_group {
+                self.active_group = group_index.min(self.groups.len() - 1);
+            }
+        }
+        self.viewport = self.groups[self.active_group].viewport;
         self.title_cache = None;
         self.scroll_caret_into_view();
     }
 
     fn remove_tab_by_id(&mut self, tab_id: u64) {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
-            self.remove_tab(index);
+        for group_index in 0..self.groups.len() {
+            if let Some(index) = self.groups[group_index]
+                .tabs
+                .iter()
+                .position(|tab| tab.id == tab_id)
+            {
+                self.remove_tab(group_index, index);
+                return;
+            }
         }
     }
 
     fn tab_document(&self, tab_id: u64) -> Option<&Document> {
-        self.tabs.iter().find_map(|tab| match &tab.state {
-            TabState::Ready(document) if tab.id == tab_id => Some(&**document),
-            _ => None,
-        })
+        self.groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .find_map(|tab| match &tab.state {
+                TabState::Ready(document) if tab.id == tab_id => Some(&**document),
+                _ => None,
+            })
     }
 
     fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) {
-        if self.tabs.len() < 2 {
+        let group_index = self.active_group;
+        let group = &self.groups[group_index];
+        if group.tabs.len() < 2 {
             return;
         }
-        let len = self.tabs.len() as isize;
-        let next = (self.active as isize + step).rem_euclid(len) as usize;
-        self.activate_tab(next, cx);
+        let len = group.tabs.len() as isize;
+        let next = (group.active as isize + step).rem_euclid(len) as usize;
+        self.activate_tab(group_index, next, cx);
+    }
+
+    /// Split Right: a new group right of the active one (at most 3). With
+    /// two or more tabs in the source group its active tab moves over
+    /// (keeping undo history and unsaved state); otherwise the new group
+    /// starts empty. The new group takes focus.
+    fn split_right(&mut self, cx: &mut Context<Self>) {
+        if self.groups.len() >= 3 {
+            self.set_status_message("Maximum 3 columns", false, cx);
+            return;
+        }
+        let source = self.active_group;
+        let mut new_group = Group::new();
+        if self.groups[source].tabs.len() >= 2 {
+            let index = self.groups[source].active;
+            let tab = self.groups[source].tabs.remove(index);
+            let source_group = &mut self.groups[source];
+            source_group.active = source_group.active.min(source_group.tabs.len() - 1);
+            new_group.tabs.push(tab);
+        }
+        self.groups.insert(source + 1, new_group);
+        self.switch_group(source + 1);
+        self.title_cache = None;
+        cx.notify();
+    }
+
+    /// Ctrl+1/2/3: focus the nth group when it exists.
+    fn focus_group_number(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.groups.len() {
+            self.switch_group(index);
+            self.scroll_caret_into_view();
+            cx.notify();
+        }
     }
 
     fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut Document> {
-        self.tabs.iter_mut().find_map(|tab| match &mut tab.state {
-            TabState::Ready(document) if tab.id == id => Some(&mut **document),
-            _ => None,
-        })
+        self.groups
+            .iter_mut()
+            .flat_map(|group| group.tabs.iter_mut())
+            .find_map(|tab| match &mut tab.state {
+                TabState::Ready(document) if tab.id == id => Some(&mut **document),
+                _ => None,
+            })
     }
 
     /// Set the project folder and load its top level in the background.
@@ -1179,8 +1311,9 @@ impl Editor {
                 // path). The confirmation modal already warned when a
                 // closing tab had unsaved changes.
                 let ids: Vec<u64> = self
-                    .tabs
+                    .groups
                     .iter()
+                    .flat_map(|group| group.tabs.iter())
                     .filter(|tab| {
                         tab.path
                             .as_deref()
@@ -1587,7 +1720,11 @@ impl Editor {
         let remap = |path: &Path| -> Option<PathBuf> {
             path.strip_prefix(old).ok().map(|rest| new_path.join(rest))
         };
-        for tab in &mut self.tabs {
+        for tab in self
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.tabs.iter_mut())
+        {
             if let Some(path) = &tab.path
                 && let Some(new_tab_path) = remap(path)
             {
@@ -1677,9 +1814,9 @@ impl Editor {
         if prompt.kind == PromptKind::Input {
             return;
         }
-        let (tab_id, revision, text, head) = match (self.tabs.get(self.active), self.document()) {
-            (Some(tab), Some(document)) => (
-                tab.id,
+        let (tab_id, revision, text, head) = match (self.active_tab_id(), self.document()) {
+            (Some(tab_id), Some(document)) => (
+                tab_id,
                 document.history.revision(),
                 document.buffer.to_string(),
                 document.selection.head(),
@@ -2045,11 +2182,18 @@ impl Editor {
     /// Characters per visual row when wrapped: the text-area width in px
     /// (viewport minus gutter and padding on both sides) over the advance.
     pub fn wrap_max_chars(&self, line_count: usize) -> usize {
+        self.wrap_max_chars_at(self.active_group, line_count, self.viewport.0)
+    }
+
+    /// Wrap width for one group at an explicit pixel width (the paint pass
+    /// wraps each column at its own width).
+    pub fn wrap_max_chars_at(&self, group_index: usize, line_count: usize, width_px: f32) -> usize {
         let advance = self.advance();
         if advance <= 0.0 {
             return 1;
         }
-        let text_width = self.viewport.0 - self.gutter_width(line_count) - TEXT_PADDING * 2.0;
+        let text_width =
+            width_px - self.gutter_width_for(group_index, line_count) - TEXT_PADDING * 2.0;
         ((text_width / advance).floor() as usize).max(1)
     }
 
@@ -2284,11 +2428,17 @@ impl Editor {
 
     /// Width of the line-number gutter for the current line count.
     pub fn gutter_width(&self, line_count: usize) -> f32 {
+        self.gutter_width_for(self.active_group, line_count)
+    }
+
+    /// Gutter width for one group: that group's document folds decide the
+    /// chevron slot, so numbers never collide with the arrow on hover.
+    pub fn gutter_width_for(&self, group_index: usize, line_count: usize) -> f32 {
         let digits = line_count.to_string().len().max(2);
-        // Reserve room for fold chevrons whenever the document has folds,
-        // so numbers never collide with the arrow on hover.
         let chevron_space = if self
-            .document()
+            .groups
+            .get(group_index)
+            .and_then(|group| group.document())
             .is_some_and(|document| !document.folds.is_empty())
         {
             16.0
@@ -2298,24 +2448,51 @@ impl Editor {
         digits as f32 * self.advance() + TEXT_PADDING * 2.0 + chevron_space
     }
 
-    pub fn document(&self) -> Option<&Document> {
-        match self.tabs.get(self.active).map(|tab| &tab.state) {
-            Some(TabState::Ready(document)) => Some(document),
-            _ => None,
+    /// The active group: every document-level command acts on its active tab.
+    fn group(&self) -> &Group {
+        &self.groups[self.active_group]
+    }
+
+    fn group_mut(&mut self) -> &mut Group {
+        &mut self.groups[self.active_group]
+    }
+
+    /// Index of the active group (the paint pass registers text input only
+    /// for that group's element).
+    pub fn active_group(&self) -> usize {
+        self.active_group
+    }
+
+    /// Focus a group and sync the shared viewport mirror to its last size.
+    fn switch_group(&mut self, group: usize) {
+        if group < self.groups.len() && group != self.active_group {
+            self.active_group = group;
+            self.viewport = self.groups[group].viewport;
+            self.title_cache = None;
         }
+    }
+
+    /// Id of the active tab, if any.
+    fn active_tab_id(&self) -> Option<u64> {
+        self.group().active_tab().map(|tab| tab.id)
+    }
+
+    pub fn document(&self) -> Option<&Document> {
+        self.group().document()
     }
 
     fn document_mut(&mut self) -> Option<&mut Document> {
-        let active = self.active;
-        match self.tabs.get_mut(active).map(|tab| &mut tab.state) {
+        let group = self.group_mut();
+        match group.tabs.get_mut(group.active).map(|tab| &mut tab.state) {
             Some(TabState::Ready(document)) => Some(document),
             _ => None,
         }
     }
 
-    /// What the paint pass should draw. `Ready` carries the document by reference.
-    pub fn state(&self) -> EditorStateView<'_> {
-        let Some(tab) = self.tabs.get(self.active) else {
+    /// What a group's paint pass should draw. `Ready` carries the
+    /// document by reference; each column paints its own document.
+    pub fn state_for(&self, group: usize) -> EditorStateView<'_> {
+        let Some(tab) = self.groups.get(group).and_then(|group| group.active_tab()) else {
             return EditorStateView::Hint;
         };
         match &tab.state {
@@ -2339,7 +2516,12 @@ impl Editor {
         result: Result<LoadedText, LoadError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+        let Some(tab) = self
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.tabs.iter_mut())
+            .find(|tab| tab.id == tab_id)
+        else {
             return; // Tab closed while loading; drop the result.
         };
         tab.state = match result {
@@ -2531,10 +2713,9 @@ impl Editor {
     /// never blocks on disk. Untitled documents have nowhere to save yet
     /// (Save As is a later milestone), so they are left untouched.
     fn save_document(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab_id) = self.active_tab_id() else {
             return;
         };
-        let tab_id = tab.id;
         self.start_save(tab_id, cx);
     }
 
@@ -2650,7 +2831,12 @@ impl Editor {
             document.path = Some(path);
             document.has_bom = false;
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        if let Some(tab) = self
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.tabs.iter_mut())
+            .find(|tab| tab.id == tab_id)
+        {
             tab.path = Some(tab_path);
         }
         self.title_cache = None;
@@ -2718,8 +2904,7 @@ impl Editor {
             CloseFolder => self.close_folder(cx),
             Save => self.save_document(cx),
             SaveAs => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    let tab_id = tab.id;
+                if let Some(tab_id) = self.active_tab_id() {
                     self.save_as_tab(tab_id, cx);
                 }
             }
@@ -2748,9 +2933,10 @@ impl Editor {
                 }
             }
             CloseFile => {
-                if !self.tabs.is_empty() {
-                    let active = self.active;
-                    self.close_tab(active, window, cx);
+                let group_index = self.active_group;
+                if !self.groups[group_index].tabs.is_empty() {
+                    let active = self.groups[group_index].active;
+                    self.close_tab(group_index, active, window, cx);
                 }
             }
             RevertFile => self.set_status_message("Revert File arrives in a later step", false, cx),
@@ -2840,7 +3026,11 @@ impl Editor {
                 crate::settings::save_settings(&self.settings);
                 if self.settings.word_wrap {
                     // Wrapped text never scrolls horizontally.
-                    for tab in &mut self.tabs {
+                    for tab in self
+                        .groups
+                        .iter_mut()
+                        .flat_map(|group| group.tabs.iter_mut())
+                    {
                         if let TabState::Ready(document) = &mut tab.state {
                             document.scroll_x = 0.0;
                         }
@@ -2869,14 +3059,22 @@ impl Editor {
             CycleTabNext => self.cycle_tab(1, cx),
             CycleTabPrevious => self.cycle_tab(-1, cx),
             RenameSelected => self.open_rename(window, cx),
-            SplitRight => self.set_status_message("Split view arrives in M4", false, cx),
+            SplitRight => self.split_right(cx),
+            FocusGroup1 => self.focus_group_number(0, cx),
+            FocusGroup2 => self.focus_group_number(1, cx),
+            FocusGroup3 => self.focus_group_number(2, cx),
         }
     }
 
     /// Save every tab that has a path; untitled tabs are reported, not
     /// prompted one-by-one yet.
     fn save_all(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        let ids: Vec<u64> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .map(|tab| tab.id)
+            .collect();
         let mut skipped = 0;
         for id in ids {
             if !self.start_save(id, cx) {
@@ -3029,9 +3227,9 @@ impl Editor {
         self.open_menu = None;
         self.appearance_open = false;
         match self.first_modified_tab() {
-            Some(index) => {
+            Some((group_index, index)) => {
                 self.close_window_pending = true;
-                self.close_tab(index, window, cx);
+                self.close_tab(group_index, index, window, cx);
                 false
             }
             None => {
@@ -3041,17 +3239,23 @@ impl Editor {
         }
     }
 
-    fn first_modified_tab(&self) -> Option<usize> {
-        self.tabs.iter().position(
-            |tab| matches!(&tab.state, TabState::Ready(document) if document.history.is_modified()),
-        )
+    fn first_modified_tab(&self) -> Option<(usize, usize)> {
+        self.groups.iter().enumerate().find_map(|(group_index, group)| {
+            group
+                .tabs
+                .iter()
+                .position(|tab| {
+                    matches!(&tab.state, TabState::Ready(document) if document.history.is_modified())
+                })
+                .map(|index| (group_index, index))
+        })
     }
 
     /// Continue a window close after one modified tab was resolved:
     /// confirm the next modified tab, or actually close when none remain.
     fn continue_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.first_modified_tab() {
-            Some(index) => self.close_tab(index, window, cx),
+            Some((group_index, index)) => self.close_tab(group_index, index, window, cx),
             None => {
                 self.close_window_pending = false;
                 window.remove_window();
@@ -3096,7 +3300,9 @@ impl Editor {
         }
         let language = document.language;
         let text = document.buffer.to_string();
-        let tab_id = self.tabs[self.active].id;
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
         let Some(document) = self.document_mut() else {
             return;
         };
@@ -3360,7 +3566,13 @@ impl Editor {
     }
 
     /// Re-clamp after a resize so no dead space is left on the left edge.
-    pub fn on_resize(&mut self, width: f32, height: f32) {
+    pub fn on_resize(&mut self, width: f32, height: f32, group_index: usize) {
+        if let Some(group) = self.groups.get_mut(group_index) {
+            group.viewport = (width, height);
+        }
+        if group_index != self.active_group {
+            return;
+        }
         self.viewport = (width, height);
         if let Some(caret_line) = self
             .document()
@@ -3525,13 +3737,16 @@ impl Editor {
                 f32::from(point.y) / self.line_height(),
             ),
         };
+        // Wheel over another column focuses that group first.
+        self.focus_group_at(f32::from(position.x), f32::from(position.y));
         // Over the tab strip the wheel slides the tabs sideways.
-        if !self.tabs.is_empty()
+        if !self.groups[self.active_group].tabs.is_empty()
             && f32::from(position.y) >= TITLE_BAR_HEIGHT
             && f32::from(position.y) < TITLE_BAR_HEIGHT + TAB_STRIP_HEIGHT
             && (!self.sidebar_visible || f32::from(position.x) > self.sidebar_width + 5.0)
         {
-            self.scroll_tabs(-dy * 40.0, cx);
+            let group = self.active_group;
+            self.scroll_tabs(group, -dy * 40.0, cx);
             return;
         }
         // Over the sidebar the wheel scrolls the tree by whole rows
@@ -3612,18 +3827,39 @@ impl Editor {
     /// its divider, below the tab strip. The layout is ours, so the origin
     /// is known exactly without storing paint bounds.
     fn editor_origin(&self) -> (f32, f32) {
-        let x = if self.sidebar_visible {
+        // Columns share the width equally (flex), so group origins step by
+        // the active group's measured width.
+        let sidebar_w = if self.sidebar_visible {
             self.sidebar_width + 5.0
         } else {
             0.0
         };
+        let x = sidebar_w + self.active_group as f32 * self.viewport.0;
         let y = TITLE_BAR_HEIGHT
-            + if self.tabs.is_empty() {
+            + if self.groups[self.active_group].tabs.is_empty() {
                 0.0
             } else {
                 TAB_STRIP_HEIGHT
             };
         (x, y)
+    }
+
+    /// Focus the group under a window-space point (editor columns area
+    /// only), syncing the viewport mirror. Used by mouse press and wheel.
+    fn focus_group_at(&mut self, x: f32, y: f32) {
+        if y < TITLE_BAR_HEIGHT || self.viewport.0 <= 0.0 {
+            return;
+        }
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        if x < sidebar_w {
+            return;
+        }
+        let index = ((x - sidebar_w) / self.viewport.0) as usize;
+        self.switch_group(index.min(self.groups.len() - 1));
     }
 
     /// Char index at a window-space point, clamped into the buffer. Mirrors
@@ -3706,24 +3942,6 @@ impl Editor {
         }
     }
 
-    /// Track whether the pointer is over the line-number gutter (fold
-    /// chevrons paint only then). Notifies only on change.
-    fn update_gutter_hover(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let hovered = self.document().is_some_and(|document| {
-            let (origin_x, origin_y) = self.editor_origin();
-            let x = f32::from(position.x);
-            let y = f32::from(position.y);
-            x >= origin_x
-                && x < origin_x + self.gutter_width(document.buffer.line_count())
-                && y >= origin_y
-                && y < origin_y + self.viewport.1
-        });
-        if hovered != self.gutter_hovered {
-            self.gutter_hovered = hovered;
-            cx.notify();
-        }
-    }
-
     /// Mouse press in the editor area: place the caret (click), select a word
     /// (double-click), or select the line (triple-click). Presses on the
     /// sidebar/tab strip never reach here (region guard) and keep their own
@@ -3742,6 +3960,8 @@ impl Editor {
         if self.prompt.is_some() {
             return;
         }
+        // Pressing another column focuses its group before anything else.
+        self.focus_group_at(f32::from(event.position.x), f32::from(event.position.y));
         let (origin_x, origin_y) = self.editor_origin();
         let rel_x = f32::from(event.position.x) - origin_x;
         let rel_y = f32::from(event.position.y) - origin_y;
@@ -3935,30 +4155,28 @@ impl Editor {
     /// Estimated total tab-strip width (13 px UI text ≈ 7 px/char plus
     /// padding, gap and the close slot). Used only for scroll clamping
     /// and arrow grey-out, never for layout of the tabs themselves.
-    fn tab_strip_total_width(&self) -> f32 {
-        self.tabs
+    fn tab_strip_total_width(&self, group_index: usize) -> f32 {
+        self.groups[group_index]
+            .tabs
             .iter()
             .map(|tab| self.tab_label(tab).0.chars().count() as f32 * 7.0 + 54.0)
             .sum()
     }
 
-    fn tab_strip_visible_width(&self) -> f32 {
-        let sidebar = if self.sidebar_visible {
-            self.sidebar_width + 5.0
-        } else {
-            0.0
-        };
-        (self.viewport.0 - sidebar).max(0.0)
+    fn tab_strip_visible_width(&self, group_index: usize) -> f32 {
+        self.groups[group_index].viewport.0
     }
 
-    fn tab_strip_max_scroll(&self) -> f32 {
-        (self.tab_strip_total_width() - self.tab_strip_visible_width()).max(0.0)
+    fn tab_strip_max_scroll(&self, group_index: usize) -> f32 {
+        (self.tab_strip_total_width(group_index) - self.tab_strip_visible_width(group_index))
+            .max(0.0)
     }
 
-    fn scroll_tabs(&mut self, dx: f32, cx: &mut Context<Self>) {
-        let next = (self.tab_scroll_x + dx).clamp(0.0, self.tab_strip_max_scroll());
-        if next != self.tab_scroll_x {
-            self.tab_scroll_x = next;
+    fn scroll_tabs(&mut self, group_index: usize, dx: f32, cx: &mut Context<Self>) {
+        let next = (self.groups[group_index].tab_scroll_x + dx)
+            .clamp(0.0, self.tab_strip_max_scroll(group_index));
+        if next != self.groups[group_index].tab_scroll_x {
+            self.groups[group_index].tab_scroll_x = next;
             cx.notify();
         }
     }
@@ -3967,7 +4185,7 @@ impl Editor {
     /// surface. Clicking activates. A modified tab shows a • that swaps to
     /// × on hover (VS Code style), so it stays closable by mouse. The row
     /// shifts left by the strip scroll offset (title-bar arrows/wheel).
-    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_strip(&self, group_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
         let border = crate::theme::to_rgba(self.theme.ui.border);
@@ -3975,16 +4193,19 @@ impl Editor {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let accent = crate::theme::to_rgba(self.theme.ui.accent);
 
-        let scroll = self.tab_scroll_x.min(self.tab_strip_max_scroll());
+        let group = &self.groups[group_index];
+        let scroll = group
+            .tab_scroll_x
+            .min(self.tab_strip_max_scroll(group_index));
         let mut row = gpui::div()
             .flex()
             .flex_none()
             .h_full()
             .relative()
             .left(gpui::px(-scroll));
-        for (index, tab) in self.tabs.iter().enumerate() {
+        for (index, tab) in group.tabs.iter().enumerate() {
             let (title, modified) = self.tab_label(tab);
-            let is_active = index == self.active;
+            let is_active = group_index == self.active_group && index == group.active;
             let mut item = gpui::div()
                 .id(("tab", tab.id))
                 .flex()
@@ -3999,7 +4220,7 @@ impl Editor {
                 .text_color(if is_active { text } else { muted })
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.activate_tab(index, cx);
+                    this.activate_tab(group_index, index, cx);
                 }))
                 .child(gpui::SharedString::from(title));
             if modified {
@@ -4025,7 +4246,7 @@ impl Editor {
                         }))
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             cx.stop_propagation();
-                            this.close_tab(index, window, cx);
+                            this.close_tab(group_index, index, window, cx);
                         }))
                         .child(gpui::SharedString::from(if hovered { "×" } else { "•" })),
                 );
@@ -4042,7 +4263,7 @@ impl Editor {
                         .text_color(muted)
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             cx.stop_propagation();
-                            this.close_tab(index, window, cx);
+                            this.close_tab(group_index, index, window, cx);
                         }))
                         .child(gpui::SharedString::from("×")),
                 );
@@ -4050,7 +4271,7 @@ impl Editor {
             row = row.child(item);
         }
         gpui::div()
-            .id("tab-strip")
+            .id(("tab-strip", group_index))
             .flex_none()
             .w_full()
             .h(gpui::px(TAB_STRIP_HEIGHT))
@@ -4699,8 +4920,8 @@ impl Editor {
             bar = bar.child(title);
         }
 
-        let max_scroll = self.tab_strip_max_scroll();
-        let scroll = self.tab_scroll_x.min(max_scroll);
+        let max_scroll = self.tab_strip_max_scroll(self.active_group);
+        let scroll = self.groups[self.active_group].tab_scroll_x.min(max_scroll);
         let tabs_left_color = if scroll > 0.0 { muted } else { dim };
         let tabs_right_color = if scroll < max_scroll { muted } else { dim };
         let maximized = window.is_maximized();
@@ -4724,7 +4945,8 @@ impl Editor {
                 .cursor_pointer()
                 .hover(|style| style.bg(hover_bg))
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.scroll_tabs(-200.0, cx);
+                    let group = this.active_group;
+                    this.scroll_tabs(group, -200.0, cx);
                 }))
                 .child(
                     gpui::svg()
@@ -4745,7 +4967,8 @@ impl Editor {
                 .cursor_pointer()
                 .hover(|style| style.bg(hover_bg))
                 .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.scroll_tabs(200.0, cx);
+                    let group = this.active_group;
+                    this.scroll_tabs(group, 200.0, cx);
                 }))
                 .child(
                     gpui::svg()
@@ -4754,14 +4977,43 @@ impl Editor {
                         .text_color(tabs_right_color),
                 ),
         )
-        .child(self.status_icon_button(
-            cx,
-            "title-split",
-            include_bytes!("../../../assets/icons/split.svg"),
-            |this, _window, cx| {
-                this.set_status_message("Split view arrives in M4", false, cx);
-            },
-        ))
+        .child({
+            // Split Right: disabled (greyed, with tooltip) at 3 groups.
+            let split_enabled = self.groups.len() < 3;
+            let mut split = gpui::div()
+                .id("title-split")
+                .flex()
+                .flex_none()
+                .w(gpui::px(28.0))
+                .h_full()
+                .items_center()
+                .justify_center();
+            if split_enabled {
+                split = split
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hover_bg))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.split_right(cx);
+                    }));
+            } else {
+                let tip_bg = crate::theme::to_rgba(self.theme.ui.panel);
+                let tip_fg = text;
+                split = split.tooltip(move |_window, cx| {
+                    cx.new(|_| TextTooltip {
+                        text: "Maximum 3 columns".into(),
+                        bg: tip_bg,
+                        fg: tip_fg,
+                    })
+                    .into()
+                });
+            }
+            split.child(
+                gpui::svg()
+                    .data(include_bytes!("../../../assets/icons/split.svg"))
+                    .size(gpui::px(14.0))
+                    .text_color(if split_enabled { muted } else { dim }),
+            )
+        })
         .child(
             gpui::div()
                 .id("title-min")
@@ -4856,7 +5108,7 @@ impl Editor {
                 .document()
                 .map(|document| document.path.is_some())
                 .unwrap_or(false),
-            Some(CommandId::CloseFile) => !self.tabs.is_empty(),
+            Some(CommandId::CloseFile) => !self.groups[self.active_group].tabs.is_empty(),
             _ => true,
         }
     }
@@ -5550,17 +5802,21 @@ impl Editor {
         let mut message = format!("\"{name}\" will be moved to the Recycle Bin.");
         // Deleting closes every tab under the path; say so plainly when
         // that would discard unsaved changes.
-        let unsaved_tab_open = self.tabs.iter().any(|tab| match &tab.state {
-            TabState::Ready(document) => {
-                document.history.is_modified()
-                    && tab
-                        .path
-                        .as_deref()
-                        .map(|p| p.starts_with(&pending.path))
-                        .unwrap_or(false)
-            }
-            _ => false,
-        });
+        let unsaved_tab_open = self
+            .groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .any(|tab| match &tab.state {
+                TabState::Ready(document) => {
+                    document.history.is_modified()
+                        && tab
+                            .path
+                            .as_deref()
+                            .map(|p| p.starts_with(&pending.path))
+                            .unwrap_or(false)
+                }
+                _ => false,
+            });
         if unsaved_tab_open {
             message.push_str(" Open tabs under it have unsaved changes that will be lost.");
         }
@@ -5848,36 +6104,6 @@ impl Render for Editor {
         }
 
         let entity = cx.entity();
-        let mut column = gpui::div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .h_full()
-            .min_h(gpui::px(0.0));
-        if !self.tabs.is_empty() {
-            column = column.child(self.tab_strip(cx));
-        }
-        let body = gpui::div().flex_1().size_full().min_h(gpui::px(0.0));
-        column = match self.state() {
-            EditorStateView::Ready(_, _) => column.child(body.child(EditorElement::new(entity))),
-            EditorStateView::Hint => column.child(body.child(self.message_view(
-                "No file open. Ctrl+O opens a file, Ctrl+N a new tab, Ctrl+Shift+O a folder.",
-            ))),
-            EditorStateView::Loading => column.child(body.child(self.message_view("Loading…"))),
-            EditorStateView::Error { path, error } => {
-                let message = match error {
-                    LoadError::NotUtf8 => format!(
-                        "Can't open {}. Only UTF-8 text files are supported.",
-                        path.display()
-                    ),
-                    LoadError::Other(detail) => {
-                        format!("Can't open {}. {}", path.display(), detail)
-                    }
-                };
-                column.child(body.child(self.message_view(&message)))
-            }
-        };
-
         // min_h(0) lets the workspace shrink when the prompt bar appears;
         // without it the full-height editor content pushes the bar below
         // the window.
@@ -5887,7 +6113,46 @@ impl Render for Editor {
                 .child(self.sidebar_view(cx))
                 .child(self.divider_view(cx));
         }
-        workspace = workspace.child(column);
+        // One column per editor group, equal widths, hairline between them.
+        let group_border = crate::theme::to_rgba(self.theme.ui.border);
+        for group_index in 0..self.groups.len() {
+            let mut column = gpui::div()
+                .flex_1()
+                .min_w(gpui::px(0.0))
+                .flex()
+                .flex_col()
+                .h_full()
+                .min_h(gpui::px(0.0));
+            if group_index > 0 {
+                column = column.border_l_1().border_color(group_border);
+            }
+            if !self.groups[group_index].tabs.is_empty() {
+                column = column.child(self.tab_strip(group_index, cx));
+            }
+            let body = gpui::div().flex_1().size_full().min_h(gpui::px(0.0));
+            column = match self.state_for(group_index) {
+                EditorStateView::Ready(_, _) => {
+                    column.child(body.child(EditorElement::new(entity.clone(), group_index)))
+                }
+                EditorStateView::Hint => column.child(body.child(self.message_view(
+                    "No file open. Ctrl+O opens a file, Ctrl+N a new tab, Ctrl+Shift+O a folder.",
+                ))),
+                EditorStateView::Loading => column.child(body.child(self.message_view("Loading…"))),
+                EditorStateView::Error { path, error } => {
+                    let message = match error {
+                        LoadError::NotUtf8 => format!(
+                            "Can't open {}. Only UTF-8 text files are supported.",
+                            path.display()
+                        ),
+                        LoadError::Other(detail) => {
+                            format!("Can't open {}. {}", path.display(), detail)
+                        }
+                    };
+                    column.child(body.child(self.message_view(&message)))
+                }
+            };
+            workspace = workspace.child(column);
+        }
 
         gpui::div()
             .id("editor-root")
@@ -5916,17 +6181,10 @@ impl Render for Editor {
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
                     let x = f32::from(event.position.x);
-                    this.update_gutter_hover(event.position, cx);
                     this.divider_move(x, cx);
                     this.mouse_drag(event.position, cx);
                 }),
             )
-            .on_mouse_exit(cx.listener(|this, _event, _window, cx| {
-                if this.gutter_hovered {
-                    this.gutter_hovered = false;
-                    cx.notify();
-                }
-            }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {

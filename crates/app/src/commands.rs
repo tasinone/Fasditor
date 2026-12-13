@@ -91,6 +91,9 @@ pub enum CommandId {
     CycleTabPrevious,
     RenameSelected,
     SplitRight,
+    FocusGroup1,
+    FocusGroup2,
+    FocusGroup3,
 }
 
 /// A keyboard shortcut: exact key name plus modifier state, matched
@@ -374,6 +377,9 @@ pub static COMMANDS: &[CommandDef] = &[
     ),
     key_only(RenameSelected, "Rename", plain("f2"), "F2"),
     key_only(SplitRight, "Split Right", ctrl("\\"), "Ctrl+\\"),
+    key_only(FocusGroup1, "Focus Group 1", ctrl("1"), "Ctrl+1"),
+    key_only(FocusGroup2, "Focus Group 2", ctrl("2"), "Ctrl+2"),
+    key_only(FocusGroup3, "Focus Group 3", ctrl("3"), "Ctrl+3"),
     // Appearance submenu rows are rendered by the View menu itself;
     // they still dispatch through the registry like everything else.
     cmd(

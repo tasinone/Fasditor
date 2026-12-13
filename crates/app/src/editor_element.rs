@@ -19,11 +19,13 @@ use crate::editor::{
 
 pub struct EditorElement {
     editor: Entity<Editor>,
+    /// Which group (column) this element paints.
+    group: usize,
 }
 
 impl EditorElement {
-    pub fn new(editor: Entity<Editor>) -> Self {
-        Self { editor }
+    pub fn new(editor: Entity<Editor>, group: usize) -> Self {
+        Self { editor, group }
     }
 }
 
@@ -89,8 +91,9 @@ impl Element for EditorElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let group = self.group;
         self.editor.update(cx, |editor, _cx| {
-            editor.on_resize(width, height);
+            editor.on_resize(width, height, group);
         });
     }
 
@@ -104,12 +107,17 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.editor.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.editor.clone()),
-            cx,
-        );
+        // Only the active group's element takes text input; inactive
+        // columns just paint. Clicking one focuses it (group switch in
+        // the root mouse-down), which moves the handler on re-render.
+        if self.editor.read(cx).active_group() == self.group {
+            let focus_handle = self.editor.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.editor.clone()),
+                cx,
+            );
+        }
 
         let theme = self.editor.read(cx).theme.clone();
         let ui = theme.ui;
@@ -140,24 +148,32 @@ impl Element for EditorElement {
         let advance = self.editor.read(cx).advance();
         let font_family = self.editor.read(cx).font.family.clone();
         font.family = font_family;
-        // When folds exist the gutter reserves a chevron slot to the RIGHT
-        // of the numbers; numbers must end before that slot.
-        let has_folds = self
-            .editor
-            .read(cx)
-            .document()
-            .is_some_and(|document| !document.folds.is_empty());
+        let mouse_position = window.mouse_position();
 
         // Extract this frame's rows as owned data, then drop the borrow on `cx`.
-        let (rows, gutter, scroll_x, font_error) = {
+        let (rows, gutter, scroll_x, font_error, has_folds) = {
             let editor = self.editor.read(cx);
             let font_error = editor.font.error.clone();
             let spans = editor.highlight_spans_if_current();
             let (search_matches, search_current) = editor.search_matches_for_paint();
-            let EditorStateView::Ready(state, document) = editor.state() else {
+            let EditorStateView::Ready(state, document) = editor.state_for(self.group) else {
                 return;
             };
             let line_count = document.buffer.line_count();
+            // Per-group gutter width and hover: chevrons paint only while
+            // THIS column's gutter is hovered.
+            let gutter_w = editor.gutter_width_for(self.group, line_count);
+            let gutter_hovered = {
+                let mx = f32::from(mouse_position.x);
+                let my = f32::from(mouse_position.y);
+                mx >= f32::from(bounds.left())
+                    && mx < f32::from(bounds.left()) + gutter_w
+                    && my >= f32::from(bounds.top())
+                    && my < f32::from(bounds.bottom())
+            };
+            // When folds exist the gutter reserves a chevron slot to the
+            // RIGHT of the numbers; numbers must end before that slot.
+            let has_folds = !document.folds.is_empty();
             let last_line = line_count.saturating_sub(1);
             let caret_line = document.buffer.line_of(document.selection.head());
             let caret_empty = document.selection.is_empty();
@@ -184,7 +200,7 @@ impl Element for EditorElement {
             // with wrap off there is exactly one segment per line.
             let wrap = editor.word_wrap();
             let max_chars = if wrap {
-                editor.wrap_max_chars(line_count)
+                editor.wrap_max_chars_at(self.group, line_count, f32::from(bounds.size.width))
             } else {
                 0
             };
@@ -272,7 +288,7 @@ impl Element for EditorElement {
 
                     // Chevrons live on a fold's first row and paint only
                     // while the gutter is hovered.
-                    let fold_arrow = if seg_idx == 0 && editor.gutter_hovered {
+                    let fold_arrow = if seg_idx == 0 && gutter_hovered {
                         document
                             .fold_end_at(line)
                             .map(|_| !document.folded.contains(&line))
@@ -301,12 +317,12 @@ impl Element for EditorElement {
                 seg = 0;
             }
 
-            let gutter = editor.gutter_width(line_count);
             (
                 rows,
-                px(gutter),
+                px(gutter_w),
                 if wrap { 0.0 } else { state.scroll_x },
                 font_error,
+                has_folds,
             )
         };
 

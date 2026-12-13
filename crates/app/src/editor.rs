@@ -33,6 +33,24 @@ pub const FONT_SIZE: f32 = 14.0;
 pub fn line_height_for(font_size: f32) -> f32 {
     (font_size * 1.4).round()
 }
+
+/// Byte ranges of one logical line's visual segments (one whole-line range
+/// when wrap is off). Free function so callers holding `&mut Document` can
+/// scroll by visual rows without borrowing the editor too.
+fn segments_of(
+    document: &Document,
+    line: usize,
+    wrap: bool,
+    max_chars: usize,
+) -> Vec<Range<usize>> {
+    let content = document.buffer.line_content_bounds(line);
+    let text = document.buffer.slice(content);
+    if wrap {
+        fasditor_core::wrap_line_ranges(&text, max_chars)
+    } else {
+        std::iter::once(0..text.len()).collect()
+    }
+}
 /// Caret bar width.
 pub const CARET_WIDTH: f32 = 2.0;
 /// Lines kept visible above and below the caret when scrolling it into view.
@@ -116,6 +134,9 @@ pub struct Document {
     pub marked_utf16: Option<Range<usize>>,
     /// First visible line, kept per tab so switching tabs restores the view.
     pub scroll_line: usize,
+    /// First visible wrapped segment within `scroll_line` (word wrap only;
+    /// ignored when wrap is off).
+    pub scroll_seg: usize,
     /// Horizontal scroll offset in pixels, kept per tab like `scroll_line`.
     pub scroll_x: f32,
     /// True while a background save of this tab is running.
@@ -151,6 +172,7 @@ impl Document {
             language: Language::PlainText,
             marked_utf16: None,
             scroll_line: 0,
+            scroll_seg: 0,
             scroll_x: 0.0,
             save_in_flight: false,
             syntax_tree: None,
@@ -573,6 +595,8 @@ fn prompt_error_of(error: &FileError) -> String {
 /// Immutable copy of what the paint pass needs, taken once per frame.
 pub struct EditorState {
     pub scroll_line: usize,
+    /// First visible wrapped segment within `scroll_line` (word wrap only).
+    pub scroll_seg: usize,
     pub scroll_x: f32,
 }
 
@@ -1954,6 +1978,234 @@ impl Editor {
         line_height_for(self.font_size)
     }
 
+    /// Whether word wrap is on (the persisted setting).
+    pub fn word_wrap(&self) -> bool {
+        self.settings.word_wrap
+    }
+
+    /// Characters per visual row when wrapped: the text-area width in px
+    /// (viewport minus gutter and padding on both sides) over the advance.
+    pub fn wrap_max_chars(&self, line_count: usize) -> usize {
+        let advance = self.advance();
+        if advance <= 0.0 {
+            return 1;
+        }
+        let text_width = self.viewport.0 - self.gutter_width(line_count) - TEXT_PADDING * 2.0;
+        ((text_width / advance).floor() as usize).max(1)
+    }
+
+    /// Byte ranges of one logical line's visual segments (a single whole-line
+    /// range when wrap is off).
+    fn line_segments(&self, document: &Document, line: usize) -> Vec<Range<usize>> {
+        segments_of(
+            document,
+            line,
+            self.settings.word_wrap,
+            self.wrap_max_chars(document.buffer.line_count()),
+        )
+    }
+
+    /// The scroll position clamped into the buffer: (line, segment).
+    fn clamped_scroll(&self, document: &Document) -> (usize, usize) {
+        let last = document.buffer.line_count().saturating_sub(1);
+        let line = document.scroll_line.min(last);
+        let seg = document
+            .scroll_seg
+            .min(self.line_segments(document, line).len().saturating_sub(1));
+        (line, seg)
+    }
+
+    /// Move a (line, segment) position by `delta` visual rows, clamped to
+    /// the document ends.
+    fn step_visual(
+        &self,
+        document: &Document,
+        line: usize,
+        seg: usize,
+        delta: isize,
+    ) -> (usize, usize) {
+        let last = document.buffer.line_count().saturating_sub(1);
+        let (mut line, mut seg) = (line.min(last), seg);
+        let mut remaining = delta;
+        while remaining > 0 {
+            if seg + 1 < self.line_segments(document, line).len() {
+                seg += 1;
+            } else if line < last {
+                line += 1;
+                seg = 0;
+            } else {
+                break;
+            }
+            remaining -= 1;
+        }
+        while remaining < 0 {
+            if seg > 0 {
+                seg -= 1;
+            } else if line > 0 {
+                line -= 1;
+                seg = self.line_segments(document, line).len().saturating_sub(1);
+            } else {
+                break;
+            }
+            remaining += 1;
+        }
+        (line, seg)
+    }
+
+    /// Visual rows from `from` to `to` (negative when `to` is above `from`).
+    /// Walks only the lines between them, which is a screenful in practice.
+    fn visual_rows_between(
+        &self,
+        document: &Document,
+        from: (usize, usize),
+        to: (usize, usize),
+    ) -> isize {
+        if to < from {
+            return -self.visual_rows_between(document, to, from);
+        }
+        if to.0 == from.0 {
+            return to.1 as isize - from.1 as isize;
+        }
+        let mut rows = (self.line_segments(document, from.0).len() - from.1) as isize;
+        for line in from.0 + 1..to.0 {
+            rows += self.line_segments(document, line).len() as isize;
+        }
+        rows + to.1 as isize
+    }
+
+    /// Scroll by `delta` visual rows (word-wrap scrolling). Associated fn
+    /// (no `&self`) so callers can hold `&mut Document` while calling it;
+    /// `max_chars` is precomputed by the caller.
+    fn scroll_visual_by(document: &mut Document, max_chars: usize, delta: isize) {
+        let last = document.buffer.line_count().saturating_sub(1);
+        let mut line = document.scroll_line.min(last);
+        let mut seg = document.scroll_seg.min(
+            segments_of(document, line, true, max_chars)
+                .len()
+                .saturating_sub(1),
+        );
+        let mut remaining = delta;
+        while remaining > 0 {
+            if seg + 1 < segments_of(document, line, true, max_chars).len() {
+                seg += 1;
+            } else if line < last {
+                line += 1;
+                seg = 0;
+            } else {
+                break;
+            }
+            remaining -= 1;
+        }
+        while remaining < 0 {
+            if seg > 0 {
+                seg -= 1;
+            } else if line > 0 {
+                line -= 1;
+                seg = segments_of(document, line, true, max_chars)
+                    .len()
+                    .saturating_sub(1);
+            } else {
+                break;
+            }
+            remaining += 1;
+        }
+        document.scroll_line = line;
+        document.scroll_seg = seg;
+    }
+
+    /// The caret's visual position: (line, segment index, segment byte range
+    /// within the line text, caret column in chars within the segment). A
+    /// caret exactly at a segment end belongs to the next segment.
+    fn caret_visual(&self, document: &Document) -> (usize, usize, Range<usize>, usize) {
+        let head = document.selection.head();
+        let line = document.buffer.line_of(head);
+        let content = document.buffer.line_content_bounds(line);
+        let text = document.buffer.slice(content.clone());
+        let head_byte =
+            document.buffer.byte_of_char(head) - document.buffer.byte_of_char(content.start);
+        let segments = self.line_segments(document, line);
+        let seg_index = segments
+            .iter()
+            .position(|range| head_byte < range.end)
+            .unwrap_or_else(|| segments.len().saturating_sub(1));
+        let range = segments[seg_index].clone();
+        let visual_col = text[range.start..head_byte.min(range.end)].chars().count();
+        (line, seg_index, range, visual_col)
+    }
+
+    /// Char index at a visual column inside a target segment.
+    fn char_at_visual_col(
+        &self,
+        document: &Document,
+        line: usize,
+        seg_range: &Range<usize>,
+        visual_col: usize,
+    ) -> usize {
+        let content = document.buffer.line_content_bounds(line);
+        let text = document.buffer.slice(content.clone());
+        let seg_start_char = text[..seg_range.start].chars().count();
+        let seg_char_len = text[seg_range.clone()].chars().count();
+        content.start + seg_start_char + visual_col.min(seg_char_len)
+    }
+
+    /// Up/down/page movement by visual rows (word wrap on).
+    fn visual_move_selection(
+        &self,
+        document: &Document,
+        selection: Selection,
+        delta: isize,
+        extend: bool,
+    ) -> Selection {
+        let (line, seg, _range, visual_col) = self.caret_visual(document);
+        // Preserve the goal column across short segments/lines, like core's
+        // logical-line movement: once clamped by a short row, the caret must
+        // return to its original column on the next long row.
+        let goal = selection.goal_column().unwrap_or(visual_col);
+        let (target_line, target_seg) = self.step_visual(document, line, seg, delta);
+        let segments = self.line_segments(document, target_line);
+        let range = &segments[target_seg.min(segments.len().saturating_sub(1))];
+        let target = self.char_at_visual_col(document, target_line, range, goal);
+        Selection::raw(
+            if extend { selection.anchor() } else { target },
+            target,
+            Some(goal),
+        )
+    }
+
+    /// Wrapped motion for the keys that move visually; `None` keeps the
+    /// caller's logical-line handling. Home/End deliberately stay logical
+    /// (smart home / line end) even when wrapped, matching unwrapped behavior.
+    fn wrap_motion(
+        &self,
+        document: &Document,
+        key: &str,
+        control: bool,
+        extend: bool,
+        rows: usize,
+    ) -> Option<Selection> {
+        if !self.settings.word_wrap {
+            return None;
+        }
+        let selection = document.selection;
+        Some(match (key, control) {
+            ("up", _) => self.visual_move_selection(document, selection, -1, extend),
+            ("down", _) => self.visual_move_selection(document, selection, 1, extend),
+            ("pageup", _) => self.visual_move_selection(
+                document,
+                selection,
+                -(rows.saturating_sub(1) as isize),
+                extend,
+            ),
+            ("pagedown", _) => self.visual_move_selection(
+                document,
+                selection,
+                rows.saturating_sub(1) as isize,
+                extend,
+            ),
+            _ => return None,
+        })
+    }
+
     /// Width of the line-number gutter for the current line count.
     pub fn gutter_width(&self, line_count: usize) -> f32 {
         let digits = line_count.to_string().len().max(2);
@@ -1986,6 +2238,7 @@ impl Editor {
             TabState::Ready(document) => {
                 let state = EditorState {
                     scroll_line: document.scroll_line,
+                    scroll_seg: document.scroll_seg,
                     scroll_x: document.scroll_x,
                 };
                 EditorStateView::Ready(state, document)
@@ -2496,7 +2749,19 @@ impl Editor {
             OpenThemesFolder => {
                 self.set_status_message("User themes arrive in a later milestone", false, cx)
             }
-            WordWrap => self.set_status_message("Word wrap arrives later in M3", false, cx),
+            WordWrap => {
+                self.settings.word_wrap = !self.settings.word_wrap;
+                crate::settings::save_settings(&self.settings);
+                if self.settings.word_wrap {
+                    // Wrapped text never scrolls horizontally.
+                    for tab in &mut self.tabs {
+                        if let TabState::Ready(document) = &mut tab.state {
+                            document.scroll_x = 0.0;
+                        }
+                    }
+                }
+                cx.notify();
+            }
             ZoomIn => self.set_font_size(self.font_size + 1.0, cx),
             ZoomOut => self.set_font_size(self.font_size - 1.0, cx),
             ZoomReset => self.set_font_size(FONT_SIZE, cx),
@@ -2809,6 +3074,10 @@ impl Editor {
     /// Keep the caret visible with a few lines of vertical margin, and in view
     /// horizontally.
     fn scroll_caret_into_view(&mut self) {
+        if self.settings.word_wrap {
+            self.scroll_caret_into_view_wrapped();
+            return;
+        }
         // Vertical first: keep a few lines of margin around the caret.
         let Some((caret_line, caret_col, longest_chars)) = self.document().map(|document| {
             let caret_line = document.buffer.line_of(document.selection.head());
@@ -2842,9 +3111,45 @@ impl Editor {
         self.reclamp_horizontal(caret_line, caret_col, longest_chars);
     }
 
+    /// Word-wrap counterpart of the vertical half of `scroll_caret_into_view`:
+    /// same margin, measured in visual rows between the scroll position and
+    /// the caret's segment.
+    fn scroll_caret_into_view_wrapped(&mut self) {
+        let Some(document) = self.document() else {
+            return;
+        };
+        let line_count = document.buffer.line_count();
+        let max_chars = self.wrap_max_chars(line_count);
+        let from = self.clamped_scroll(document);
+        let (caret_line, caret_seg, _range, _col) = self.caret_visual(document);
+        let offset = self.visual_rows_between(document, from, (caret_line, caret_seg));
+        let visible = self.viewport_rows() as isize;
+        let margin = SCROLL_MARGIN_LINES.min(self.viewport_rows() / 2) as isize;
+        let adjust = if offset < margin {
+            offset - margin
+        } else if offset + margin >= visible {
+            offset + margin + 1 - visible
+        } else {
+            0
+        };
+        if let Some(document) = self.document_mut() {
+            document.scroll_x = 0.0;
+            if adjust != 0 {
+                Self::scroll_visual_by(document, max_chars, adjust);
+            }
+        }
+    }
+
     /// Clamp the current `scroll_x` and, only if the caret falls outside the text
     /// viewport, move it just far enough with ~3 chars of margin.
     fn reclamp_horizontal(&mut self, caret_line: usize, caret_col: usize, longest_chars: usize) {
+        if self.settings.word_wrap {
+            // Wrapped text never scrolls horizontally.
+            if let Some(document) = self.document_mut() {
+                document.scroll_x = 0.0;
+            }
+            return;
+        }
         let Some((gutter, current_x)) = self.document().map(|document| {
             (
                 self.gutter_width(document.buffer.line_count()),
@@ -2968,43 +3273,49 @@ impl Editor {
         let selection = document.selection;
         let rows = self.viewport_rows();
 
-        let next = match (key, control) {
-            ("left", false) => movement::left(buffer, selection, extend),
-            ("right", false) => movement::right(buffer, selection, extend),
-            ("left", true) => movement::word_left(buffer, selection, extend),
-            ("right", true) => movement::word_right(buffer, selection, extend),
-            ("up", _) => movement::up(buffer, selection, extend),
-            ("down", _) => movement::down(buffer, selection, extend),
-            ("pageup", _) => movement::page_up(buffer, selection, extend, rows.saturating_sub(1)),
-            ("pagedown", _) => {
-                movement::page_down(buffer, selection, extend, rows.saturating_sub(1))
-            }
-            ("home", false) => movement::line_start(buffer, selection, extend),
-            ("end", false) => movement::line_end(buffer, selection, extend),
-            ("home", true) => movement::document_start(buffer, selection, extend),
-            ("end", true) => movement::document_end(buffer, selection, extend),
-            ("a", true) => movement::select_all(buffer, selection, extend),
-            _ => {
-                let mut consumed = true;
-                match (key, control) {
-                    ("backspace", false) => self.delete_unit(false, false, cx),
-                    ("backspace", true) => self.delete_unit(true, false, cx),
-                    ("delete", false) => self.delete_unit(false, true, cx),
-                    ("delete", true) => self.delete_unit(true, true, cx),
-                    ("enter", false) => self.newline(cx),
-                    ("z", true) => self.undo(cx),
-                    ("y", true) => self.redo(cx),
-                    ("s", true) => self.save_document(cx),
-                    ("c", true) => self.copy_selection(cx),
-                    ("x", true) => self.cut_selection(cx),
-                    ("v", true) => self.paste(cx),
-                    ("tab", false) => self.indent_selection(extend, cx),
-                    _ => consumed = false,
+        let next = if let Some(wrapped) = self.wrap_motion(document, key, control, extend, rows) {
+            wrapped
+        } else {
+            match (key, control) {
+                ("left", false) => movement::left(buffer, selection, extend),
+                ("right", false) => movement::right(buffer, selection, extend),
+                ("left", true) => movement::word_left(buffer, selection, extend),
+                ("right", true) => movement::word_right(buffer, selection, extend),
+                ("up", _) => movement::up(buffer, selection, extend),
+                ("down", _) => movement::down(buffer, selection, extend),
+                ("pageup", _) => {
+                    movement::page_up(buffer, selection, extend, rows.saturating_sub(1))
                 }
-                if consumed {
-                    self.scroll_caret_into_view();
+                ("pagedown", _) => {
+                    movement::page_down(buffer, selection, extend, rows.saturating_sub(1))
                 }
-                return consumed;
+                ("home", false) => movement::line_start(buffer, selection, extend),
+                ("end", false) => movement::line_end(buffer, selection, extend),
+                ("home", true) => movement::document_start(buffer, selection, extend),
+                ("end", true) => movement::document_end(buffer, selection, extend),
+                ("a", true) => movement::select_all(buffer, selection, extend),
+                _ => {
+                    let mut consumed = true;
+                    match (key, control) {
+                        ("backspace", false) => self.delete_unit(false, false, cx),
+                        ("backspace", true) => self.delete_unit(true, false, cx),
+                        ("delete", false) => self.delete_unit(false, true, cx),
+                        ("delete", true) => self.delete_unit(true, true, cx),
+                        ("enter", false) => self.newline(cx),
+                        ("z", true) => self.undo(cx),
+                        ("y", true) => self.redo(cx),
+                        ("s", true) => self.save_document(cx),
+                        ("c", true) => self.copy_selection(cx),
+                        ("x", true) => self.cut_selection(cx),
+                        ("v", true) => self.paste(cx),
+                        ("tab", false) => self.indent_selection(extend, cx),
+                        _ => consumed = false,
+                    }
+                    if consumed {
+                        self.scroll_caret_into_view();
+                    }
+                    return consumed;
+                }
             }
         };
         self.move_selection(next, cx);
@@ -3074,10 +3385,27 @@ impl Editor {
             self.set_font_size(self.font_size + dy.signum(), cx);
             return;
         }
+        // With wrap on, the wheel scrolls visual rows and never sideways.
+        if self.settings.word_wrap {
+            let steps = (-dy) as isize;
+            if steps != 0 {
+                let max_chars = self.document().map_or(1, |document| {
+                    self.wrap_max_chars(document.buffer.line_count())
+                });
+                if let Some(document) = self.document_mut() {
+                    Self::scroll_visual_by(document, max_chars, steps);
+                }
+            }
+            cx.notify();
+            return;
+        }
         // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
         let advance = self.advance();
         let width = self.viewport.0;
-        let horizontal = if shift { dy } else { dx };
+        // GPUI on Windows already reports Shift+wheel as a horizontal delta
+        // (x, with y = 0); other platforms may keep it vertical. Sum both so
+        // either convention scrolls sideways exactly once.
+        let horizontal = dx + if shift { dy } else { 0.0 };
         if horizontal != 0.0 {
             let text_x0 = self
                 .gutter_width(self.document().map(|d| d.buffer.line_count()).unwrap_or(1))
@@ -3129,6 +3457,23 @@ impl Editor {
     /// the paint geometry: gutter + padding, then monospace columns.
     fn point_to_char(&self, point: gpui::Point<gpui::Pixels>) -> Option<usize> {
         let document = self.document()?;
+        if self.settings.word_wrap {
+            let (origin_x, origin_y) = self.editor_origin();
+            let rel_y = (f32::from(point.y) - origin_y).max(0.0);
+            let rel_row = (rel_y / self.line_height()) as usize;
+            let from = self.clamped_scroll(document);
+            let (line, seg) = self.step_visual(document, from.0, from.1, rel_row as isize);
+            let segments = self.line_segments(document, line);
+            let range = &segments[seg];
+            let text_x0 = self.gutter_width(document.buffer.line_count()) + TEXT_PADDING;
+            let rel_x = f32::from(point.x) - origin_x - text_x0;
+            let col = if rel_x <= 0.0 {
+                0
+            } else {
+                (rel_x / self.advance() + 0.5) as usize
+            };
+            return Some(self.char_at_visual_col(document, line, range, col));
+        }
         let (origin_x, origin_y) = self.editor_origin();
         let rel_y = (f32::from(point.y) - origin_y).max(0.0);
         let row = (document.scroll_line + (rel_y / self.line_height()) as usize)
@@ -3261,15 +3606,24 @@ impl Editor {
         if dline == 0 && dx == 0.0 {
             return;
         }
+        let wrap = self.settings.word_wrap;
+        let max_chars = self.document().map_or(1, |document| {
+            self.wrap_max_chars(document.buffer.line_count())
+        });
         if let Some(document) = self.document_mut() {
             let dline = dline.clamp(-100, 100);
-            if dline < 0 {
+            if wrap {
+                Self::scroll_visual_by(document, max_chars, dline);
+            } else if dline < 0 {
                 document.scroll_line = document.scroll_line.saturating_sub((-dline) as usize);
+                document.scroll_x = (document.scroll_x + dx).max(0.0);
             } else if dline > 0 {
                 let last = document.buffer.line_count().saturating_sub(1);
                 document.scroll_line = (document.scroll_line + dline as usize).min(last);
+                document.scroll_x = (document.scroll_x + dx).max(0.0);
+            } else {
+                document.scroll_x = (document.scroll_x + dx).max(0.0);
             }
-            document.scroll_x = (document.scroll_x + dx).max(0.0);
         }
         // Keep the horizontal offset within the content (caret-aware clamp).
         if dx != 0.0
@@ -4246,7 +4600,7 @@ impl Editor {
         match id {
             Some(AppearanceDark) => self.theme_kind == ThemeKind::Dark,
             Some(AppearanceLight) => self.theme_kind == ThemeKind::Light,
-            Some(WordWrap) => false,
+            Some(WordWrap) => self.settings.word_wrap,
             Some(ToggleMatchCase) => self
                 .prompt
                 .as_ref()

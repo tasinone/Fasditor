@@ -31,8 +31,9 @@ impl Selection {
         }
     }
 
-    /// Build from raw parts, including the goal column (used by movement code).
-    pub(crate) fn raw(anchor: usize, head: usize, goal_column: Option<usize>) -> Self {
+    /// Build from raw parts, including the goal column (used by movement
+    /// code in core and by the app's wrapped vertical movement).
+    pub fn raw(anchor: usize, head: usize, goal_column: Option<usize>) -> Self {
         Self {
             anchor,
             head,

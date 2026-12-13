@@ -24,7 +24,7 @@ pub use scroll::{clamp_scroll_x, max_scroll_x, scroll_x_for_caret};
 pub use search::{SearchError, SearchOptions, apply_replacements, find_matches};
 pub use selection::Selection;
 pub use settings::Settings;
-pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings};
+pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings, wrap_line_ranges};
 pub use text_buffer::TextBuffer;
 pub use theme::{
     Color, SyntaxColor, SyntaxColors, SyntaxKey, Theme, ThemeError, ThemeKind, UiColors,

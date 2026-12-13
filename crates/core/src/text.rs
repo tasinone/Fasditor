@@ -2,6 +2,8 @@
 //! deletion. Keeping the rule here means `unicode-segmentation` can replace it later
 //! without touching either caller.
 
+use std::ops::Range;
+
 /// The two line terminators the editor understands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineEnding {
@@ -163,6 +165,52 @@ pub fn normalize_line_endings(text: &str, ending: LineEnding) -> String {
     out
 }
 
+/// Split one logical line into visual segments of at most `max_chars`
+/// characters each, returned as byte ranges into `text` (always covering the
+/// whole line, in order, without gaps). Breaks are preferred just after the
+/// last space or tab that fits; a word longer than the limit is hard-broken.
+/// Empty text yields one empty segment. `max_chars` of 0 is treated as 1.
+pub fn wrap_line_ranges(text: &str, max_chars: usize) -> Vec<Range<usize>> {
+    let max_chars = max_chars.max(1);
+    // Byte offset of every char boundary, plus the final sentinel.
+    let mut bounds: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    bounds.push(text.len());
+    let char_count = bounds.len() - 1;
+    if char_count == 0 {
+        return std::iter::once(0..0).collect();
+    }
+    let is_break_char = |char_index: usize| -> bool {
+        // Char at `char_index` (byte bounds[char_index]..bounds[char_index+1]).
+        text[bounds[char_index]..bounds[char_index + 1]]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch == ' ' || ch == '\t')
+    };
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < char_count {
+        if char_count - start <= max_chars {
+            ranges.push(bounds[start]..bounds[char_count]);
+            break;
+        }
+        let window_end = start + max_chars;
+        // Prefer breaking after the last space/tab inside the window so words
+        // stay whole; segments keep their trailing whitespace (same as the
+        // editor's monospace advance model, where it takes one column).
+        let mut next = window_end;
+        for candidate in (start + 1..=window_end).rev() {
+            if is_break_char(candidate - 1) {
+                next = candidate;
+                break;
+            }
+        }
+        ranges.push(bounds[start]..bounds[next]);
+        start = next;
+    }
+    ranges
+}
+
 /// What one character counts as for word movement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CharClass {
@@ -258,6 +306,65 @@ mod tests {
     fn indent_tie_between_tabs_and_spaces_goes_to_spaces() {
         // Two tabbed lines, two space-indented: tabs do not win the tie.
         assert_eq!(detect_indent("\ta\n\tb\n  c\n    d\n"), Indent::Spaces(2));
+    }
+
+    fn wrapped(text: &str, max_chars: usize) -> Vec<&str> {
+        wrap_line_ranges(text, max_chars)
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect()
+    }
+
+    #[test]
+    fn wrap_empty_and_short_lines_stay_whole() {
+        assert_eq!(wrapped("", 5), vec![""]);
+        assert_eq!(wrapped("abc", 5), vec!["abc"]);
+        assert_eq!(
+            wrapped("abcde", 5),
+            vec!["abcde"],
+            "exact fit is one segment"
+        );
+    }
+
+    #[test]
+    fn wrap_breaks_after_spaces_to_keep_words_whole() {
+        assert_eq!(wrapped("aaaa bbbb cccc", 5), vec!["aaaa ", "bbbb ", "cccc"]);
+        assert_eq!(wrapped("aa bb cc", 3), vec!["aa ", "bb ", "cc"]);
+        // A space at the very end of the window is a valid break.
+        assert_eq!(wrapped("abc def", 4), vec!["abc ", "def"]);
+        // Tabs break too.
+        assert_eq!(wrapped("aa\tbb\tcc", 3), vec!["aa\t", "bb\t", "cc"]);
+    }
+
+    #[test]
+    fn wrap_hard_breaks_words_longer_than_the_limit() {
+        assert_eq!(wrapped("abcdefghij", 3), vec!["abc", "def", "ghi", "j"]);
+        // No space in the first window: hard break, then word rules resume.
+        assert_eq!(wrapped("abcdef gh", 4), vec!["abcd", "ef ", "gh"]);
+    }
+
+    #[test]
+    fn wrap_ranges_cover_the_line_without_gaps() {
+        for (text, max) in [("a  b   c", 2), ("  leading indent here", 4), ("x", 1)] {
+            let ranges = wrap_line_ranges(text, max);
+            assert_eq!(ranges.first().unwrap_or(&(0..0)).start, 0, "{text:?}");
+            assert_eq!(ranges.last().unwrap_or(&(0..0)).end, text.len(), "{text:?}");
+            for pair in ranges.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start, "{text:?}");
+            }
+            for range in &ranges {
+                assert!(
+                    text[range.clone()].chars().count() <= max,
+                    "{text:?} segment {:?} exceeds {max} chars",
+                    &text[range.clone()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_zero_limit_behaves_like_one() {
+        assert_eq!(wrapped("ab", 0), vec!["a", "b"]);
     }
 
     #[test]

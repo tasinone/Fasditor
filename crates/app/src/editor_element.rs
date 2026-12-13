@@ -169,77 +169,119 @@ impl Element for EditorElement {
                     .collect()
             };
 
+            // Rows are visual segments: with wrap on, one logical line can
+            // take several rows (only its first carries the line number);
+            // with wrap off there is exactly one segment per line.
+            let wrap = editor.word_wrap();
+            let max_chars = if wrap {
+                editor.wrap_max_chars(line_count)
+            } else {
+                0
+            };
             let mut rows = Vec::with_capacity(rows_visible);
-            for offset in 0..rows_visible {
-                let line = state.scroll_line + offset;
-                if line > last_line {
-                    break;
-                }
+            let mut line = state.scroll_line.min(last_line);
+            let mut seg = state.scroll_seg;
+            while rows.len() < rows_visible && line <= last_line {
                 let content = document.buffer.line_content_bounds(line);
                 let text = document.buffer.slice(content.clone());
-
-                let caret_col = if line == caret_line {
-                    Some(document.selection.head().saturating_sub(content.start))
-                } else {
-                    None
-                };
-
-                let selection_part = if selection.is_empty() {
-                    None
-                } else {
-                    let start = selection.start.max(content.start);
-                    let end = selection.end.min(content.end);
-                    if start < end {
-                        Some(SelectionPart::Within(
-                            start - content.start,
-                            end - content.start,
-                        ))
-                    } else if selection.start <= content.end
-                        && selection.end > content.end
-                        && line + 1 < line_count
-                    {
-                        Some(SelectionPart::PastEnd)
-                    } else {
-                        None
-                    }
-                };
-
-                // Highlight segments for this line (byte lengths, clamped to
-                // char boundaries of the actual line text).
+                // Highlight runs for the whole logical line (byte lengths,
+                // clamped to char boundaries of the actual line text);
+                // each segment slices its share below.
                 let runs = crate::highlight::line_runs(
                     &spans,
                     &text,
                     document.buffer.byte_of_char(content.start),
                 );
-
-                // Find-match segments overlapping this line, as char cols.
-                let mut search = Vec::new();
-                for (index, range) in &search_window {
-                    let start = range.start.max(content.start);
-                    let end = range.end.min(content.end);
-                    if start < end {
-                        search.push((
-                            start - content.start,
-                            end - content.start,
-                            search_current == Some(*index),
-                        ));
+                let segments: Vec<std::ops::Range<usize>> = if wrap {
+                    fasditor_core::wrap_line_ranges(&text, max_chars)
+                } else {
+                    std::iter::once(0..text.len()).collect()
+                };
+                let last_seg = segments.len() - 1;
+                let first_seg = seg.min(last_seg);
+                let head_col = document.selection.head().saturating_sub(content.start);
+                let mut seg_start_char = 0usize;
+                for (seg_idx, range) in segments.iter().enumerate().skip(first_seg) {
+                    if rows.len() >= rows_visible {
+                        break;
                     }
-                }
+                    let seg_text = text[range.clone()].to_string();
+                    let seg_char_len = seg_text.chars().count();
+                    let seg_end_char = seg_start_char + seg_char_len;
+                    // Global (buffer char) range of this segment.
+                    let g_start = content.start + seg_start_char;
+                    let g_end = content.start + seg_end_char;
 
-                rows.push(Row {
-                    key: line_key(&text, f32::from(font_size), &runs),
-                    number: (line + 1).to_string(),
-                    text,
-                    runs,
-                    is_active: line == caret_line && caret_empty,
-                    caret_col,
-                    selection: selection_part,
-                    search,
-                });
+                    let caret_col = if line == caret_line
+                        && ((seg_start_char..seg_end_char).contains(&head_col)
+                            || (seg_idx == last_seg && head_col == seg_end_char))
+                    {
+                        Some(head_col - seg_start_char)
+                    } else {
+                        None
+                    };
+
+                    let selection_part = if selection.is_empty() {
+                        None
+                    } else {
+                        let start = selection.start.max(g_start);
+                        let end = selection.end.min(g_end);
+                        if start < end {
+                            Some(SelectionPart::Within(start - g_start, end - g_start))
+                        } else if seg_idx == last_seg
+                            && selection.start <= g_end
+                            && selection.end > g_end
+                            && line + 1 < line_count
+                        {
+                            Some(SelectionPart::PastEnd)
+                        } else {
+                            None
+                        }
+                    };
+
+                    let seg_runs = slice_runs(&runs, range.start, range.end);
+
+                    // Find-match segments overlapping this segment, as char cols.
+                    let mut search = Vec::new();
+                    for (index, match_range) in &search_window {
+                        let start = match_range.start.max(g_start);
+                        let end = match_range.end.min(g_end);
+                        if start < end {
+                            search.push((
+                                start - g_start,
+                                end - g_start,
+                                search_current == Some(*index),
+                            ));
+                        }
+                    }
+
+                    rows.push(Row {
+                        key: line_key(&seg_text, f32::from(font_size), &seg_runs),
+                        number: if seg_idx == 0 {
+                            (line + 1).to_string()
+                        } else {
+                            String::new()
+                        },
+                        text: seg_text,
+                        runs: seg_runs,
+                        is_active: line == caret_line && caret_empty,
+                        caret_col,
+                        selection: selection_part,
+                        search,
+                    });
+                    seg_start_char = seg_end_char;
+                }
+                line += 1;
+                seg = 0;
             }
 
             let gutter = editor.gutter_width(line_count);
-            (rows, px(gutter), state.scroll_x, font_error)
+            (
+                rows,
+                px(gutter),
+                if wrap { 0.0 } else { state.scroll_x },
+                font_error,
+            )
         };
 
         // Cache shaped lines so an idle repaint shapes nothing.
@@ -465,6 +507,28 @@ impl Element for EditorElement {
                 .ok();
         }
     }
+}
+
+/// Clip a line's highlight runs (byte lengths covering the whole line) to
+/// the byte range `[start, end)`, re-based at 0. Empty input stays empty.
+fn slice_runs(
+    runs: &[(usize, Option<fasditor_core::SyntaxKey>)],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, Option<fasditor_core::SyntaxKey>)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for (len, key) in runs {
+        let run_start = cursor;
+        let run_end = cursor + len;
+        cursor = run_end;
+        let clipped_start = run_start.max(start);
+        let clipped_end = run_end.min(end);
+        if clipped_start < clipped_end {
+            out.push((clipped_end - clipped_start, *key));
+        }
+    }
+    out
 }
 
 /// Byte offset for the `chars`-th char of `text`.

@@ -19,13 +19,20 @@ use gpui::{
     ScrollDelta, ScrollEvent, UTF16Selection, Window, prelude::*,
 };
 
+use fasditor_core::settings::{FONT_MAX_SIZE, FONT_MIN_SIZE};
+
 use crate::commands::{CommandId, MenuKind};
 use crate::editor_element::EditorElement;
 use crate::font::EditorFont;
 
-/// Code font size and line height, per the spec (14 px, whole-pixel 20 px).
+/// Default code font size, per the spec (14 px). Zoom adjusts the live
+/// per-editor size between the settings limits (8–40 px).
 pub const FONT_SIZE: f32 = 14.0;
-pub const LINE_HEIGHT: f32 = 20.0;
+
+/// Whole-pixel line height for a code font size: 1.4× the size (spec).
+pub fn line_height_for(font_size: f32) -> f32 {
+    (font_size * 1.4).round()
+}
 /// Caret bar width.
 pub const CARET_WIDTH: f32 = 2.0;
 /// Lines kept visible above and below the caret when scrolling it into view.
@@ -577,6 +584,8 @@ pub struct Editor {
     pub focus_handle: FocusHandle,
     /// The embedded editor font and its measured monospace advance.
     pub font: EditorFont,
+    /// Live code font size in px (zoom); persisted in settings.
+    pub font_size: f32,
     /// Active theme; the paint pass reads its UI colors each frame.
     pub theme: Arc<Theme>,
     /// Which built-in theme is active (both are kept loaded for switching).
@@ -664,6 +673,14 @@ impl Editor {
         });
         let sidebar_visible = settings.sidebar_visible;
         let sidebar_width = settings.sidebar_width;
+        // The startup measurement is at FONT_SIZE; re-measure for a saved
+        // zoom level so caret/scroll math matches the shaped text.
+        let font_size = settings.font_size.clamp(FONT_MIN_SIZE, FONT_MAX_SIZE);
+        let mut font = font;
+        if (font_size - FONT_SIZE).abs() > f32::EPSILON {
+            font.advance = crate::font::advance_at(cx, &font.family, font_size)
+                .unwrap_or_else(|| font.advance * font_size / FONT_SIZE);
+        }
         let theme = match theme_kind {
             ThemeKind::Dark => dark_theme.clone(),
             ThemeKind::Light => light_theme.clone(),
@@ -676,6 +693,7 @@ impl Editor {
             next_tab_id: 1,
             focus_handle,
             font,
+            font_size,
             theme,
             theme_kind,
             settings,
@@ -1931,6 +1949,11 @@ impl Editor {
         self.font.advance
     }
 
+    /// Whole-pixel line height at the current zoom level.
+    pub fn line_height(&self) -> f32 {
+        line_height_for(self.font_size)
+    }
+
     /// Width of the line-number gutter for the current line count.
     pub fn gutter_width(&self, line_count: usize) -> f32 {
         let digits = line_count.to_string().len().max(2);
@@ -2474,9 +2497,9 @@ impl Editor {
                 self.set_status_message("User themes arrive in a later milestone", false, cx)
             }
             WordWrap => self.set_status_message("Word wrap arrives later in M3", false, cx),
-            ZoomIn | ZoomOut | ZoomReset => {
-                self.set_status_message("Zoom arrives later in M3", false, cx)
-            }
+            ZoomIn => self.set_font_size(self.font_size + 1.0, cx),
+            ZoomOut => self.set_font_size(self.font_size - 1.0, cx),
+            ZoomReset => self.set_font_size(FONT_SIZE, cx),
             Terminal => self.set_status_message("Terminal arrives in M4", false, cx),
             ViewLicense => cx.open_url("https://github.com/tasinone/Fasditor/blob/native/LICENSE"),
             About => {
@@ -2537,6 +2560,24 @@ impl Editor {
             ThemeKind::Light => self.light_theme.clone(),
         };
         self.settings.theme = Some(kind);
+        crate::settings::save_settings(&self.settings);
+        cx.notify();
+    }
+
+    /// Set the code font size (zoom, code area only), re-measuring the
+    /// monospace advance so caret and scroll math stay in sync with the
+    /// shaped text. Persisted like every other setting.
+    fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let size = size.clamp(FONT_MIN_SIZE, FONT_MAX_SIZE);
+        if (size - self.font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.font_size = size;
+        if let Some(advance) = crate::font::advance_at(cx, &self.font.family, size) {
+            self.font.advance = advance;
+        }
+        self.line_cache.clear();
+        self.settings.font_size = size;
         crate::settings::save_settings(&self.settings);
         cx.notify();
     }
@@ -2762,7 +2803,7 @@ impl Editor {
     }
 
     fn viewport_rows(&self) -> usize {
-        (self.viewport.1 / LINE_HEIGHT).max(1.0) as usize
+        (self.viewport.1 / self.line_height()).max(1.0) as usize
     }
 
     /// Keep the caret visible with a few lines of vertical margin, and in view
@@ -2997,14 +3038,15 @@ impl Editor {
         &mut self,
         delta: ScrollDelta,
         shift: bool,
+        control: bool,
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
         let (dx, dy) = match delta {
             ScrollDelta::Lines(point) => (point.x, point.y),
             ScrollDelta::Pixels(point) => (
-                f32::from(point.x) / LINE_HEIGHT,
-                f32::from(point.y) / LINE_HEIGHT,
+                f32::from(point.x) / self.line_height(),
+                f32::from(point.y) / self.line_height(),
             ),
         };
         // Over the tab strip the wheel slides the tabs sideways.
@@ -3023,6 +3065,13 @@ impl Editor {
             let next = (self.tree_scroll_line as f32 - dy).clamp(0.0, max as f32) as usize;
             self.tree_scroll_line = next;
             cx.notify();
+            return;
+        }
+        // Ctrl+wheel over the editor zooms the code area (the branches above
+        // already claimed the tab strip and sidebar). Positive dy (wheel
+        // up/forward) zooms in, one step per notch.
+        if control && dy != 0.0 {
+            self.set_font_size(self.font_size + dy.signum(), cx);
             return;
         }
         // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
@@ -3082,7 +3131,7 @@ impl Editor {
         let document = self.document()?;
         let (origin_x, origin_y) = self.editor_origin();
         let rel_y = (f32::from(point.y) - origin_y).max(0.0);
-        let row = (document.scroll_line + (rel_y / LINE_HEIGHT) as usize)
+        let row = (document.scroll_line + (rel_y / self.line_height()) as usize)
             .min(document.buffer.line_count().saturating_sub(1));
         let bounds = document.buffer.line_content_bounds(row);
         let text_x0 = self.gutter_width(document.buffer.line_count()) + TEXT_PADDING;
@@ -3195,9 +3244,9 @@ impl Editor {
         // (last line / last few columns) instead of an overshoot test. The
         // top/left edges have real overshoot space (tab strip / gutter).
         let dline: isize = if rel_y < 0.0 {
-            -(((-rel_y) / LINE_HEIGHT) as isize).max(1)
-        } else if rel_y >= self.viewport.1 - LINE_HEIGHT {
-            1 + ((rel_y - (self.viewport.1 - LINE_HEIGHT)) / LINE_HEIGHT) as isize
+            -(((-rel_y) / self.line_height()) as isize).max(1)
+        } else if rel_y >= self.viewport.1 - self.line_height() {
+            1 + ((rel_y - (self.viewport.1 - self.line_height())) / self.line_height()) as isize
         } else {
             0
         };
@@ -5270,7 +5319,8 @@ impl Render for Editor {
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let shift = event.modifiers.shift;
-                this.scroll_wheel(event.delta, shift, event.position, cx);
+                let control = event.modifiers.control;
+                this.scroll_wheel(event.delta, shift, control, event.position, cx);
             }))
             .on_mouse_down(
                 gpui::MouseButton::Left,

@@ -85,6 +85,15 @@ pub fn load(cx: &App) -> EditorFont {
     }
 }
 
+/// Advance width of one monospace character at an arbitrary size
+/// (used to re-measure when the user zooms).
+pub fn advance_at(cx: &App, family: &str, size: f32) -> Option<f32> {
+    let text_system = cx.text_system();
+    let font_id = text_system.resolve_font(&font(family.to_string()));
+    let w = text_system.advance(font_id, px(size), 'W').ok()?;
+    Some(f32::from(w.width))
+}
+
 /// Advance widths of `i` and `W` in the given family at `FONT_SIZE`.
 ///
 /// Measured through the text system's glyph metrics rather than by shaping a line,

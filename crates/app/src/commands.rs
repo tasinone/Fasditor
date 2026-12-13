@@ -406,6 +406,9 @@ pub fn command_for_keystroke(
     shift: bool,
     alt: bool,
 ) -> Option<CommandId> {
+    // GPUI names the shifted main-keyboard plus and the numpad plus "+",
+    // while Zoom In is registered on "=". Treat them as the same key.
+    let key = if key == "+" { "=" } else { key };
     COMMANDS.iter().find_map(|def| {
         let shortcut = def.shortcut?;
         (shortcut.key == key

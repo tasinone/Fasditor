@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::editor::{
-    CARET_WIDTH, Editor, EditorStateView, FONT_SIZE, LINE_HEIGHT, TEXT_PADDING, line_key,
+    CARET_WIDTH, Editor, EditorStateView, TEXT_PADDING, line_height_for, line_key,
 };
 
 pub struct EditorElement {
@@ -124,12 +124,14 @@ impl Element for EditorElement {
 
         let mut text_style = window.text_style();
         text_style.color = text_color.into();
-        // Shape at FONT_SIZE, not the window text style: GPUI's default is
-        // rems(1) = 16px, while the measured advance, gutter width and caret
-        // scroll math all assume FONT_SIZE. Shaping larger silently desyncs the
-        // painted caret from the scroll logic, by an amount that grows with the
-        // caret column.
-        let font_size = px(FONT_SIZE);
+        // Shape at the editor's current (zoomed) font size, not the window
+        // text style: GPUI's default is rems(1) = 16px, while the measured
+        // advance, gutter width and caret scroll math all assume the size
+        // the user picked. Shaping at any other size silently desyncs the
+        // painted caret from the scroll logic, growing with the column.
+        let editor_font_size = self.editor.read(cx).font_size;
+        let font_size = px(editor_font_size);
+        let line_height = line_height_for(editor_font_size);
         let mut font = text_style.font();
 
         let advance = self.editor.read(cx).advance();
@@ -151,7 +153,7 @@ impl Element for EditorElement {
             let caret_empty = document.selection.is_empty();
             let selection = document.selection.range();
             let rows_visible =
-                ((f32::from(bounds.size.height) / LINE_HEIGHT).ceil() as usize).max(1);
+                ((f32::from(bounds.size.height) / line_height).ceil() as usize).max(1);
             // Matches overlapping the visible window, picked once so each row
             // only scans matches that can land on it.
             let search_window: Vec<(usize, std::ops::Range<usize>)> = {
@@ -321,12 +323,12 @@ impl Element for EditorElement {
             }),
             |window| {
                 for (row_index, (row, shaped)) in rows.iter().zip(shaped_lines.iter()).enumerate() {
-                    let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
+                    let top = bounds.top() + px(row_index as f32 * line_height);
 
                     if row.is_active {
                         let band = Bounds::new(
                             point(text_bounds.left(), top),
-                            size(text_bounds.size.width, px(LINE_HEIGHT)),
+                            size(text_bounds.size.width, px(line_height)),
                         );
                         window.paint_quad(fill(band, active_line));
                     }
@@ -336,7 +338,7 @@ impl Element for EditorElement {
                         let x1 = shaped.x_for_index(byte_index_for_char(&row.text, *end));
                         let band = Bounds::new(
                             point(text_left + x0 - scroll_x, top),
-                            size((x1 - x0).max(px(0.)), px(LINE_HEIGHT)),
+                            size((x1 - x0).max(px(0.)), px(line_height)),
                         );
                         window.paint_quad(fill(
                             band,
@@ -360,7 +362,7 @@ impl Element for EditorElement {
                         if let Some((x, width)) = rect {
                             let shifted = Bounds::new(
                                 point(text_left + x - scroll_x, top),
-                                size(width, px(LINE_HEIGHT)),
+                                size(width, px(line_height)),
                             );
                             window.paint_quad(fill(shifted, selection_color));
                         }
@@ -369,7 +371,7 @@ impl Element for EditorElement {
                     shaped
                         .paint(
                             point(text_left - scroll_x, top),
-                            px(LINE_HEIGHT),
+                            px(line_height),
                             TextAlign::Left,
                             None,
                             window,
@@ -381,7 +383,7 @@ impl Element for EditorElement {
                         let x = text_left + shaped.x_for_index(byte_index_for_char(&row.text, col))
                             - scroll_x;
                         let caret =
-                            Bounds::new(point(x, top), size(px(CARET_WIDTH), px(LINE_HEIGHT)));
+                            Bounds::new(point(x, top), size(px(CARET_WIDTH), px(line_height)));
                         window.paint_quad(fill(caret, cursor_color));
                     }
                 }
@@ -397,7 +399,7 @@ impl Element for EditorElement {
             }),
             |window| {
                 for (row_index, row) in rows.iter().enumerate() {
-                    let top = bounds.top() + px(row_index as f32 * LINE_HEIGHT);
+                    let top = bounds.top() + px(row_index as f32 * line_height);
                     let number_runs = [TextRun {
                         len: row.number.len(),
                         font: font.clone(),
@@ -421,7 +423,7 @@ impl Element for EditorElement {
                     shaped_number
                         .paint(
                             point(number_x, top),
-                            px(LINE_HEIGHT),
+                            px(line_height),
                             TextAlign::Left,
                             None,
                             window,
@@ -452,9 +454,9 @@ impl Element for EditorElement {
                 .paint(
                     point(
                         bounds.left() + px(TEXT_PADDING),
-                        bounds.bottom() - px(LINE_HEIGHT),
+                        bounds.bottom() - px(line_height),
                     ),
-                    px(LINE_HEIGHT),
+                    px(line_height),
                     TextAlign::Left,
                     None,
                     window,

@@ -211,6 +211,20 @@ fn collect_visible<'a>(nodes: &'a [TreeNode], depth: usize, out: &mut Vec<(&'a T
     }
 }
 
+/// Number of visible rows (same traversal as `collect_visible`, count only).
+fn count_visible(nodes: &[TreeNode]) -> usize {
+    nodes
+        .iter()
+        .map(|node| {
+            1 + if node.expanded {
+                node.children.as_deref().map(count_visible).unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
 /// One prompt-bar text field: contents plus caret/selection as char indices
 /// (`anchor` is the fixed end while extending, `caret` the moving end).
 #[derive(Clone, Default)]
@@ -566,6 +580,8 @@ pub struct Editor {
     tree_loaded: bool,
     /// Highlighted sidebar row; also decides the target folder for new items.
     selected_path: Option<PathBuf>,
+    /// First visible tree row (sidebar scroll offset, in rows).
+    tree_scroll_line: usize,
     sidebar_visible: bool,
     sidebar_width: f32,
     divider_dragging: bool,
@@ -616,6 +632,7 @@ impl Editor {
             tree_roots: Vec::new(),
             tree_loaded: false,
             selected_path: None,
+            tree_scroll_line: 0,
             sidebar_visible: true,
             sidebar_width: 240.0,
             divider_dragging: false,
@@ -781,6 +798,7 @@ impl Editor {
         self.tree_roots = Vec::new();
         self.tree_loaded = false;
         self.selected_path = None;
+        self.tree_scroll_line = 0;
         self.sidebar_visible = true;
         self.load_tree_level(None, cx);
         cx.notify();
@@ -791,6 +809,7 @@ impl Editor {
         self.project_root = None;
         self.tree_roots = Vec::new();
         self.tree_loaded = false;
+        self.tree_scroll_line = 0;
         self.selected_path = None;
         cx.notify();
     }
@@ -1025,6 +1044,7 @@ impl Editor {
 
     fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
         collapse_all(&mut self.tree_roots);
+        self.tree_scroll_line = 0;
         cx.notify();
     }
 
@@ -2616,7 +2636,13 @@ impl Editor {
     /// GPUI/Windows sign convention: a positive delta means the wheel turned
     /// up/forward (vertical) — the view must move up, i.e. the scroll offset
     /// decreases. Both axes are therefore subtracted below.
-    fn scroll_wheel(&mut self, delta: ScrollDelta, shift: bool, cx: &mut Context<Self>) {
+    fn scroll_wheel(
+        &mut self,
+        delta: ScrollDelta,
+        shift: bool,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let (dx, dy) = match delta {
             ScrollDelta::Lines(point) => (point.x, point.y),
             ScrollDelta::Pixels(point) => (
@@ -2624,6 +2650,15 @@ impl Editor {
                 f32::from(point.y) / LINE_HEIGHT,
             ),
         };
+        // Over the sidebar the wheel scrolls the tree by whole rows
+        // (same sign convention as the editor: subtract).
+        if self.sidebar_visible && f32::from(position.x) < self.sidebar_width {
+            let max = count_visible(&self.tree_roots).saturating_sub(1);
+            let next = (self.tree_scroll_line as f32 - dy).clamp(0.0, max as f32) as usize;
+            self.tree_scroll_line = next;
+            cx.notify();
+            return;
+        }
         // A horizontal delta, or Shift held on a vertical wheel, scrolls sideways.
         let advance = self.advance();
         let width = self.viewport.0;
@@ -2972,8 +3007,8 @@ impl Editor {
     }
 
     /// The sidebar: header (project name, collapse-all button) over the lazy
-    /// file tree. Rows beyond the window height clip for now; tree scrolling
-    /// arrives with the M3 chrome pass.
+    /// file tree. Only the visible window of rows renders; the wheel over
+    /// the sidebar scrolls by whole rows.
     fn sidebar_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let border = crate::theme::to_rgba(self.theme.ui.border);
@@ -3086,8 +3121,13 @@ impl Editor {
 
         let mut rows: Vec<(&TreeNode, usize)> = Vec::new();
         collect_visible(&self.tree_roots, 0, &mut rows);
+        // Rows are 24 px under the 30 px header; render only the window.
+        let visible = (((self.viewport.1 - 30.0) / 24.0) as usize).max(1);
+        let offset = self
+            .tree_scroll_line
+            .min(rows.len().saturating_sub(visible));
         let mut list = gpui::div().flex().flex_col().flex_none();
-        for (index, (node, depth)) in rows.into_iter().enumerate() {
+        for (index, (node, depth)) in rows.into_iter().enumerate().skip(offset).take(visible) {
             let is_selected = self.selected_path.as_deref() == Some(node.path.as_path());
             let arrow = match (node.is_dir, node.expanded) {
                 (true, true) => "▾",
@@ -4043,7 +4083,7 @@ impl Render for Editor {
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let shift = event.modifiers.shift;
-                this.scroll_wheel(event.delta, shift, cx);
+                this.scroll_wheel(event.delta, shift, event.position, cx);
             }))
             .on_mouse_down(
                 gpui::MouseButton::Left,

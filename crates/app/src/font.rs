@@ -1,8 +1,6 @@
-//! Editor font: embeds JetBrains Mono Regular, registers it with GPUI's text
-//! system at startup, and derives the monospace advance used for gutter width and
-//! scroll thresholds.
-//!
-//! Only the Regular weight is embedded, to keep the binary small.
+//! Embedded fonts: JetBrains Mono Regular for code (only that weight, to keep
+//! the binary small) and Inter for the UI (Regular/Medium/SemiBold/Bold).
+//! Registration happens once at startup; the editor advance is derived here.
 
 use std::borrow::Cow;
 
@@ -16,6 +14,15 @@ pub const FAMILY: &str = "JetBrains Mono";
 /// The embedded Regular weight. Tracked in git; see AGENTS.md section 12.8.
 const JETBRAINS_MONO_REGULAR: &[u8] =
     include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// UI family name exactly as written inside the Inter font files.
+pub const UI_FAMILY: &str = "Inter";
+
+/// Embedded Inter weights (SIL OFL 1.1, see `assets/fonts/Inter-OFL.txt`).
+const INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf");
 
 /// Resolved font facts plus any load failure.
 pub struct EditorFont {
@@ -41,11 +48,14 @@ impl EditorFont {
 
 /// Register the embedded font and measure its advance. Called once at startup.
 pub fn load(cx: &App) -> EditorFont {
-    if let Err(error) = cx
-        .text_system()
-        .add_fonts(vec![Cow::Borrowed(JETBRAINS_MONO_REGULAR)])
-    {
-        return EditorFont::failed(format!("could not register JetBrains Mono: {error}"));
+    if let Err(error) = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(JETBRAINS_MONO_REGULAR),
+        Cow::Borrowed(INTER_REGULAR),
+        Cow::Borrowed(INTER_MEDIUM),
+        Cow::Borrowed(INTER_SEMIBOLD),
+        Cow::Borrowed(INTER_BOLD),
+    ]) {
+        return EditorFont::failed(format!("could not register embedded fonts: {error}"));
     }
 
     let (i_width, w_width) = match measure(cx, FAMILY) {

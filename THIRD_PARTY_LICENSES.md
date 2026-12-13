@@ -17,6 +17,15 @@ the crate sources.
   studied, modified and redistributed under the terms of that license; it may not
   be sold on its own, and modified versions may not use the reserved font name.
 
+### Inter
+
+- Files: `assets/fonts/Inter-Regular.ttf`, `Inter-Medium.ttf`,
+  `Inter-SemiBold.ttf`, `Inter-Bold.ttf`, `assets/fonts/Inter-OFL.txt`
+- Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
+- License: SIL Open Font License, Version 1.1. Full text in
+  `assets/fonts/Inter-OFL.txt`. The fonts are embedded in the binary and used
+  for the interface text; the editor surface keeps JetBrains Mono.
+
 ## Libraries
 
 ### GPUI (`gpui` 0.3.0) and `gpui_platform` 0.3.0

@@ -3053,39 +3053,69 @@ impl Editor {
                                 .child(
                                     gpui::div()
                                         .id("sidebar-new-file")
+                                        .flex()
                                         .flex_none()
-                                        .px_1()
+                                        .w(gpui::px(22.0))
+                                        .h(gpui::px(22.0))
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
-                                        .text_color(muted)
                                         .on_click(cx.listener(|this, _event, window, cx| {
                                             this.open_new_file(window, cx);
                                         }))
-                                        .child(gpui::SharedString::from("New File")),
+                                        .child(
+                                            gpui::svg()
+                                                .data(include_bytes!(
+                                                    "../../../assets/icons/file-plus.svg"
+                                                ))
+                                                .size(gpui::px(16.0))
+                                                .text_color(muted),
+                                        ),
                                 )
                                 .child(
                                     gpui::div()
                                         .id("sidebar-new-folder")
+                                        .flex()
                                         .flex_none()
-                                        .px_1()
+                                        .w(gpui::px(22.0))
+                                        .h(gpui::px(22.0))
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
-                                        .text_color(muted)
                                         .on_click(cx.listener(|this, _event, window, cx| {
                                             this.open_new_folder(window, cx);
                                         }))
-                                        .child(gpui::SharedString::from("New Folder")),
+                                        .child(
+                                            gpui::svg()
+                                                .data(include_bytes!(
+                                                    "../../../assets/icons/folder-plus.svg"
+                                                ))
+                                                .size(gpui::px(16.0))
+                                                .text_color(muted),
+                                        ),
                                 )
                                 .child(
                                     gpui::div()
                                         .id("collapse-all")
+                                        .flex()
                                         .flex_none()
-                                        .px_1()
+                                        .w(gpui::px(22.0))
+                                        .h(gpui::px(22.0))
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
-                                        .text_color(muted)
                                         .on_click(cx.listener(|this, _event, window, cx| {
                                             window.focus(&this.focus_handle, cx);
                                             this.collapse_all_folders(cx);
                                         }))
-                                        .child(gpui::SharedString::from("Collapse")),
+                                        .child(
+                                            gpui::svg()
+                                                .data(include_bytes!(
+                                                    "../../../assets/icons/collapse-all.svg"
+                                                ))
+                                                .size(gpui::px(16.0))
+                                                .text_color(muted),
+                                        ),
                                 );
                         }
                         buttons
@@ -4072,6 +4102,7 @@ impl Render for Editor {
 
         gpui::div()
             .id("editor-root")
+            .font_family(crate::font::UI_FAMILY)
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()

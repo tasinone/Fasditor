@@ -7,6 +7,8 @@
 //! text, selection and caret are clipped to the area to its right, and the gutter
 //! background plus numbers are painted last so scrolled text can never show through.
 
+use std::sync::Arc;
+
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
     InspectorElementId, LayoutId, PathBuilder, Pixels, SharedString, Style, TextAlign, TextRun,
@@ -154,11 +156,17 @@ impl Element for EditorElement {
         let (rows, gutter, scroll_x, font_error, has_folds) = {
             let editor = self.editor.read(cx);
             let font_error = editor.font.error.clone();
-            let spans = editor.highlight_spans_if_current();
-            let (search_matches, search_current) = editor.search_matches_for_paint();
+            // Find highlights belong to the active document only; other
+            // columns paint plain (their matches would be foreign offsets).
+            let (search_matches, search_current) = if editor.active_group() == self.group {
+                editor.search_matches_for_paint()
+            } else {
+                (Arc::new(Vec::new()), None)
+            };
             let EditorStateView::Ready(state, document) = editor.state_for(self.group) else {
                 return;
             };
+            let spans = editor.highlight_spans_for(document);
             let line_count = document.buffer.line_count();
             // Per-group gutter width and hover: chevrons paint only while
             // THIS column's gutter is hovered.
@@ -171,6 +179,9 @@ impl Element for EditorElement {
                     && my >= f32::from(bounds.top())
                     && my < f32::from(bounds.bottom())
             };
+            // Caret and active-line highlight paint only in the active
+            // group (one caret in the window, VS Code style).
+            let is_active_group = editor.active_group() == self.group;
             // When folds exist the gutter reserves a chevron slot to the
             // RIGHT of the numbers; numbers must end before that slot.
             let has_folds = !document.folds.is_empty();
@@ -244,6 +255,7 @@ impl Element for EditorElement {
                     let g_end = content.start + seg_end_char;
 
                     let caret_col = if line == caret_line
+                        && is_active_group
                         && ((seg_start_char..seg_end_char).contains(&head_col)
                             || (seg_idx == last_seg && head_col == seg_end_char))
                     {
@@ -305,7 +317,7 @@ impl Element for EditorElement {
                         },
                         text: seg_text,
                         runs: seg_runs,
-                        is_active: line == caret_line && caret_empty,
+                        is_active: line == caret_line && caret_empty && is_active_group,
                         caret_col,
                         selection: selection_part,
                         search,

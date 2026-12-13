@@ -663,6 +663,9 @@ struct Group {
     active: usize,
     tab_scroll_x: f32,
     viewport: (f32, f32),
+    /// Flex weight for the column width (1.0 = equal share); adjusted by
+    /// dragging the divider to the group's left.
+    width_weight: f32,
 }
 
 impl Group {
@@ -672,6 +675,7 @@ impl Group {
             active: 0,
             tab_scroll_x: 0.0,
             viewport: (0.0, 0.0),
+            width_weight: 1.0,
         }
     }
 
@@ -728,6 +732,9 @@ pub struct Editor {
     light_theme: Arc<Theme>,
     /// Viewport size in logical pixels, refreshed every paint.
     pub viewport: (f32, f32),
+    /// Whole-window size in logical pixels, refreshed every render
+    /// (the per-group viewport mirror overwrites `viewport` at paint).
+    pub window_size: (f32, f32),
     /// Shaped-line cache for the visible lines, keyed by text hash + font size.
     pub line_cache: std::collections::HashMap<u64, gpui::ShapedLine>,
     /// Last title pushed to the window, so the platform call happens only
@@ -781,6 +788,25 @@ pub struct Editor {
     /// A save-completed close finished without a Window at hand; the next
     /// render continues the window-close sequence.
     resume_window_close: bool,
+    /// Last gutter-hover state, used only as a repaint trigger: chevrons
+    /// paint from the live mouse position, but entering/leaving the gutter
+    /// must request a repaint for them to appear or vanish.
+    gutter_hover: bool,
+    /// In-flight split-column divider drag, when any.
+    group_drag: Option<GroupDrag>,
+}
+
+/// An in-progress drag of the divider between two groups.
+struct GroupDrag {
+    /// Index of the left group of the pair being resized.
+    left: usize,
+    start_x: f32,
+    /// Left column width in px when the drag began.
+    left_px: f32,
+    /// Combined width in px of the pair when the drag began.
+    pair_px: f32,
+    /// Combined flex weight of the pair (preserved by the drag).
+    pair_weight: f32,
 }
 
 impl Editor {
@@ -830,6 +856,7 @@ impl Editor {
             dark_theme,
             light_theme,
             viewport: (0.0, 0.0),
+            window_size: (0.0, 0.0),
             line_cache: std::collections::HashMap::new(),
             title_cache: None,
             project_root: None,
@@ -857,6 +884,8 @@ impl Editor {
             about_open: false,
             close_window_pending: false,
             resume_window_close: false,
+            gutter_hover: false,
+            group_drag: None,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -3134,19 +3163,26 @@ impl Editor {
     /// Recompute the active document's fold ranges after edits (revision
     /// change), pruning folded starts that no longer exist.
     fn refresh_folds(&mut self) {
-        let Some(document) = self.document_mut() else {
-            return;
-        };
-        let revision = document.history.revision();
-        if document.folds_revision == Some(revision) {
-            return;
+        // Every group's active document: inactive columns need their folds
+        // too (hidden lines and chevrons), not just the focused one.
+        for group in &mut self.groups {
+            let Some(tab) = group.tabs.get_mut(group.active) else {
+                continue;
+            };
+            let TabState::Ready(document) = &mut tab.state else {
+                continue;
+            };
+            let revision = document.history.revision();
+            if document.folds_revision == Some(revision) {
+                continue;
+            }
+            document.folds = fold_ranges(&document.buffer);
+            document.folds_revision = Some(revision);
+            let folds = &document.folds;
+            document
+                .folded
+                .retain(|start| folds.iter().any(|fold| fold.start_line == *start));
         }
-        document.folds = fold_ranges(&document.buffer);
-        document.folds_revision = Some(revision);
-        let folds = &document.folds;
-        document
-            .folded
-            .retain(|start| folds.iter().any(|fold| fold.start_line == *start));
     }
 
     /// Fold or unfold the block starting at `line`. Folding rescues a caret
@@ -3284,11 +3320,15 @@ impl Editor {
         cx.notify();
     }
 
-    /// Start a background syntax parse for the active tab when its buffer
-    /// revision has moved past the last parsed one. Called from every render —
-    /// renders only happen after edits or a finished parse, so this never polls.
-    fn maybe_reparse(&mut self, cx: &mut Context<Self>) {
-        let Some(document) = self.document() else {
+    /// Start a background syntax parse for one group's active tab when its
+    /// buffer revision has moved past the last parsed one. Called from
+    /// every render for every group — renders only happen after edits or
+    /// a finished parse, so this never polls.
+    fn maybe_reparse_group(&mut self, group_index: usize, cx: &mut Context<Self>) {
+        let Some(group) = self.groups.get(group_index) else {
+            return;
+        };
+        let Some(document) = group.document() else {
             return;
         };
         if document.parse_in_flight || !crate::highlight::is_enabled(document.language) {
@@ -3300,10 +3340,14 @@ impl Editor {
         }
         let language = document.language;
         let text = document.buffer.to_string();
-        let Some(tab_id) = self.active_tab_id() else {
+        let Some(tab_id) = group.active_tab().map(|tab| tab.id) else {
             return;
         };
-        let Some(document) = self.document_mut() else {
+        let group = &mut self.groups[group_index];
+        let Some(tab) = group.tabs.get_mut(group.active) else {
+            return;
+        };
+        let TabState::Ready(document) = &mut tab.state else {
             return;
         };
         let tree = document.syntax_tree.take();
@@ -3372,10 +3416,9 @@ impl Editor {
     /// empty ones when they do not describe it. Forward edits keep spans
     /// adjusted (see `note_edit`), so they stay valid while typing; undo/redo
     /// invalidate them until the next parse.
-    pub fn highlight_spans_if_current(&self) -> Arc<Vec<crate::highlight::Span>> {
-        let Some(document) = self.document() else {
-            return Arc::new(Vec::new());
-        };
+    /// Highlight spans for one specific document (each group paints its
+    /// own document; the active document's spans would be garbage there).
+    pub fn highlight_spans_for(&self, document: &Document) -> Arc<Vec<crate::highlight::Span>> {
         if document.spans_revision == Some(document.history.revision()) {
             document.highlight_spans.clone()
         } else {
@@ -3827,14 +3870,18 @@ impl Editor {
     /// its divider, below the tab strip. The layout is ours, so the origin
     /// is known exactly without storing paint bounds.
     fn editor_origin(&self) -> (f32, f32) {
-        // Columns share the width equally (flex), so group origins step by
-        // the active group's measured width.
+        // Column widths come from each group's last painted size (flex
+        // weights distribute the rest), so origins accumulate them.
         let sidebar_w = if self.sidebar_visible {
             self.sidebar_width + 5.0
         } else {
             0.0
         };
-        let x = sidebar_w + self.active_group as f32 * self.viewport.0;
+        let x = sidebar_w
+            + self.groups[..self.active_group]
+                .iter()
+                .map(|group| group.viewport.0)
+                .sum::<f32>();
         let y = TITLE_BAR_HEIGHT
             + if self.groups[self.active_group].tabs.is_empty() {
                 0.0
@@ -3842,6 +3889,44 @@ impl Editor {
                 TAB_STRIP_HEIGHT
             };
         (x, y)
+    }
+
+    /// Whether a window-space point is over any group's gutter. Used only
+    /// to trigger repaints when hover state flips (chevrons paint from the
+    /// live mouse position in the element pass).
+    fn gutter_hover_at(&self, position: gpui::Point<gpui::Pixels>) -> bool {
+        if self.viewport.0 <= 0.0 {
+            return false;
+        }
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        if x < sidebar_w {
+            return false;
+        }
+        let mut col_x = sidebar_w;
+        for (index, group) in self.groups.iter().enumerate() {
+            let origin_y = TITLE_BAR_HEIGHT
+                + if group.tabs.is_empty() {
+                    0.0
+                } else {
+                    TAB_STRIP_HEIGHT
+                };
+            let line_count = group.document().map_or(1, |d| d.buffer.line_count());
+            if x >= col_x
+                && x < col_x + group.viewport.0
+                && y >= origin_y
+                && y < origin_y + group.viewport.1
+            {
+                return x < col_x + self.gutter_width_for(index, line_count);
+            }
+            col_x += group.viewport.0;
+        }
+        false
     }
 
     /// Focus the group under a window-space point (editor columns area
@@ -3858,8 +3943,14 @@ impl Editor {
         if x < sidebar_w {
             return;
         }
-        let index = ((x - sidebar_w) / self.viewport.0) as usize;
-        self.switch_group(index.min(self.groups.len() - 1));
+        let mut col_x = sidebar_w;
+        for (index, group) in self.groups.iter().enumerate() {
+            if x < col_x + group.viewport.0 || index == self.groups.len() - 1 {
+                self.switch_group(index);
+                return;
+            }
+            col_x += group.viewport.0;
+        }
     }
 
     /// Char index at a window-space point, clamped into the buffer. Mirrors
@@ -4307,8 +4398,6 @@ impl Editor {
             .w(gpui::px(self.sidebar_width))
             .h_full()
             .bg(panel)
-            .border_r_1()
-            .border_color(border)
             .child(
                 gpui::div()
                     .flex_none()
@@ -4488,14 +4577,16 @@ impl Editor {
     /// The 5 px drag handle at the sidebar's right edge (takes no layout
     /// space beyond its own width). Double-click resets to the default.
     fn divider_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let rest = crate::theme::to_rgba(self.theme.ui.line_number);
+        let hover = crate::theme::to_rgba(self.theme.ui.hover);
         gpui::div()
             .id("sidebar-divider")
             .flex_none()
             .w(gpui::px(5.0))
             .h_full()
-            .bg(border)
-            .cursor_pointer()
+            .bg(rest)
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(hover))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -4515,8 +4606,67 @@ impl Editor {
         if !self.divider_dragging {
             return;
         }
-        let max = (self.viewport.0 / 2.0).clamp(160.0, 600.0);
+        let max = (self.window_size.0 / 2.0).clamp(160.0, 600.0);
         self.sidebar_width = x.clamp(160.0, max);
+        cx.notify();
+    }
+
+    /// The divider between two groups: drag to resize the pair (their
+    /// combined flex weight is preserved), double-click resets all
+    /// columns to equal widths.
+    fn group_divider_view(&self, left: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let rest = crate::theme::to_rgba(self.theme.ui.line_number);
+        let hover = crate::theme::to_rgba(self.theme.ui.hover);
+        gpui::div()
+            .id(("group-divider", left))
+            .flex_none()
+            .w(gpui::px(5.0))
+            .h_full()
+            .bg(rest)
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(hover))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        for group in &mut this.groups {
+                            group.width_weight = 1.0;
+                        }
+                        this.group_drag = None;
+                    } else if this.groups.get(left + 1).is_some() {
+                        this.group_drag = Some(GroupDrag {
+                            left,
+                            start_x: f32::from(event.position.x),
+                            left_px: this.groups[left].viewport.0,
+                            pair_px: this.groups[left].viewport.0
+                                + this.groups[left + 1].viewport.0,
+                            pair_weight: this.groups[left].width_weight
+                                + this.groups[left + 1].width_weight,
+                        });
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// Apply an in-flight column-divider drag to the pair's flex weights.
+    fn group_drag_move(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = &self.group_drag else {
+            return;
+        };
+        if drag.pair_px <= 240.0 {
+            return;
+        }
+        let (left, new_left_px, pair_weight) = (
+            drag.left,
+            (drag.left_px + (x - drag.start_x)).clamp(120.0, drag.pair_px - 120.0),
+            drag.pair_weight,
+        );
+        let left_weight = pair_weight * (new_left_px / drag.pair_px);
+        if let Some(pair) = self.groups.get_mut(left..left + 2) {
+            pair[0].width_weight = left_weight;
+            pair[1].width_weight = (pair_weight - left_weight).max(0.05);
+        }
         cx.notify();
     }
 
@@ -6075,7 +6225,10 @@ impl Render for Editor {
         // and the viewport would stay (0, 0) — breaking menu clamping.
         let size = window.viewport_size();
         self.viewport = (f32::from(size.width), f32::from(size.height));
-        self.maybe_reparse(cx);
+        self.window_size = self.viewport;
+        for group_index in 0..self.groups.len() {
+            self.maybe_reparse_group(group_index, cx);
+        }
         self.refresh_folds();
         self.refresh_matches();
         if self.refocus_editor {
@@ -6113,19 +6266,21 @@ impl Render for Editor {
                 .child(self.sidebar_view(cx))
                 .child(self.divider_view(cx));
         }
-        // One column per editor group, equal widths, hairline between them.
-        let group_border = crate::theme::to_rgba(self.theme.ui.border);
+        // One column per editor group, widths by flex weight, with a
+        // draggable divider between neighbours.
         for group_index in 0..self.groups.len() {
+            if group_index > 0 {
+                workspace = workspace.child(self.group_divider_view(group_index - 1, cx));
+            }
             let mut column = gpui::div()
-                .flex_1()
+                .flex_grow(self.groups[group_index].width_weight)
+                .flex_shrink(1.0)
+                .flex_basis(gpui::relative(0.0))
                 .min_w(gpui::px(0.0))
                 .flex()
                 .flex_col()
                 .h_full()
                 .min_h(gpui::px(0.0));
-            if group_index > 0 {
-                column = column.border_l_1().border_color(group_border);
-            }
             if !self.groups[group_index].tabs.is_empty() {
                 column = column.child(self.tab_strip(group_index, cx));
             }
@@ -6181,6 +6336,12 @@ impl Render for Editor {
             .on_mouse_move(
                 cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
                     let x = f32::from(event.position.x);
+                    let hovered = this.gutter_hover_at(event.position);
+                    if hovered != this.gutter_hover {
+                        this.gutter_hover = hovered;
+                        cx.notify();
+                    }
+                    this.group_drag_move(x, cx);
                     this.divider_move(x, cx);
                     this.mouse_drag(event.position, cx);
                 }),
@@ -6192,6 +6353,7 @@ impl Render for Editor {
                     let was_divider_drag = this.divider_dragging;
                     this.divider_dragging = false;
                     this.drag_anchor = None;
+                    this.group_drag = None;
                     if was_divider_drag {
                         this.save_settings_now();
                     }

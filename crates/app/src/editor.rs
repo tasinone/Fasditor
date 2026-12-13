@@ -279,6 +279,17 @@ fn find_node_mut<'a>(nodes: &'a mut [TreeNode], path: &Path) -> Option<&'a mut T
     None
 }
 
+fn collect_expanded(nodes: &[TreeNode], out: &mut Vec<PathBuf>) {
+    for node in nodes {
+        if node.is_dir && node.expanded {
+            out.push(node.path.clone());
+            if let Some(children) = &node.children {
+                collect_expanded(children, out);
+            }
+        }
+    }
+}
+
 fn collapse_all(nodes: &mut [TreeNode]) {
     for node in nodes {
         node.expanded = false;
@@ -855,6 +866,12 @@ pub struct Editor {
     status_seq: u64,
     /// Running live server, when started from the status bar.
     live_server: Option<crate::live_server::LiveServer>,
+    /// Expanded folders awaiting restore as tree levels arrive.
+    pending_expand: Vec<PathBuf>,
+    /// (scroll_line, caret) to apply when a restored tab finishes loading.
+    tab_restore: std::collections::HashMap<u64, (usize, usize)>,
+    /// Last seen window rectangle (refreshed every render), for session saves.
+    window_bounds: Option<fasditor_core::SessionWindow>,
     /// The open title-bar menu, when any.
     open_menu: Option<MenuKind>,
     /// Whether the Appearance flyout is shown (while View is open).
@@ -898,16 +915,23 @@ struct MenuItemRow<'a> {
     in_flyout: bool,
 }
 
+/// Startup data loaded once in main: preferences plus the last session.
+pub struct StartupData {
+    pub settings: Settings,
+    pub session: fasditor_core::Session,
+}
+
 impl Editor {
     pub fn new(
         path: Option<PathBuf>,
         font: EditorFont,
         dark_theme: Arc<Theme>,
         light_theme: Arc<Theme>,
-        settings: Settings,
+        startup: StartupData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let StartupData { settings, session } = startup;
         // A saved theme wins; with none saved, follow the OS appearance.
         let theme_kind = settings.theme.unwrap_or_else(|| {
             if window.appearance() == gpui::WindowAppearance::Light {
@@ -994,6 +1018,9 @@ impl Editor {
             status_message: None,
             status_seq: 0,
             live_server: None,
+            pending_expand: Vec::new(),
+            tab_restore: std::collections::HashMap::new(),
+            window_bounds: None,
             open_menu: None,
             appearance_open: false,
             about_open: false,
@@ -1002,10 +1029,125 @@ impl Editor {
             gutter_hover: false,
             group_drag: None,
         };
+        editor.restore_session(session, cx);
         if let Some(path) = path {
             editor.open_path(path, cx);
         }
         editor
+    }
+
+    /// Restore the previous session: project folder (with expanded
+    /// folders re-opened as tree levels arrive), tabs per group with
+    /// their scroll/caret, and the active group/tab. Files that have
+    /// vanished since are skipped silently.
+    fn restore_session(&mut self, session: fasditor_core::Session, cx: &mut Context<Self>) {
+        if let Some(root) = &session.project_root
+            && root.is_dir()
+        {
+            self.project_root = Some(root.clone());
+            self.pending_expand = session.expanded.clone();
+            self.load_tree_level(None, cx);
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for session_group in &session.groups {
+            let mut group = Group::new();
+            for tab in &session_group.tabs {
+                if !tab.path.is_file() || !seen.insert(tab.path.clone()) {
+                    continue;
+                }
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                if tab.scroll_line > 0 || tab.caret > 0 {
+                    self.tab_restore.insert(id, (tab.scroll_line, tab.caret));
+                }
+                group.tabs.push(Tab {
+                    id,
+                    path: Some(tab.path.clone()),
+                    state: TabState::Loading,
+                });
+                load_in_background(tab.path.clone(), id, cx);
+            }
+            if group.tabs.is_empty() {
+                continue;
+            }
+            group.active = session_group.active.min(group.tabs.len() - 1);
+            groups.push(group);
+        }
+        if !groups.is_empty() {
+            self.groups = groups;
+            self.active_group = session.active_group.min(self.groups.len() - 1);
+            self.switch_group(self.active_group);
+        }
+    }
+
+    /// Snapshot the current state for `session.json` (see core::Session).
+    fn current_session(&self) -> fasditor_core::Session {
+        let groups = self
+            .groups
+            .iter()
+            .map(|group| {
+                let mut saved_active = 0;
+                let mut tabs = Vec::new();
+                for (index, tab) in group.tabs.iter().enumerate() {
+                    // The active index counts persisted tabs only.
+                    if index == group.active {
+                        saved_active = tabs.len();
+                    }
+                    if let Some(path) = &tab.path {
+                        let (scroll_line, caret) = match &tab.state {
+                            TabState::Ready(document) => {
+                                (document.scroll_line, document.selection.head())
+                            }
+                            _ => (0, 0),
+                        };
+                        tabs.push(fasditor_core::SessionTab {
+                            path: path.clone(),
+                            scroll_line,
+                            caret,
+                        });
+                    }
+                }
+                if saved_active >= tabs.len() && !tabs.is_empty() {
+                    saved_active = tabs.len() - 1;
+                }
+                fasditor_core::SessionGroup {
+                    tabs,
+                    active: saved_active,
+                }
+            })
+            .collect();
+        let mut expanded = Vec::new();
+        collect_expanded(&self.tree_roots, &mut expanded);
+        fasditor_core::Session {
+            project_root: self.project_root.clone(),
+            groups,
+            active_group: self.active_group,
+            expanded,
+            window: self.window_bounds.clone(),
+        }
+    }
+
+    fn save_session_now(&mut self) {
+        crate::settings::save_session(&self.current_session());
+    }
+
+    /// Remember the window rectangle (called every render and before
+    /// close) so session saves always carry current bounds.
+    fn cache_window_bounds(&mut self, window: &Window) {
+        let bounds = window.window_bounds();
+        let (rect, maximized) = match bounds {
+            gpui::WindowBounds::Windowed(rect) => (rect, false),
+            gpui::WindowBounds::Maximized(rect) => (rect, true),
+            gpui::WindowBounds::Fullscreen(rect) => (rect, false),
+        };
+        self.window_bounds = Some(fasditor_core::SessionWindow {
+            x: f32::from(rect.origin.x),
+            y: f32::from(rect.origin.y),
+            width: f32::from(rect.size.width),
+            height: f32::from(rect.size.height),
+            maximized,
+        });
     }
 
     /// Open `path` in a tab, or activate its existing tab when it is already
@@ -1032,6 +1174,7 @@ impl Editor {
         });
         group.active = group.tabs.len() - 1;
         load_in_background(path, id, cx);
+        self.save_session_now();
         cx.notify();
     }
 
@@ -1087,6 +1230,7 @@ impl Editor {
         }
         self.title_cache = None;
         self.scroll_caret_into_view();
+        self.save_session_now();
         cx.notify();
     }
 
@@ -1153,6 +1297,7 @@ impl Editor {
         self.viewport = self.groups[self.active_group].viewport;
         self.title_cache = None;
         self.scroll_caret_into_view();
+        self.save_session_now();
     }
 
     fn remove_tab_by_id(&mut self, tab_id: u64) {
@@ -1210,6 +1355,7 @@ impl Editor {
         self.groups.insert(source + 1, new_group);
         self.switch_group(source + 1);
         self.title_cache = None;
+        self.save_session_now();
         cx.notify();
     }
 
@@ -1218,6 +1364,7 @@ impl Editor {
         if index < self.groups.len() {
             self.switch_group(index);
             self.scroll_caret_into_view();
+            self.save_session_now();
             cx.notify();
         }
     }
@@ -1241,7 +1388,9 @@ impl Editor {
         self.selected_path = None;
         self.tree_scroll_line = 0;
         self.sidebar_visible = true;
+        self.pending_expand.clear();
         self.save_settings_now();
+        self.save_session_now();
         self.load_tree_level(None, cx);
         cx.notify();
     }
@@ -1253,6 +1402,7 @@ impl Editor {
         self.tree_loaded = false;
         self.tree_scroll_line = 0;
         self.selected_path = None;
+        self.save_session_now();
         cx.notify();
     }
 
@@ -1290,7 +1440,7 @@ impl Editor {
         entries: Vec<DirEntryInfo>,
         cx: &mut Context<Self>,
     ) {
-        let nodes: Vec<TreeNode> = entries
+        let mut nodes: Vec<TreeNode> = entries
             .into_iter()
             .map(|entry| TreeNode {
                 path: entry.path,
@@ -1300,6 +1450,16 @@ impl Editor {
                 children: None,
             })
             .collect();
+        // Session restore: folders expanded last time open again (and
+        // load their level) as soon as they appear in the tree.
+        let mut to_load: Vec<PathBuf> = Vec::new();
+        for node in &mut nodes {
+            if node.is_dir && self.pending_expand.contains(&node.path) {
+                node.expanded = true;
+                to_load.push(node.path.clone());
+            }
+        }
+        self.pending_expand.retain(|path| !to_load.contains(path));
         match parent {
             None => {
                 self.tree_roots = nodes;
@@ -1310,6 +1470,9 @@ impl Editor {
                     node.children = Some(nodes);
                 }
             }
+        }
+        for path in to_load {
+            self.load_tree_level(Some(path), cx);
         }
         cx.notify();
     }
@@ -1330,6 +1493,7 @@ impl Editor {
         if load {
             self.load_tree_level(Some(path), cx);
         }
+        self.save_session_now();
         cx.notify();
     }
 
@@ -1578,6 +1742,8 @@ impl Editor {
     fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
         collapse_all(&mut self.tree_roots);
         self.tree_scroll_line = 0;
+        self.pending_expand.clear();
+        self.save_session_now();
         cx.notify();
     }
 
@@ -2692,6 +2858,7 @@ impl Editor {
         result: Result<LoadedText, LoadError>,
         cx: &mut Context<Self>,
     ) {
+        let restore = self.tab_restore.remove(&tab_id);
         let Some(tab) = self
             .groups
             .iter_mut()
@@ -2717,6 +2884,11 @@ impl Editor {
                 document.has_bom = loaded.has_bom;
                 document.indent = indent;
                 document.language = language;
+                if let Some((scroll_line, caret)) = restore {
+                    document.scroll_line = scroll_line;
+                    let caret = caret.min(document.buffer.len_chars());
+                    document.selection = Selection::new(caret, caret);
+                }
                 TabState::Ready(Box::new(document))
             }
             Err(error) => TabState::Error { path, error },
@@ -3108,6 +3280,8 @@ impl Editor {
             },
             CloseWindow | Exit => {
                 if self.begin_window_close(window, cx) {
+                    self.cache_window_bounds(window);
+                    self.save_session_now();
                     if let Some(server) = self.live_server.take() {
                         server.stop();
                     }
@@ -3508,6 +3682,8 @@ impl Editor {
             Some((group_index, index)) => self.close_tab(group_index, index, window, cx),
             None => {
                 self.close_window_pending = false;
+                self.cache_window_bounds(window);
+                self.save_session_now();
                 if let Some(server) = self.live_server.take() {
                     server.stop();
                 }
@@ -6547,6 +6723,7 @@ impl Render for Editor {
         let size = window.viewport_size();
         self.viewport = (f32::from(size.width), f32::from(size.height));
         self.window_size = self.viewport;
+        self.cache_window_bounds(window);
         for group_index in 0..self.groups.len() {
             self.maybe_reparse_group(group_index, cx);
         }

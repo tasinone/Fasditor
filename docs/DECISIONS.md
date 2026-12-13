@@ -301,6 +301,43 @@ type. Up to now only the two built-ins existed.
   current theme's type. A saved file that no longer exists falls back
   to the built-in choice.
 
+## 0012 — Session persistence in `session.json`, last window wins
+
+**Date:** 2026-12-14
+**Status:** Accepted (owner request, 2026-12-14)
+
+### Context
+
+Closing and reopening Fasditor lost the working state: project folder,
+open tabs (and their groups), expanded tree folders, per-tab
+scroll/caret, and the window rectangle. Preferences already persist in
+`settings.json`; the session is bulkier, changes for different reasons,
+and with several windows open (each window is its own process — New
+Window spawns a new instance) must not let one window's cosmetic change
+clobber another's tab list.
+
+### Decision
+
+A core `Session` struct persisted as `session.json` next to
+`settings.json`, written on every session-relevant change (tab
+open/close/activate, split, folder open/close, tree expand/collapse)
+and once more with fresh window bounds on window close. Restore happens
+at startup before any CLI file argument opens; vanished files/folders
+are skipped silently. Untitled tabs and unsaved buffer contents are
+never persisted. Concurrent windows race by design: the last save wins,
+which is the owner's "remember the last window state" rule. Temp files
+carry the pid so simultaneous saves cannot corrupt each other.
+
+### Consequences
+
+- Window rectangles are validated against connected displays at
+  restore; an off-screen rectangle (unplugged monitor) re-centers at
+  the saved size instead of stranding the window.
+- Renaming a file in the sidebar updates the persisted path at the next
+  session save, not instantly.
+- Preferences (`settings.json`) and session (`session.json`) stay
+  separate files, so neither write can clobber the other's data.
+
 ### Consequences
 
 - New transitive dependencies: `ascii`, `chunked_transfer`, `httpdate`,

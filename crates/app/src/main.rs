@@ -52,6 +52,39 @@ impl gpui::AssetSource for EmbeddedAssets {
     }
 }
 
+/// Window bounds for the first window: the last session's rectangle when
+/// it still lands on a connected display (a monitor unplugged since then
+/// must not strand the window off-screen), else a centered default.
+fn restored_bounds(cx: &App, saved: Option<&fasditor_core::SessionWindow>) -> WindowBounds {
+    let Some(saved) = saved else {
+        return WindowBounds::Windowed(Bounds::centered(None, size(px(900.0), px(600.0)), cx));
+    };
+    let size = size(px(saved.width.max(760.0)), px(saved.height.max(420.0)));
+    let centre = (saved.x + saved.width / 2.0, saved.y + saved.height / 2.0);
+    let on_screen = cx.displays().iter().any(|display| {
+        let visible = display.visible_bounds();
+        let left = f32::from(visible.origin.x);
+        let top = f32::from(visible.origin.y);
+        centre.0 >= left
+            && centre.0 < left + f32::from(visible.size.width)
+            && centre.1 >= top
+            && centre.1 < top + f32::from(visible.size.height)
+    });
+    let bounds = if on_screen {
+        Bounds {
+            origin: gpui::point(px(saved.x), px(saved.y)),
+            size,
+        }
+    } else {
+        Bounds::centered(None, size, cx)
+    };
+    if saved.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
 fn main() {
     // The first positional argument is the file to open; anything else is ignored for now.
     let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
@@ -78,13 +111,15 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            // Loaded once; the editor owns it and writes it back on change.
+            // Loaded once; the editor owns them and writes them back on change.
             let settings = settings::load_settings();
-            let bounds = Bounds::centered(None, size(px(900.0), px(600.0)), cx);
+            let session = settings::load_session();
+            let session_window = session.window.clone();
+            let window_bounds = restored_bounds(cx, session_window.as_ref());
 
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     // Menus, tab arrows and window buttons must never overlap.
                     window_min_size: Some(size(px(760.0), px(420.0))),
                     // GPUI has no top-level `title`; the title lives on the titlebar
@@ -103,7 +138,10 @@ fn main() {
                             editor_font,
                             dark.clone(),
                             light.clone(),
-                            settings.clone(),
+                            editor::StartupData {
+                                settings: settings.clone(),
+                                session: session.clone(),
+                            },
                             window,
                             cx,
                         )

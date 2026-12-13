@@ -237,3 +237,44 @@ code uses it yet — it binds at packaging time (Linux `.desktop` file name,
 macOS bundle id, installer identity). Changing it after a first release
 would make the OS treat Fasditor as a different app, so it is settled now,
 before any packaging exists.
+
+## 0010 — `tiny_http` crate for the live server
+
+**Date:** 2026-12-13
+**Status:** Accepted (owner proposal, 2026-12-13)
+
+### Context
+
+AGENTS.md section 8: the live server starts only on demand, serves the
+project folder on `127.0.0.1`, stops completely when stopped (no thread, no
+socket, no timer), and has no file watcher — saving a file inside the editor
+triggers a browser reload. Section 7 adds the safety rules: files only, no
+dotfiles, no `..`, no symlink escapes, GET and HEAD only, Host header must be
+localhost. That is the only network code allowed in the app.
+
+### Decision
+
+Add `tiny_http = "0.12"` (locked 0.12.0, MIT OR Apache-2.0) to
+`fasditor-app` only. Server code lives in `crates/app/src/live_server.rs`.
+
+- Bound to `127.0.0.1:5500` on demand, synchronously at start so a taken
+  port reports immediately; the serving loop runs on a background thread
+  with `recv_timeout` and checks an `Arc<AtomicBool>` stop flag. Stopping
+  ends the thread and frees the socket — nothing remains while off.
+- Served root is the project folder (fallback: the active file's folder).
+- Reload without a watcher: a save-counter endpoint
+  (`/__fasditor_version`) is bumped by every successful in-editor save, and
+  a small script injected into served HTML polls it and reloads the page
+  when the counter changes.
+- HTML larger than 1 MB is served untouched (no injection) to bound memory.
+
+### Consequences
+
+- New transitive dependencies: `ascii`, `chunked_transfer`, `httpdate`,
+  `log` (already present via `trash`). All permissively licensed; see
+  `THIRD_PARTY_LICENSES.md`.
+- Binary-size cost is to be measured at the next release build and recorded
+  in `docs/PERF.md`.
+- std-only hand-rolled HTTP was rejected: request parsing, header handling
+  and connection edge cases are exactly the code a maintained crate already
+  handles, and the safety rules are easier to audit on top of it.

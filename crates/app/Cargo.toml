@@ -20,6 +20,9 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 # Recycle-bin deletes (never permanent): see docs/DECISIONS.md 0007.
 trash = "5"
 
+# Live server HTTP serving (the only network code): see docs/DECISIONS.md 0010.
+tiny_http = "0.12"
+
 tree-sitter = "0.23"
 tree-sitter-html = { version = "0.23", optional = true }
 tree-sitter-css = { version = "0.23", optional = true }

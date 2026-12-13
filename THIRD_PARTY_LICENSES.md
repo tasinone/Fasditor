@@ -58,6 +58,13 @@ the crate sources.
 - License: MIT. Used only at build time to embed `assets/icon.ico` into the
   Windows executable; no winresource code ships in the binary.
 
+### tiny_http 0.12.0
+
+- Copyright: tiny_http contributors (https://github.com/tomaka/tiny-http).
+- License: MIT OR Apache-2.0. Powers the live server (`127.0.0.1` only,
+  started on demand). Its transitive dependencies are `ascii`,
+  `chunked_transfer`, `httpdate` and `log`, all MIT/Apache-2.0.
+
 ### Rust standard library and crates.io dependencies
 
 All other dependencies are pulled from crates.io under their own licenses; run

@@ -829,6 +829,8 @@ pub struct Editor {
     /// Latest status-bar message, when any (auto-expires via a timer task).
     status_message: Option<StatusMessage>,
     status_seq: u64,
+    /// Running live server, when started from the status bar.
+    live_server: Option<crate::live_server::LiveServer>,
     /// The open title-bar menu, when any.
     open_menu: Option<MenuKind>,
     /// Whether the Appearance flyout is shown (while View is open).
@@ -932,6 +934,7 @@ impl Editor {
             pending_delete: None,
             status_message: None,
             status_seq: 0,
+            live_server: None,
             open_menu: None,
             appearance_open: false,
             about_open: false,
@@ -1464,6 +1467,37 @@ impl Editor {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Start or stop the live server (status bar play/stop button and the
+    /// `Live: <port>` segment both land here).
+    fn toggle_live_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(server) = self.live_server.take() {
+            server.stop();
+            self.set_status_message("Live server stopped", false, cx);
+            return;
+        }
+        let root = self.project_root.clone().or_else(|| {
+            self.document()
+                .and_then(|document| document.path.clone())
+                .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        });
+        let Some(root) = root else {
+            self.set_status_message("Open a folder to start the live server", true, cx);
+            return;
+        };
+        match crate::live_server::LiveServer::start(&root) {
+            Ok(server) => {
+                let port = server.port;
+                self.live_server = Some(server);
+                self.set_status_message(
+                    format!("Live server running on http://127.0.0.1:{port}"),
+                    false,
+                    cx,
+                );
+            }
+            Err(message) => self.set_status_message(message, true, cx),
+        }
     }
 
     /// Toggle the active buffer's line ending; marks the tab modified.
@@ -2866,6 +2900,9 @@ impl Editor {
         };
         match outcome {
             Outcome::Saved => {
+                if let Some(server) = &self.live_server {
+                    server.bump();
+                }
                 let completes_close = self
                     .pending_close
                     .as_ref()
@@ -3011,6 +3048,9 @@ impl Editor {
             },
             CloseWindow | Exit => {
                 if self.begin_window_close(window, cx) {
+                    if let Some(server) = self.live_server.take() {
+                        server.stop();
+                    }
                     window.remove_window();
                 }
             }
@@ -3364,6 +3404,9 @@ impl Editor {
             Some((group_index, index)) => self.close_tab(group_index, index, window, cx),
             None => {
                 self.close_window_pending = false;
+                if let Some(server) = self.live_server.take() {
+                    server.stop();
+                }
                 window.remove_window();
             }
         }
@@ -5777,6 +5820,26 @@ impl Editor {
                 .child(gpui::SharedString::from(message)),
         );
 
+        if let Some(server) = &self.live_server {
+            let port = server.port;
+            bar = bar.child(
+                gpui::div()
+                    .id("status-live")
+                    .flex_none()
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .hover(|style| style.bg(hover_bg))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_live_server(cx);
+                    }))
+                    .child(gpui::SharedString::from(format!("Live: {port}"))),
+            );
+        }
+
         if let Some((_, ending, indent, language)) = &doc_segments {
             bar = bar
                 .child(
@@ -5817,14 +5880,16 @@ impl Editor {
                 );
         }
 
-        bar.child(self.status_icon_button(
-            cx,
-            "status-play",
-            include_bytes!("../../../assets/icons/play.svg"),
-            |this, _window, cx| {
-                this.set_status_message("Live server arrives in M4", false, cx);
-            },
-        ))
+        let play_icon: &[u8] = if self.live_server.is_some() {
+            include_bytes!("../../../assets/icons/stop.svg")
+        } else {
+            include_bytes!("../../../assets/icons/play.svg")
+        };
+        bar.child(
+            self.status_icon_button(cx, "status-play", play_icon, |this, _window, cx| {
+                this.toggle_live_server(cx);
+            }),
+        )
         .child(self.status_icon_button(
             cx,
             "status-terminal",

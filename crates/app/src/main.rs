@@ -5,6 +5,7 @@ mod editor;
 mod editor_element;
 mod font;
 mod highlight;
+mod live_server;
 mod settings;
 mod theme;
 

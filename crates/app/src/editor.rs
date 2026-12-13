@@ -478,6 +478,14 @@ struct PendingDelete {
     error: Option<String>,
 }
 
+/// One transient status-bar message. `seq` identifies the latest message
+/// so an older expiry timer cannot clear a newer one.
+struct StatusMessage {
+    text: String,
+    seq: u64,
+    is_error: bool,
+}
+
 /// The open sidebar context menu: the row it belongs to and where (in
 /// window coordinates) the right-click happened.
 struct ContextMenuState {
@@ -606,6 +614,9 @@ pub struct Editor {
     context_menu: Option<ContextMenuState>,
     /// File/folder whose delete awaits confirmation in the modal.
     pending_delete: Option<PendingDelete>,
+    /// Latest status-bar message, when any (auto-expires via a timer task).
+    status_message: Option<StatusMessage>,
+    status_seq: u64,
 }
 
 impl Editor {
@@ -646,6 +657,8 @@ impl Editor {
             hovered_close_tab: None,
             context_menu: None,
             pending_delete: None,
+            status_message: None,
+            status_seq: 0,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -1035,11 +1048,69 @@ impl Editor {
                     self.selected_path = path.parent().map(|p| p.to_path_buf());
                 }
                 self.load_tree_level(path.parent().map(|p| p.to_path_buf()), cx);
+                let deleted_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("item");
+                self.set_status_message(
+                    format!("Moved {deleted_name} to the Recycle Bin"),
+                    false,
+                    cx,
+                );
                 self.title_cache = None;
                 self.refocus_editor = true;
                 cx.notify();
             }
         }
+    }
+
+    /// Show a transient status-bar message: notices expire after 3 s,
+    /// errors after 6 s. The expiry is one finite timer task per message
+    /// (allowed idle work, see DECISIONS 0005); `seq` stops an older timer
+    /// from clearing a newer message.
+    fn set_status_message(
+        &mut self,
+        text: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_seq += 1;
+        let seq = self.status_seq;
+        self.status_message = Some(StatusMessage {
+            text: text.into(),
+            seq,
+            is_error,
+        });
+        let secs = if is_error { 6 } else { 3 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(secs))
+                .await;
+            this.update(cx, |view, cx| {
+                if view.status_message.as_ref().map(|m| m.seq) == Some(seq) {
+                    view.status_message = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Toggle the active buffer's line ending; marks the tab modified.
+    /// Stored text is untouched — the next save normalizes to the new style.
+    fn toggle_line_ending(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let next = match document.buffer.line_ending() {
+            fasditor_core::LineEnding::Lf => fasditor_core::LineEnding::CrLf,
+            fasditor_core::LineEnding::CrLf => fasditor_core::LineEnding::Lf,
+        };
+        document.buffer.set_line_ending(next);
+        document.history.mark_modified();
+        cx.notify();
     }
 
     fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
@@ -1313,6 +1384,7 @@ impl Editor {
                     self.selected_path = Some(path.clone());
                     self.load_tree_level(Some(dir), cx);
                     self.open_path(path, cx);
+                    self.set_status_message(format!("Created {name}"), false, cx);
                 }
                 Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
             },
@@ -1324,6 +1396,7 @@ impl Editor {
                     }
                     self.selected_path = Some(path);
                     self.load_tree_level(Some(dir), cx);
+                    self.set_status_message(format!("Created folder {name}"), false, cx);
                 }
                 Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
             },
@@ -1343,6 +1416,7 @@ impl Editor {
                         let parent = old.parent().map(|p| p.to_path_buf());
                         self.close_prompt(window, cx);
                         self.load_tree_level(parent, cx);
+                        self.set_status_message(format!("Renamed to {name}"), false, cx);
                     }
                     Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
                 }
@@ -2084,8 +2158,8 @@ impl Editor {
     /// Fold a finished background save back into its tab. The saved marker
     /// only advances when the buffer still holds exactly what was written, so
     /// typing during the save keeps the document marked modified. A failed save
-    /// leaves the modified flag set and logs the technical detail; the short
-    /// user-facing message arrives with the M3 status bar. When the save
+    /// leaves the modified flag set, logs the technical detail, and shows a
+    /// short message in the modal or the status bar. When the save
     /// belonged to a pending close confirmation, success completes the close.
     fn apply_save_result(
         &mut self,
@@ -2124,15 +2198,20 @@ impl Editor {
                     self.pending_close = None;
                     self.remove_tab_by_id(tab_id);
                     self.refocus_editor = true;
+                } else if let Some(title) = self.tab_document(tab_id).map(|d| d.title.clone()) {
+                    self.set_status_message(format!("Saved {title}"), false, cx);
                 }
             }
             Outcome::ChangedDuringSave => {}
             Outcome::Failed(error) => {
                 eprintln!("Fasditor: could not save: {error}");
+                let message = format!("Could not save the file. ({error})");
                 if let Some(pending) = &mut self.pending_close
                     && pending.tab_id == tab_id
                 {
-                    pending.error = Some(format!("Could not save the file. ({error})"));
+                    pending.error = Some(message);
+                } else {
+                    self.set_status_message(message, true, cx);
                 }
             }
         }
@@ -3562,6 +3641,204 @@ impl Editor {
         bar.into_any_element()
     }
 
+    fn status_icon_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        icon: &'static [u8],
+        on_click: impl Fn(&mut Editor, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        gpui::div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .w(gpui::px(26.0))
+            .h_full()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(hover_bg))
+            .on_click(cx.listener(move |this, _event, window, cx| on_click(this, window, cx)))
+            .child(
+                gpui::svg()
+                    .data(icon)
+                    .size(gpui::px(14.0))
+                    .text_color(muted),
+            )
+    }
+
+    /// The status bar (chrome surface): sidebar toggle, line/column,
+    /// transient message area, then line ending / indentation / language
+    /// and the play/terminal icons on the right. Document segments hide
+    /// when no tab is ready. Play and terminal arrive with M4; until then
+    /// their buttons say so in the message area.
+    fn status_bar_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chrome = crate::theme::to_rgba(self.theme.ui.chrome);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        let error_color = crate::theme::to_rgba(self.theme.ui.error);
+
+        let mut bar = gpui::div()
+            .id("status-bar")
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(gpui::px(24.0))
+            .items_center()
+            .bg(chrome)
+            .border_t_1()
+            .border_color(border)
+            .text_size(gpui::px(12.0))
+            // Clicks here must not fall through to the editor caret logic.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                gpui::div()
+                    .id("status-sidebar-toggle")
+                    .flex()
+                    .flex_none()
+                    .w(gpui::px(26.0))
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hover_bg))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.sidebar_visible = !this.sidebar_visible;
+                        this.context_menu = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        gpui::svg()
+                            .data(include_bytes!("../../../assets/icons/panel-left.svg"))
+                            .size(gpui::px(14.0))
+                            .text_color(if self.sidebar_visible { text } else { muted }),
+                    ),
+            );
+
+        let doc_segments = self.document().map(|document| {
+            let head = document.selection.head();
+            let line = document.buffer.line_of(head);
+            let column = head - document.buffer.line_content_bounds(line).start + 1;
+            let indent = match &document.indent {
+                fasditor_core::Indent::Spaces(n) => format!("Spaces: {n}"),
+                fasditor_core::Indent::Tabs => "Tabs".to_string(),
+            };
+            let ending = match document.buffer.line_ending() {
+                fasditor_core::LineEnding::Lf => "LF",
+                fasditor_core::LineEnding::CrLf => "CRLF",
+            };
+            (
+                format!("Line {}, Column {}", line + 1, column),
+                ending,
+                indent,
+                document.language.display_name().to_string(),
+            )
+        });
+        if let Some((line_col, ..)) = &doc_segments {
+            bar = bar.child(
+                gpui::div()
+                    .id("status-line-col")
+                    .flex_none()
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .hover(|style| style.bg(hover_bg))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_go_to_line(window, cx);
+                    }))
+                    .child(gpui::SharedString::from(line_col.clone())),
+            );
+        }
+
+        let (message, message_color) = match &self.status_message {
+            Some(message) => (
+                message.text.clone(),
+                if message.is_error { error_color } else { text },
+            ),
+            None => (String::new(), text),
+        };
+        bar = bar.child(
+            gpui::div()
+                .id("status-message")
+                .flex_1()
+                .h_full()
+                .px_2()
+                .flex()
+                .items_center()
+                .text_color(message_color)
+                .child(gpui::SharedString::from(message)),
+        );
+
+        if let Some((_, ending, indent, language)) = &doc_segments {
+            bar = bar
+                .child(
+                    gpui::div()
+                        .id("status-ending")
+                        .flex_none()
+                        .h_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .hover(|style| style.bg(hover_bg))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_line_ending(cx);
+                        }))
+                        .child(gpui::SharedString::from(*ending)),
+                )
+                .child(
+                    gpui::div()
+                        .flex_none()
+                        .h_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_color(muted)
+                        .child(gpui::SharedString::from(indent.as_str())),
+                )
+                .child(
+                    gpui::div()
+                        .flex_none()
+                        .h_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_color(muted)
+                        .child(gpui::SharedString::from(language.as_str())),
+                );
+        }
+
+        bar.child(self.status_icon_button(
+            cx,
+            "status-play",
+            include_bytes!("../../../assets/icons/play.svg"),
+            |this, _window, cx| {
+                this.set_status_message("Live server arrives in M4", false, cx);
+            },
+        ))
+        .child(self.status_icon_button(
+            cx,
+            "status-terminal",
+            include_bytes!("../../../assets/icons/terminal.svg"),
+            |this, _window, cx| {
+                this.set_status_message("Terminal button arrives in M4", false, cx);
+            },
+        ))
+    }
+
     fn context_menu_item(
         &self,
         cx: &mut Context<Self>,
@@ -4142,6 +4419,7 @@ impl Render for Editor {
             )
             .child(workspace)
             .children(self.prompt.is_some().then(|| self.prompt_bar(cx)))
+            .child(self.status_bar_view(cx))
             .children(
                 self.pending_close
                     .is_some()

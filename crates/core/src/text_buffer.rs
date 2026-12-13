@@ -32,6 +32,13 @@ impl TextBuffer {
         self.line_ending
     }
 
+    /// Set the line ending style used when saving. Stored text is untouched;
+    /// saving normalizes every ending to this style, so toggling converts
+    /// the file on the next save.
+    pub fn set_line_ending(&mut self, ending: LineEnding) {
+        self.line_ending = ending;
+    }
+
     /// Number of lines. A rope always reports at least one line, even when empty.
     pub fn line_count(&self) -> usize {
         self.rope.len_lines()
@@ -220,6 +227,16 @@ mod tests {
     fn line_ending_strings() {
         assert_eq!(LineEnding::Lf.as_str(), "\n");
         assert_eq!(LineEnding::CrLf.as_str(), "\r\n");
+    }
+
+    #[test]
+    fn set_line_ending_changes_style_without_touching_text() {
+        let mut buffer = TextBuffer::from_string("a\r\nb\r\n".to_string());
+        assert_eq!(buffer.line_ending(), LineEnding::CrLf);
+        buffer.set_line_ending(LineEnding::Lf);
+        assert_eq!(buffer.line_ending(), LineEnding::Lf);
+        assert_eq!(buffer.line(0), "a");
+        assert_eq!(buffer.line_count(), 3);
     }
 
     #[test]

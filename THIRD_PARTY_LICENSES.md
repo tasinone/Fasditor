@@ -52,6 +52,12 @@ the crate sources.
   files and folders to the Recycle Bin / freedesktop trash, never to erase
   them permanently.
 
+### winresource 0.1.34 (build-time only, Windows)
+
+- Copyright: winresource contributors (https://github.com/BenjaminRi/winresource).
+- License: MIT. Used only at build time to embed `assets/icon.ico` into the
+  Windows executable; no winresource code ships in the binary.
+
 ### Rust standard library and crates.io dependencies
 
 All other dependencies are pulled from crates.io under their own licenses; run

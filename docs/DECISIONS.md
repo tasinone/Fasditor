@@ -195,3 +195,31 @@ and the modal warns explicitly when a closing tab has unsaved changes.
   in `docs/PERF.md`.
 - Permanent deletion remains impossible through this path by construction:
   the only call site uses `trash::delete`.
+
+## 0008 — `winresource` build-dependency for the Windows exe icon
+
+**Date:** 2026-12-13
+**Status:** Accepted (owner approval, 2026-12-13)
+
+### Context
+
+The app logo is `app-logo.png` at the repo root; the previous Tauri build
+generated a multi-size `src-tauri/icons/icon.ico` from it. Cargo has no
+equivalent icon generation, and a Windows exe needs its icon embedded as a
+resource at build time or it shows the default Rust icon in Explorer and
+the taskbar.
+
+### Decision
+
+Extract the existing `icon.ico` to `assets/icon.ico` (regenerate manually
+if the logo changes) and embed it from `crates/app/build.rs` with
+`winresource = "0.1"` (locked 0.1.34, MIT) as a Windows-only
+build-dependency. No runtime code depends on it; Linux packaging will use
+the PNG through a `.desktop` file later.
+
+### Consequences
+
+- Build-time only: requires the Windows SDK resource compiler, already
+  needed to build GPUI on Windows. A failed embed fails the build loudly
+  instead of shipping the wrong icon.
+- Recorded in `THIRD_PARTY_LICENSES.md`.

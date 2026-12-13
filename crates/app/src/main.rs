@@ -5,12 +5,11 @@ mod editor;
 mod editor_element;
 mod font;
 mod highlight;
+mod settings;
 mod theme;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-
-use fasditor_core::ThemeKind;
 
 // `prelude` brings `AppContext::new` and `TaskExt::detach_and_log_err` into scope.
 use gpui::{
@@ -78,6 +77,8 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            // Loaded once; the editor owns it and writes it back on change.
+            let settings = settings::load_settings();
             let bounds = Bounds::centered(None, size(px(900.0), px(600.0)), cx);
 
             cx.open_window(
@@ -95,20 +96,13 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    // First launch follows the OS appearance (persisting the choice
-                    // comes with the settings step).
-                    let initial = if window.appearance() == gpui::WindowAppearance::Light {
-                        ThemeKind::Light
-                    } else {
-                        ThemeKind::Dark
-                    };
                     let editor = cx.new(|cx| {
                         Editor::new(
                             path.clone(),
                             editor_font,
                             dark.clone(),
                             light.clone(),
-                            initial,
+                            settings.clone(),
                             window,
                             cx,
                         )

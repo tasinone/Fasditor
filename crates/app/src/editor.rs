@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use fasditor_core::{
     Change, DirEntryInfo, EditKind, FileError, History, Indent, Language, LoadedText,
-    SearchOptions, Selection, TextBuffer, Theme, ThemeKind, create_folder, create_new_file,
-    detect_indent, edit, list_dir, movement, normalize_line_endings, read_text_file, rename_path,
-    save_text_file, validate_name,
+    SearchOptions, Selection, Settings, TextBuffer, Theme, ThemeKind, create_folder,
+    create_new_file, detect_indent, edit, list_dir, movement, normalize_line_endings,
+    read_text_file, rename_path, save_text_file, validate_name,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
@@ -581,6 +581,8 @@ pub struct Editor {
     pub theme: Arc<Theme>,
     /// Which built-in theme is active (both are kept loaded for switching).
     theme_kind: ThemeKind,
+    /// Persisted user preferences; written back whenever one changes.
+    settings: Settings,
     dark_theme: Arc<Theme>,
     light_theme: Arc<Theme>,
     /// Viewport size in logical pixels, refreshed every paint.
@@ -648,10 +650,20 @@ impl Editor {
         font: EditorFont,
         dark_theme: Arc<Theme>,
         light_theme: Arc<Theme>,
-        theme_kind: ThemeKind,
+        settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // A saved theme wins; with none saved, follow the OS appearance.
+        let theme_kind = settings.theme.unwrap_or_else(|| {
+            if window.appearance() == gpui::WindowAppearance::Light {
+                ThemeKind::Light
+            } else {
+                ThemeKind::Dark
+            }
+        });
+        let sidebar_visible = settings.sidebar_visible;
+        let sidebar_width = settings.sidebar_width;
         let theme = match theme_kind {
             ThemeKind::Dark => dark_theme.clone(),
             ThemeKind::Light => light_theme.clone(),
@@ -666,6 +678,7 @@ impl Editor {
             font,
             theme,
             theme_kind,
+            settings,
             dark_theme,
             light_theme,
             viewport: (0.0, 0.0),
@@ -676,8 +689,8 @@ impl Editor {
             tree_loaded: false,
             selected_path: None,
             tree_scroll_line: 0,
-            sidebar_visible: true,
-            sidebar_width: 240.0,
+            sidebar_visible,
+            sidebar_width,
             divider_dragging: false,
             drag_anchor: None,
             prompt: None,
@@ -851,6 +864,7 @@ impl Editor {
         self.selected_path = None;
         self.tree_scroll_line = 0;
         self.sidebar_visible = true;
+        self.save_settings_now();
         self.load_tree_level(None, cx);
         cx.notify();
     }
@@ -2470,10 +2484,7 @@ impl Editor {
                 window.focus(&self.modal_handle, cx);
                 cx.notify();
             }
-            ToggleSidebar => {
-                self.sidebar_visible = !self.sidebar_visible;
-                cx.notify();
-            }
+            ToggleSidebar => self.toggle_sidebar(cx),
             ToggleTheme => {
                 let next = match self.theme_kind {
                     ThemeKind::Dark => ThemeKind::Light,
@@ -2525,7 +2536,25 @@ impl Editor {
             ThemeKind::Dark => self.dark_theme.clone(),
             ThemeKind::Light => self.light_theme.clone(),
         };
+        self.settings.theme = Some(kind);
+        crate::settings::save_settings(&self.settings);
         cx.notify();
+    }
+
+    /// Show or hide the sidebar (status-bar icon and Ctrl+B share this).
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        self.save_settings_now();
+        cx.notify();
+    }
+
+    /// Sync the live sidebar fields into the settings struct and write the
+    /// file. Called only on discrete changes (toggle, drag end, reset),
+    /// never during a drag, so saving stays rare.
+    fn save_settings_now(&mut self) {
+        self.settings.sidebar_visible = self.sidebar_visible;
+        self.settings.sidebar_width = self.sidebar_width;
+        crate::settings::save_settings(&self.settings);
     }
 
     /// Start closing the window. Returns true when the close may proceed
@@ -3619,6 +3648,7 @@ impl Editor {
                     if event.click_count >= 2 {
                         this.sidebar_width = 240.0;
                         this.divider_dragging = false;
+                        this.save_settings_now();
                     } else {
                         this.divider_dragging = true;
                     }
@@ -4232,11 +4262,16 @@ impl Editor {
                     }
                 }
             }))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                if enabled && let Some(id) = id {
-                    this.dispatch_command(id, window, cx);
-                }
-            }))
+            // Act on press, not click: dispatching closes the menu (unmounting
+            // this item), so a click event would never land.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    if enabled && let Some(id) = id {
+                        this.dispatch_command(id, window, cx);
+                    }
+                }),
+            )
             .child(
                 gpui::div()
                     .flex_none()
@@ -4314,48 +4349,65 @@ impl Editor {
             let checked = self.menu_checked(def.id);
             let enabled = self.menu_enabled(def.id);
             card = card.child(self.menu_item(cx, def, index, checked, enabled, false));
-            if def.id == Some(CommandId::Appearance) && self.appearance_open {
-                let mut flyout = gpui::div()
-                    .id("menu-appearance-flyout")
-                    .absolute()
-                    .left(gpui::px(220.0))
-                    .top(gpui::px(2.0))
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(gpui::px(200.0))
-                    .p_1()
-                    .bg(panel)
-                    .border_1()
-                    .border_color(border);
-                let mut fly_index = 100;
-                for fid in [
-                    CommandId::AppearanceDark,
-                    CommandId::AppearanceLight,
-                    CommandId::OpenThemesFolder,
-                ] {
-                    if fid == CommandId::OpenThemesFolder {
-                        flyout = flyout.child(
-                            gpui::div()
-                                .flex_none()
-                                .h(gpui::px(1.0))
-                                .mx_2()
-                                .my_1()
-                                .bg(border),
-                        );
-                    }
-                    if let Some(fdef) = crate::commands::COMMANDS.iter().find(|d| d.id == Some(fid))
-                    {
-                        let fchecked = self.menu_checked(Some(fid));
-                        flyout =
-                            flyout.child(self.menu_item(cx, fdef, fly_index, fchecked, true, true));
-                        fly_index += 1;
-                    }
-                }
-                card = card.child(flyout);
-            }
         }
-        card.into_any_element()
+        // The Theme flyout is a sibling of the card, inside a full-window
+        // layer: as a child of the card it sticks out past the card's right
+        // edge, and GPUI hit-testing prunes subtrees outside the parent
+        // hitbox, so its items would never receive presses.
+        let mut layers = gpui::div()
+            .id("menu-dropdown-layer")
+            .absolute()
+            .top(gpui::px(0.0))
+            .left(gpui::px(0.0))
+            .w_full()
+            .h_full()
+            .child(card);
+        if kind == MenuKind::View && self.appearance_open {
+            let mut flyout = gpui::div()
+                .id("menu-appearance-flyout")
+                .absolute()
+                .left(gpui::px(x + 220.0))
+                .top(gpui::px(TITLE_BAR_HEIGHT + 2.0))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(gpui::px(200.0))
+                .p_1()
+                .bg(panel)
+                .border_1()
+                .border_color(border)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|_this, _event, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                );
+            let mut fly_index = 100;
+            for fid in [
+                CommandId::AppearanceDark,
+                CommandId::AppearanceLight,
+                CommandId::OpenThemesFolder,
+            ] {
+                if fid == CommandId::OpenThemesFolder {
+                    flyout = flyout.child(
+                        gpui::div()
+                            .flex_none()
+                            .h(gpui::px(1.0))
+                            .mx_2()
+                            .my_1()
+                            .bg(border),
+                    );
+                }
+                if let Some(fdef) = crate::commands::COMMANDS.iter().find(|d| d.id == Some(fid)) {
+                    let fchecked = self.menu_checked(Some(fid));
+                    flyout =
+                        flyout.child(self.menu_item(cx, fdef, fly_index, fchecked, true, true));
+                    fly_index += 1;
+                }
+            }
+            layers = layers.child(flyout);
+        }
+        layers.into_any_element()
     }
 
     /// About modal: app name and version, closed by Esc/Enter or the button.
@@ -4531,9 +4583,8 @@ impl Editor {
                     .cursor_pointer()
                     .hover(|style| style.bg(hover_bg))
                     .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.sidebar_visible = !this.sidebar_visible;
                         this.context_menu = None;
-                        cx.notify();
+                        this.toggle_sidebar(cx);
                     }))
                     .child(
                         gpui::svg()
@@ -5238,8 +5289,12 @@ impl Render for Editor {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     let was_dragging = this.divider_dragging || this.drag_anchor.is_some();
+                    let was_divider_drag = this.divider_dragging;
                     this.divider_dragging = false;
                     this.drag_anchor = None;
+                    if was_divider_drag {
+                        this.save_settings_now();
+                    }
                     if was_dragging {
                         cx.notify();
                     }

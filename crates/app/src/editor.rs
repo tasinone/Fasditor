@@ -658,6 +658,25 @@ fn spawn_terminal(dir: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// Open `dir` itself in the OS file manager. (Revealing a folder instead
+/// would select it inside its parent window, which reads as "wrong
+/// folder opened".)
+#[cfg(windows)]
+fn open_folder_window(dir: &Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn open_folder_window(dir: &Path) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+}
+
 /// Spawn a common Linux terminal in `dir` (first one found wins).
 #[cfg(not(windows))]
 fn spawn_terminal(dir: &Path) -> std::io::Result<()> {
@@ -783,6 +802,11 @@ pub struct Editor {
     settings: Settings,
     dark_theme: Arc<Theme>,
     light_theme: Arc<Theme>,
+    /// Themes loaded from the themes folder, sorted by name.
+    user_themes: Vec<crate::theme::UserTheme>,
+    /// File name of the active user theme, when one is active (then
+    /// `theme_kind` describes that theme's type, not a built-in pick).
+    active_user_theme: Option<String>,
     /// Viewport size in logical pixels, refreshed every paint.
     pub viewport: (f32, f32),
     /// Whole-window size in logical pixels, refreshed every render
@@ -864,6 +888,16 @@ struct GroupDrag {
     pair_weight: f32,
 }
 
+/// One rendered menu row: a static command or a dynamic user-theme entry.
+struct MenuItemRow<'a> {
+    id: Option<CommandId>,
+    label: &'a str,
+    shortcut_label: &'a str,
+    checked: bool,
+    enabled: bool,
+    in_flyout: bool,
+}
+
 impl Editor {
     pub fn new(
         path: Option<PathBuf>,
@@ -892,9 +926,32 @@ impl Editor {
             font.advance = crate::font::advance_at(cx, &font.family, font_size)
                 .unwrap_or_else(|| font.advance * font_size / FONT_SIZE);
         }
-        let theme = match theme_kind {
-            ThemeKind::Dark => dark_theme.clone(),
-            ThemeKind::Light => light_theme.clone(),
+        // User themes load before the active theme is picked so a saved
+        // user theme can be restored; a missing file falls back to the
+        // built-in choice above.
+        let user_themes = crate::settings::themes_dir()
+            .map(|dir| crate::theme::load_user_themes(&dir, &dark_theme, &light_theme))
+            .unwrap_or_default();
+        let (theme, theme_kind, active_user_theme) = match settings
+            .theme_file
+            .as_ref()
+            .and_then(|file| user_themes.iter().position(|user| &user.file_name == file))
+        {
+            Some(index) => {
+                let user = &user_themes[index];
+                (
+                    user.theme.clone(),
+                    user.theme.kind,
+                    Some(user.file_name.clone()),
+                )
+            }
+            None => {
+                let theme = match theme_kind {
+                    ThemeKind::Dark => dark_theme.clone(),
+                    ThemeKind::Light => light_theme.clone(),
+                };
+                (theme, theme_kind, None)
+            }
         };
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -910,6 +967,8 @@ impl Editor {
             settings,
             dark_theme,
             light_theme,
+            user_themes,
+            active_user_theme,
             viewport: (0.0, 0.0),
             window_size: (0.0, 0.0),
             line_cache: std::collections::HashMap::new(),
@@ -3141,9 +3200,17 @@ impl Editor {
             Appearance => {}
             AppearanceDark => self.set_theme_kind(ThemeKind::Dark, cx),
             AppearanceLight => self.set_theme_kind(ThemeKind::Light, cx),
-            OpenThemesFolder => {
-                self.set_status_message("User themes arrive in a later milestone", false, cx)
-            }
+            OpenThemesFolder => match crate::settings::themes_dir() {
+                Some(dir) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(error) = open_folder_window(&dir) {
+                        eprintln!("Fasditor: could not open the themes folder ({error})");
+                        self.set_status_message("Could not open the themes folder", true, cx);
+                    }
+                }
+                None => self.set_status_message("No app-data folder available", true, cx),
+            },
+            UserTheme(index) => self.select_user_theme(index, cx),
             WordWrap => {
                 self.settings.word_wrap = !self.settings.word_wrap;
                 crate::settings::save_settings(&self.settings);
@@ -3223,9 +3290,11 @@ impl Editor {
     }
 
     fn set_theme_kind(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
-        if self.theme_kind == kind {
+        if self.active_user_theme.is_none() && self.theme_kind == kind {
             return;
         }
+        self.active_user_theme = None;
+        self.settings.theme_file = None;
         self.theme_kind = kind;
         self.theme = match kind {
             ThemeKind::Dark => self.dark_theme.clone(),
@@ -3233,7 +3302,41 @@ impl Editor {
         };
         self.settings.theme = Some(kind);
         crate::settings::save_settings(&self.settings);
+        // Cached shaped lines bake in the previous theme's colors.
+        self.line_cache.clear();
         cx.notify();
+    }
+
+    /// Activate a loaded user theme by index and persist the choice.
+    fn select_user_theme(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(user) = self.user_themes.get(index) else {
+            return;
+        };
+        self.theme = user.theme.clone();
+        self.theme_kind = user.theme.kind;
+        self.active_user_theme = Some(user.file_name.clone());
+        self.settings.theme_file = Some(user.file_name.clone());
+        crate::settings::save_settings(&self.settings);
+        self.line_cache.clear();
+        cx.notify();
+    }
+
+    /// Re-read the themes folder (on Theme flyout open, so themes dropped
+    /// in while the app runs appear without a restart). When the active
+    /// user theme still exists its fresh copy takes over immediately.
+    fn reload_user_themes(&mut self) {
+        let Some(dir) = crate::settings::themes_dir() else {
+            return;
+        };
+        let themes = crate::theme::load_user_themes(&dir, &self.dark_theme, &self.light_theme);
+        if let Some(file_name) = &self.active_user_theme
+            && let Some(user) = themes.iter().find(|user| &user.file_name == file_name)
+        {
+            self.theme = user.theme.clone();
+            self.theme_kind = user.theme.kind;
+            self.line_cache.clear();
+        }
+        self.user_themes = themes;
     }
 
     /// Set the code font size (zoom, code area only), re-measuring the
@@ -5365,8 +5468,12 @@ impl Editor {
     fn menu_checked(&self, id: Option<CommandId>) -> bool {
         use CommandId::*;
         match id {
-            Some(AppearanceDark) => self.theme_kind == ThemeKind::Dark,
-            Some(AppearanceLight) => self.theme_kind == ThemeKind::Light,
+            Some(AppearanceDark) => {
+                self.active_user_theme.is_none() && self.theme_kind == ThemeKind::Dark
+            }
+            Some(AppearanceLight) => {
+                self.active_user_theme.is_none() && self.theme_kind == ThemeKind::Light
+            }
             Some(WordWrap) => self.settings.word_wrap,
             Some(ToggleMatchCase) => self
                 .prompt
@@ -5401,18 +5508,22 @@ impl Editor {
     fn menu_item(
         &self,
         cx: &mut Context<Self>,
-        def: &'static crate::commands::CommandDef,
+        row: MenuItemRow<'_>,
         index: usize,
-        checked: bool,
-        enabled: bool,
-        in_flyout: bool,
     ) -> impl IntoElement {
+        let (id, label, shortcut_label, checked, enabled, in_flyout) = (
+            row.id,
+            row.label,
+            row.shortcut_label,
+            row.checked,
+            row.enabled,
+            row.in_flyout,
+        );
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let dim = crate::theme::to_rgba(self.theme.ui.line_number);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let accent = crate::theme::to_rgba(self.theme.ui.accent);
-        let id = def.id;
         let mut item = gpui::div()
             .id(("menu-item", index))
             .flex()
@@ -5428,6 +5539,11 @@ impl Editor {
                     let show = id == Some(CommandId::Appearance);
                     if this.appearance_open != show {
                         this.appearance_open = show;
+                        if show {
+                            // The themes folder may have changed since
+                            // the flyout was last shown.
+                            this.reload_user_themes();
+                        }
                         cx.notify();
                     }
                 }
@@ -5450,17 +5566,13 @@ impl Editor {
                     .text_color(accent)
                     .child(gpui::SharedString::from(if checked { "●" } else { "" })),
             )
-            .child(
-                gpui::div()
-                    .flex_1()
-                    .child(gpui::SharedString::from(def.label)),
-            )
+            .child(gpui::div().flex_1().child(gpui::SharedString::from(label)))
             .child(
                 gpui::div()
                     .flex_none()
                     .text_size(gpui::px(12.0))
                     .text_color(muted)
-                    .child(gpui::SharedString::from(def.shortcut_label)),
+                    .child(gpui::SharedString::from(shortcut_label)),
             );
         if enabled {
             item = item.cursor_pointer().hover(|style| style.bg(hover_bg));
@@ -5518,7 +5630,18 @@ impl Editor {
             }
             let checked = self.menu_checked(def.id);
             let enabled = self.menu_enabled(def.id);
-            card = card.child(self.menu_item(cx, def, index, checked, enabled, false));
+            card = card.child(self.menu_item(
+                cx,
+                MenuItemRow {
+                    id: def.id,
+                    label: def.label,
+                    shortcut_label: def.shortcut_label,
+                    checked,
+                    enabled,
+                    in_flyout: false,
+                },
+                index,
+            ));
         }
         // The Theme flyout is a sibling of the card, inside a full-window
         // layer: as a child of the card it sticks out past the card's right
@@ -5553,27 +5676,68 @@ impl Editor {
                     }),
                 );
             let mut fly_index = 100;
-            for fid in [
-                CommandId::AppearanceDark,
-                CommandId::AppearanceLight,
-                CommandId::OpenThemesFolder,
-            ] {
-                if fid == CommandId::OpenThemesFolder {
-                    flyout = flyout.child(
-                        gpui::div()
-                            .flex_none()
-                            .h(gpui::px(1.0))
-                            .mx_2()
-                            .my_1()
-                            .bg(border),
-                    );
-                }
+            let separator = || {
+                gpui::div()
+                    .flex_none()
+                    .h(gpui::px(1.0))
+                    .mx_2()
+                    .my_1()
+                    .bg(border)
+            };
+            for fid in [CommandId::AppearanceDark, CommandId::AppearanceLight] {
                 if let Some(fdef) = crate::commands::COMMANDS.iter().find(|d| d.id == Some(fid)) {
                     let fchecked = self.menu_checked(Some(fid));
-                    flyout =
-                        flyout.child(self.menu_item(cx, fdef, fly_index, fchecked, true, true));
+                    flyout = flyout.child(self.menu_item(
+                        cx,
+                        MenuItemRow {
+                            id: Some(fid),
+                            label: fdef.label,
+                            shortcut_label: fdef.shortcut_label,
+                            checked: fchecked,
+                            enabled: true,
+                            in_flyout: true,
+                        },
+                        fly_index,
+                    ));
                     fly_index += 1;
                 }
+            }
+            if !self.user_themes.is_empty() {
+                flyout = flyout.child(separator());
+            }
+            for (index, user) in self.user_themes.iter().enumerate() {
+                let checked = self.active_user_theme.as_deref() == Some(user.file_name.as_str());
+                flyout = flyout.child(self.menu_item(
+                    cx,
+                    MenuItemRow {
+                        id: Some(CommandId::UserTheme(index)),
+                        label: &user.label,
+                        shortcut_label: "",
+                        checked,
+                        enabled: true,
+                        in_flyout: true,
+                    },
+                    fly_index,
+                ));
+                fly_index += 1;
+            }
+            flyout = flyout.child(separator());
+            if let Some(fdef) = crate::commands::COMMANDS
+                .iter()
+                .find(|d| d.id == Some(CommandId::OpenThemesFolder))
+            {
+                flyout = flyout.child(self.menu_item(
+                    cx,
+                    MenuItemRow {
+                        id: Some(CommandId::OpenThemesFolder),
+                        label: fdef.label,
+                        shortcut_label: fdef.shortcut_label,
+                        checked: false,
+                        enabled: true,
+                        in_flyout: true,
+                    },
+                    fly_index,
+                ));
             }
             layers = layers.child(flyout);
         }

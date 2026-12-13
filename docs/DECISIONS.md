@@ -271,6 +271,36 @@ Add `tiny_http = "0.12"` (locked 0.12.0, MIT OR Apache-2.0) to
   when the counter changes.
 - HTML larger than 1 MB is served untouched (no injection) to bound memory.
 
+## 0011 — User themes from the app-data themes folder
+
+**Date:** 2026-12-13
+**Status:** Accepted (roadmap item, 2026-12-13)
+
+### Context
+
+AGENTS.md section 8: users can drop theme JSON files into a themes folder
+and pick them from View > Theme, sorted by name with `Name (2)` for
+duplicates. Missing keys fall back to the built-in theme of the same
+type. Up to now only the two built-ins existed.
+
+### Decision
+
+- Themes live in `themes/` next to `settings.json` in the app-data
+  folder (`%APPDATA%\Fasditor\themes` on Windows). The folder is created
+  on demand; "Open Themes Folder" reveals it in the file manager.
+- Core gains `parse_user_theme(text, dark, light)`: omitted keys (whole
+  sections included) come from the built-in of the document's `type`;
+  present-but-invalid values still error. Strict `parse_theme` is
+  unchanged for the shipped files.
+- Invalid user files are logged and skipped, never fatal. The folder is
+  re-read at startup and every time the Theme flyout opens, so dropping
+  a file in while the app runs is enough — no restart.
+- The active user theme is persisted by file name
+  (`Settings.theme_file`, a bare file name only). Picking a built-in
+  clears it; `Ctrl+Shift+T` returns to the built-in opposite of the
+  current theme's type. A saved file that no longer exists falls back
+  to the built-in choice.
+
 ### Consequences
 
 - New transitive dependencies: `ascii`, `chunked_transfer`, `httpdate`,

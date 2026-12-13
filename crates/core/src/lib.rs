@@ -28,5 +28,5 @@ pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings, wrap_l
 pub use text_buffer::{FoldRange, TextBuffer, fold_ranges};
 pub use theme::{
     Color, SyntaxColor, SyntaxColors, SyntaxKey, Theme, ThemeError, ThemeKind, UiColors,
-    parse_theme,
+    parse_theme, parse_user_theme,
 };

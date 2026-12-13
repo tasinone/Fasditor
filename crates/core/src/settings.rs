@@ -20,6 +20,9 @@ pub struct Settings {
     pub sidebar_width: f32,
     /// `None` means "follow the OS appearance" (first launch default).
     pub theme: Option<ThemeKind>,
+    /// File name (inside the themes folder) of the active user theme.
+    /// Wins over `theme` when that file still exists at startup.
+    pub theme_file: Option<String>,
     pub word_wrap: bool,
     pub font_size: f32,
 }
@@ -30,6 +33,7 @@ impl Default for Settings {
             sidebar_visible: true,
             sidebar_width: 240.0,
             theme: None,
+            theme_file: None,
             word_wrap: false,
             font_size: 14.0,
         }
@@ -47,6 +51,7 @@ impl Settings {
             "sidebarVisible": self.sidebar_visible,
             "sidebarWidth": self.sidebar_width,
             "theme": theme,
+            "themeFile": self.theme_file.as_deref().unwrap_or(""),
             "wordWrap": self.word_wrap,
             "fontSize": self.font_size,
         })
@@ -89,6 +94,14 @@ impl Settings {
                 Some("light") => Some(ThemeKind::Light),
                 _ => None,
             },
+            // A bare file name only: anything path-like is ignored so a
+            // hand-edited settings file cannot point outside the folder.
+            theme_file: match object.get("themeFile").and_then(serde_json::Value::as_str) {
+                Some(name) if !name.is_empty() && !name.contains('/') && !name.contains('\\') => {
+                    Some(name.to_string())
+                }
+                _ => None,
+            },
             word_wrap: bool_field("wordWrap"),
             font_size: num_field("fontSize", defaults.font_size, FONT_MIN_SIZE, FONT_MAX_SIZE),
         })
@@ -105,6 +118,7 @@ mod tests {
             sidebar_visible: false,
             sidebar_width: 320.5,
             theme: Some(ThemeKind::Light),
+            theme_file: Some("mine.json".to_string()),
             word_wrap: true,
             font_size: 18.0,
         };
@@ -142,6 +156,24 @@ mod tests {
             Settings::from_json(r#"{"sidebarWidth": 10, "fontSize": 99}"#).unwrap_or_default();
         assert_eq!(parsed.sidebar_width, SIDEBAR_MIN_WIDTH);
         assert_eq!(parsed.font_size, FONT_MAX_SIZE);
+    }
+
+    #[test]
+    fn theme_file_must_be_a_bare_file_name() {
+        let parsed = Settings::from_json(r#"{"themeFile": "mine.json"}"#).unwrap_or_default();
+        assert_eq!(parsed.theme_file.as_deref(), Some("mine.json"));
+        for bad in [
+            r#"{"themeFile": "../mine.json"}"#,
+            r#"{"themeFile": "a/b.json"}"#,
+            r#"{"themeFile": ""}"#,
+            r#"{"themeFile": 3}"#,
+        ] {
+            assert_eq!(
+                Settings::from_json(bad).unwrap_or_default().theme_file,
+                None,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

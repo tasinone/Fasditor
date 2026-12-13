@@ -76,6 +76,10 @@ pub enum CommandId {
     AppearanceDark,
     AppearanceLight,
     OpenThemesFolder,
+    /// A user theme from the themes folder; the payload indexes the
+    /// editor's loaded user themes. Dynamic rows have no static entry
+    /// in `COMMANDS` — the View menu builds them from the folder.
+    UserTheme(usize),
     WordWrap,
     ZoomIn,
     ZoomOut,

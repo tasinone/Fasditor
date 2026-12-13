@@ -9,21 +9,29 @@ use std::path::PathBuf;
 
 use fasditor_core::Settings;
 
-fn settings_path() -> Option<PathBuf> {
+fn app_data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("Fasditor").join("settings.json"))
+        std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Fasditor"))
     }
     #[cfg(not(windows))]
     {
         if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(dir).join("fasditor").join("settings.json"));
+            return Some(PathBuf::from(dir).join("fasditor"));
         }
         std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
-            .map(|home| PathBuf::from(home).join(".config/fasditor/settings.json"))
+            .map(|home| PathBuf::from(home).join(".config/fasditor"))
     }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    app_data_dir().map(|dir| dir.join("settings.json"))
+}
+
+/// Folder holding user theme JSON files, next to the settings file.
+pub fn themes_dir() -> Option<PathBuf> {
+    app_data_dir().map(|dir| dir.join("themes"))
 }
 
 /// Load settings once at startup. A missing file (first launch) and an

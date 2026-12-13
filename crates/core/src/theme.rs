@@ -6,9 +6,9 @@
 //! `#rrggbbaa`); the five markdown-ish syntax keys may instead be objects with
 //! a `color` plus optional `bold`/`italic`/`underline` flags.
 //!
-//! Parsing is strict: every key in the spec must be present and valid. The
-//! fallback-to-built-in rule for missing keys applies to user themes, which
-//! load in a later milestone; the built-in files ship complete.
+//! Built-in themes parse strictly (`parse_theme`): every key must be
+//! present and valid. User themes (`parse_user_theme`) fall back to the
+//! built-in theme of the same `type` for every omitted key.
 
 use serde_json::Value;
 
@@ -226,73 +226,130 @@ impl std::fmt::Display for ThemeError {
 
 impl std::error::Error for ThemeError {}
 
-/// Parse and validate a theme JSON document.
+/// Parse and validate a theme JSON document. Strict: every key required.
 pub fn parse_theme(text: &str) -> Result<Theme, ThemeError> {
     let root: Value =
         serde_json::from_str(text).map_err(|error| ThemeError::Json(error.to_string()))?;
-    let name = string_field(&root, "", "name")?;
-    let kind_text = string_field(&root, "", "type")?;
-    let kind = match kind_text.as_str() {
-        "dark" => ThemeKind::Dark,
-        "light" => ThemeKind::Light,
-        other => {
-            return Err(ThemeError::InvalidValue {
-                key: "type".to_string(),
-                message: format!("expected 'dark' or 'light', got '{other}'"),
-            });
-        }
+    parse_document(&root, None)
+}
+
+/// Parse a user theme document. Keys the document omits fall back to the
+/// built-in theme of the same `type` (the dark built-in when `type` itself
+/// is omitted); keys that are present but invalid are still errors.
+pub fn parse_user_theme(text: &str, dark: &Theme, light: &Theme) -> Result<Theme, ThemeError> {
+    let root: Value =
+        serde_json::from_str(text).map_err(|error| ThemeError::Json(error.to_string()))?;
+    let fallback = match root.get("type").and_then(Value::as_str) {
+        Some("light") => light,
+        _ => dark,
     };
-    let ui = object_field(&root, "", "ui")?;
-    let syntax = object_field(&root, "", "syntax")?;
+    parse_document(&root, Some(fallback))
+}
+
+fn parse_document(root: &Value, fallback: Option<&Theme>) -> Result<Theme, ThemeError> {
+    let name = match string_field(root, "", "name") {
+        Ok(name) => name,
+        Err(ThemeError::MissingKey(_)) => match fallback {
+            Some(fallback) => fallback.name.clone(),
+            None => return Err(ThemeError::MissingKey("name".to_string())),
+        },
+        Err(error) => return Err(error),
+    };
+    let kind = match string_field(root, "", "type") {
+        Ok(kind_text) => match kind_text.as_str() {
+            "dark" => ThemeKind::Dark,
+            "light" => ThemeKind::Light,
+            other => {
+                return Err(ThemeError::InvalidValue {
+                    key: "type".to_string(),
+                    message: format!("expected 'dark' or 'light', got '{other}'"),
+                });
+            }
+        },
+        Err(ThemeError::MissingKey(_)) => match fallback {
+            Some(fallback) => fallback.kind,
+            None => return Err(ThemeError::MissingKey("type".to_string())),
+        },
+        Err(error) => return Err(error),
+    };
+    let allow_missing = fallback.is_some();
+    let ui = section(root, "ui", allow_missing)?;
+    let syntax = section(root, "syntax", allow_missing)?;
+    let ui_or = |pick: fn(&UiColors) -> Color, key: &str| {
+        color_field_or(&ui, "ui", key, fallback.map(|theme| pick(&theme.ui)))
+    };
+    let syntax_or = |pick: fn(&SyntaxColors) -> SyntaxColor, key: &str| {
+        syntax_field_or(&syntax, key, fallback.map(|theme| pick(&theme.syntax)))
+    };
 
     Ok(Theme {
         name,
         kind,
         ui: UiColors {
-            chrome: color_field(ui, "ui", "chrome")?,
-            panel: color_field(ui, "ui", "panel")?,
-            editor: color_field(ui, "ui", "editor")?,
-            border: color_field(ui, "ui", "border")?,
-            text: color_field(ui, "ui", "text")?,
-            text_muted: color_field(ui, "ui", "textMuted")?,
-            line_number: color_field(ui, "ui", "lineNumber")?,
-            line_number_active: color_field(ui, "ui", "lineNumberActive")?,
-            selection: color_field(ui, "ui", "selection")?,
-            active_line: color_field(ui, "ui", "activeLine")?,
-            hover: color_field(ui, "ui", "hover")?,
-            selected: color_field(ui, "ui", "selected")?,
-            accent: color_field(ui, "ui", "accent")?,
-            cursor: color_field(ui, "ui", "cursor")?,
-            search_match: color_field(ui, "ui", "searchMatch")?,
-            search_match_active: color_field(ui, "ui", "searchMatchActive")?,
-            error: color_field(ui, "ui", "error")?,
-            warning: color_field(ui, "ui", "warning")?,
-            success: color_field(ui, "ui", "success")?,
+            chrome: ui_or(|u| u.chrome, "chrome")?,
+            panel: ui_or(|u| u.panel, "panel")?,
+            editor: ui_or(|u| u.editor, "editor")?,
+            border: ui_or(|u| u.border, "border")?,
+            text: ui_or(|u| u.text, "text")?,
+            text_muted: ui_or(|u| u.text_muted, "textMuted")?,
+            line_number: ui_or(|u| u.line_number, "lineNumber")?,
+            line_number_active: ui_or(|u| u.line_number_active, "lineNumberActive")?,
+            selection: ui_or(|u| u.selection, "selection")?,
+            active_line: ui_or(|u| u.active_line, "activeLine")?,
+            hover: ui_or(|u| u.hover, "hover")?,
+            selected: ui_or(|u| u.selected, "selected")?,
+            accent: ui_or(|u| u.accent, "accent")?,
+            cursor: ui_or(|u| u.cursor, "cursor")?,
+            search_match: ui_or(|u| u.search_match, "searchMatch")?,
+            search_match_active: ui_or(|u| u.search_match_active, "searchMatchActive")?,
+            error: ui_or(|u| u.error, "error")?,
+            warning: ui_or(|u| u.warning, "warning")?,
+            success: ui_or(|u| u.success, "success")?,
         },
         syntax: SyntaxColors {
-            comment: syntax_field(syntax, "comment")?,
-            keyword: syntax_field(syntax, "keyword")?,
-            operator: syntax_field(syntax, "operator")?,
-            string: syntax_field(syntax, "string")?,
-            number: syntax_field(syntax, "number")?,
-            constant: syntax_field(syntax, "constant")?,
-            function: syntax_field(syntax, "function")?,
-            variable: syntax_field(syntax, "variable")?,
-            property: syntax_field(syntax, "property")?,
-            type_color: syntax_field(syntax, "type")?,
-            tag: syntax_field(syntax, "tag")?,
-            attribute: syntax_field(syntax, "attribute")?,
-            punctuation: syntax_field(syntax, "punctuation")?,
-            meta: syntax_field(syntax, "meta")?,
-            regexp: syntax_field(syntax, "regexp")?,
-            heading: syntax_field(syntax, "heading")?,
-            link: syntax_field(syntax, "link")?,
-            emphasis: syntax_field(syntax, "emphasis")?,
-            strong: syntax_field(syntax, "strong")?,
-            quote: syntax_field(syntax, "quote")?,
-            invalid: syntax_field(syntax, "invalid")?,
+            comment: syntax_or(|s| s.comment, "comment")?,
+            keyword: syntax_or(|s| s.keyword, "keyword")?,
+            operator: syntax_or(|s| s.operator, "operator")?,
+            string: syntax_or(|s| s.string, "string")?,
+            number: syntax_or(|s| s.number, "number")?,
+            constant: syntax_or(|s| s.constant, "constant")?,
+            function: syntax_or(|s| s.function, "function")?,
+            variable: syntax_or(|s| s.variable, "variable")?,
+            property: syntax_or(|s| s.property, "property")?,
+            type_color: syntax_or(|s| s.type_color, "type")?,
+            tag: syntax_or(|s| s.tag, "tag")?,
+            attribute: syntax_or(|s| s.attribute, "attribute")?,
+            punctuation: syntax_or(|s| s.punctuation, "punctuation")?,
+            meta: syntax_or(|s| s.meta, "meta")?,
+            regexp: syntax_or(|s| s.regexp, "regexp")?,
+            heading: syntax_or(|s| s.heading, "heading")?,
+            link: syntax_or(|s| s.link, "link")?,
+            emphasis: syntax_or(|s| s.emphasis, "emphasis")?,
+            strong: syntax_or(|s| s.strong, "strong")?,
+            quote: syntax_or(|s| s.quote, "quote")?,
+            invalid: syntax_or(|s| s.invalid, "invalid")?,
         },
     })
+}
+
+/// One top-level section (`ui`/`syntax`) of a theme document. With
+/// `allow_missing` an absent section reads as an empty object, so every
+/// key falls back individually; a present non-object is always an error.
+fn section(root: &Value, key: &str, allow_missing: bool) -> Result<Value, ThemeError> {
+    match root.as_object().and_then(|map| map.get(key)) {
+        Some(value) if value.as_object().is_some() => Ok(value.clone()),
+        Some(_) => Err(ThemeError::InvalidValue {
+            key: key.to_string(),
+            message: "expected an object".to_string(),
+        }),
+        None => {
+            if allow_missing {
+                Ok(Value::Object(serde_json::Map::new()))
+            } else {
+                Err(ThemeError::MissingKey(key.to_string()))
+            }
+        }
+    }
 }
 
 fn dotted(section: &str, key: &str) -> String {
@@ -322,18 +379,6 @@ fn string_field(obj: &Value, section: &str, key: &str) -> Result<String, ThemeEr
     }
 }
 
-fn object_field<'a>(obj: &'a Value, section: &str, key: &str) -> Result<&'a Value, ThemeError> {
-    let value = required(obj, section, key)?;
-    if value.as_object().is_some() {
-        Ok(value)
-    } else {
-        Err(ThemeError::InvalidValue {
-            key: dotted(section, key),
-            message: "expected an object".to_string(),
-        })
-    }
-}
-
 fn parse_color(key: String, value: &Value) -> Result<Color, ThemeError> {
     match value.as_str().and_then(Color::from_hex) {
         Some(color) => Ok(color),
@@ -344,13 +389,38 @@ fn parse_color(key: String, value: &Value) -> Result<Color, ThemeError> {
     }
 }
 
-fn color_field(obj: &Value, section: &str, key: &str) -> Result<Color, ThemeError> {
-    parse_color(dotted(section, key), required(obj, section, key)?)
+fn color_field_or(
+    obj: &Value,
+    section: &str,
+    key: &str,
+    fallback: Option<Color>,
+) -> Result<Color, ThemeError> {
+    match required(obj, section, key) {
+        Ok(value) => parse_color(dotted(section, key), value),
+        Err(ThemeError::MissingKey(_)) => match fallback {
+            Some(color) => Ok(color),
+            None => Err(ThemeError::MissingKey(dotted(section, key))),
+        },
+        Err(error) => Err(error),
+    }
 }
 
-fn syntax_field(obj: &Value, key: &str) -> Result<SyntaxColor, ThemeError> {
+fn syntax_field_or(
+    obj: &Value,
+    key: &str,
+    fallback: Option<SyntaxColor>,
+) -> Result<SyntaxColor, ThemeError> {
     let dotted_key = dotted("syntax", key);
-    let value = required(obj, "syntax", key)?;
+    let value = match required(obj, "syntax", key) {
+        Ok(value) => value,
+        Err(ThemeError::MissingKey(_)) => {
+            return match fallback {
+                Some(color) => Ok(color),
+                None => Err(ThemeError::MissingKey(dotted_key)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     if value.as_str().is_some() {
         return Ok(SyntaxColor::plain(parse_color(dotted_key, value)?));
     }
@@ -518,5 +588,51 @@ mod tests {
             Err(ThemeError::InvalidValue { key, .. }) => assert_eq!(key, "type"),
             other => panic!("expected InvalidValue, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn user_theme_fills_missing_keys_from_same_type_builtin() {
+        let dark = parse_theme(DARK_JSON).expect("dark");
+        let light = parse_theme(LIGHT_JSON).expect("light");
+        let text = r##"{"name": "Mine", "type": "light", "ui": {"editor": "#010203"}, "syntax": {"keyword": "#040506"}}"##;
+        let theme = parse_user_theme(text, &dark, &light).expect("user theme");
+        assert_eq!(theme.name, "Mine");
+        assert_eq!(theme.kind, ThemeKind::Light);
+        assert_eq!(theme.ui.editor, Color::from_hex("#010203").unwrap());
+        assert_eq!(
+            theme.syntax.keyword.color,
+            Color::from_hex("#040506").unwrap()
+        );
+        assert_eq!(theme.ui.chrome, light.ui.chrome);
+        assert_eq!(theme.syntax.comment, light.syntax.comment);
+    }
+
+    #[test]
+    fn user_theme_missing_type_and_name_use_dark_builtin() {
+        let dark = parse_theme(DARK_JSON).expect("dark");
+        let light = parse_theme(LIGHT_JSON).expect("light");
+        let theme = parse_user_theme("{}", &dark, &light).expect("user theme");
+        assert_eq!(theme.name, dark.name);
+        assert_eq!(theme.kind, ThemeKind::Dark);
+        assert_eq!(theme.ui, dark.ui);
+        assert_eq!(theme.syntax, dark.syntax);
+    }
+
+    #[test]
+    fn user_theme_present_but_invalid_values_still_fail() {
+        let dark = parse_theme(DARK_JSON).expect("dark");
+        let light = parse_theme(LIGHT_JSON).expect("light");
+        let bad_color = r#"{"name": "X", "type": "dark", "ui": {"chrome": "red"}}"#;
+        assert!(matches!(
+            parse_user_theme(bad_color, &dark, &light),
+            Err(ThemeError::InvalidColor { .. })
+        ));
+        let bad_kind = r#"{"name": "X", "type": "sepia"}"#;
+        assert!(matches!(
+            parse_user_theme(bad_kind, &dark, &light),
+            Err(ThemeError::InvalidValue { .. })
+        ));
+        let bad_section = r#"{"name": "X", "type": "dark", "ui": 3}"#;
+        assert!(parse_user_theme(bad_section, &dark, &light).is_err());
     }
 }

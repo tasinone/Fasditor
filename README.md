@@ -3,106 +3,164 @@
 # Fasditor
 
 **A small, fast, no-nonsense code editor.**
-Built with Tauri and CodeMirror 6, no heavy frameworks.
+Written in Rust with GPUI — no WebView, no Electron, no Tauri.
 
-![Status](https://img.shields.io/badge/status-MVP-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
-![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
-![CodeMirror](https://img.shields.io/badge/CodeMirror-6-D30707)
-![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)
-![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)
 
 </div>
 
 ---
 
+## Features
+
+- Fast startup, low memory, and no background work while idle — no timers, watchers or telemetry.
+- Rope-based text buffer with undo/redo, multiple selections, word wrap and indentation-based code folding.
+- Syntax highlighting for HTML, CSS and JavaScript (tree-sitter); more languages are added over time.
+- File explorer sidebar with lazy tree loading, create/rename, and recycle-bin deletes (never permanent).
+- Tabs with unsaved-change protection, and split view with up to 3 editor groups (`Ctrl+\`, draggable dividers).
+- Find & replace prompt bar with match case / whole word toggles, and Go to Line (`line:column` works too).
+- Zoom the code area only (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + mouse wheel), 8–40 px.
+- Two built-in themes (Catppuccin Mocha/Latte) plus your own JSON themes — see [Themes](#themes).
+- Live server: press play in the status bar and your project is served on `http://127.0.0.1:5500` (localhost only, GET/HEAD only). Saving inside the editor reloads open pages automatically; folders without an `index.html` show a listing.
+- Terminal button opens a new system terminal window in the project folder.
+- UTF-8 files only, with BOM and LF/CRLF line endings preserved on save.
+
 ## Getting started
 
-### 1. Prerequisites
+### Prerequisites
 
-- [Node.js](https://nodejs.org) (the LTS version) and npm
-- [Rust](https://rustup.rs) (install with rustup and keep the defaults)
-- The system libraries Tauri needs:
-  - **Windows:** Microsoft C++ Build Tools (the "Desktop development with C++" workload) and WebView2 (already included on up-to-date Windows 10 and 11)
-  - **Linux:** WebKitGTK and a few development packages, which differ by distribution
+- [Rust](https://rustup.rs) (stable, via rustup)
+- **Windows:** the Microsoft C++ Build Tools ("Desktop development with C++" workload)
+- **Linux:** the system libraries GPUI needs on your distribution
 
-The full, current list for your system is in the [Tauri prerequisites guide](https://v2.tauri.app/start/prerequisites/).
-
-Check that everything is installed:
+### Run in development mode
 
 ```bash
-node -v
-npm -v
-rustc --version
-cargo --version
+git clone https://github.com/tasinone/Fasditor.git
+cd Fasditor
+cargo run
 ```
 
-### 2. Get the code
+The first build takes a few minutes; later runs are faster.
+
+### Build a release version
 
 ```bash
-git clone https://github.com/<your-username>/fasditor.git
-cd fasditor
+cargo build --release
 ```
 
-### 3. Install dependencies
-
-```bash
-npm install
-```
-
-### 4. Run in development mode
-
-```bash
-npm run tauri dev
-```
-
-The first run compiles the Rust code and takes a few minutes. Later runs are much faster. When the Fasditor window opens, you are ready to work. Changes to the frontend code update the window automatically, and changes to the Rust code restart the app.
-
-### 5. Build a release version
-
-```bash
-npm run tauri build
-```
-
-The finished app and its installer are created in `src-tauri/target/release/` (installers are in the `bundle` folder inside it).
-
-> **Tip:** Measure speed and memory use with the release build, not with `npm run tauri dev`. Development mode is slower and uses more memory.
+Use the release build for real work and for any speed/memory measurement — debug builds are slower and larger.
 
 ## Useful commands
 
 | Command | What it does |
 |---|---|
-| `npm install` | Installs the JavaScript dependencies |
-| `npm run tauri dev` | Runs the app in development mode |
-| `npm run tauri build` | Builds the release app and installer |
-| `npm run dev` | Runs only the Vite web server (no desktop window) |
-| `npm run build` | Type-checks and builds the frontend only |
+| `cargo run` | Runs the app in development mode |
+| `cargo build --release` | Builds the release executable |
+| `cargo test` | Runs the unit tests (buffer, search, settings, themes…) |
+| `cargo clippy --all-targets -- -D warnings` | Lints everything; warnings are errors |
+| `cargo fmt` | Formats the code |
 
 ## Keyboard shortcuts
 
+### File
+
 | Action | Shortcut |
 |---|---|
-| New file | `Ctrl+N` |
-| Open file | `Ctrl+O` |
-| Open folder | `Ctrl+Shift+O` |
-| Close folder | `Ctrl+Shift+W` |
+| New File | `Ctrl+N` |
+| Open File… | `Ctrl+O` |
+| Open Folder… | `Ctrl+Shift+O` |
+| Close Folder | `Ctrl+Shift+W` |
 | Save | `Ctrl+S` |
-| Save as | `Ctrl+Shift+S` |
-| Close tab | `Ctrl+W` |
-| Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
-| Toggle sidebar | `Ctrl+B` |
-| Toggle theme | `Ctrl+Shift+T` |
+| Save As… | `Ctrl+Shift+S` |
+| Save All | `Ctrl+Alt+S` |
+| New Window | `Ctrl+Shift+N` |
+| Close Window | `Alt+F4` |
+| Close File | `Ctrl+W` |
+| Close All Files | `Ctrl+Alt+W` |
+| Exit | `Ctrl+Q` |
+
+### Edit
+
+| Action | Shortcut |
+|---|---|
+| Undo | `Ctrl+Z` |
+| Redo | `Ctrl+Y` |
+| Cut | `Ctrl+X` |
+| Copy | `Ctrl+C` |
+| Paste | `Ctrl+V` |
+| Select All | `Ctrl+A` |
+
+### Find
+
+| Action | Shortcut |
+|---|---|
 | Find | `Ctrl+F` |
+| Find Next | `F3` |
+| Find Previous | `Shift+F3` |
 | Replace | `Ctrl+H` |
-| Find next / previous | `F3` / `Shift+F3` |
-| Select next occurrence | `Ctrl+D` |
-| Indent / unindent | `Tab` / `Shift+Tab` |
-| Zoom in / out / reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Replace Next | `Ctrl+Shift+1` |
+| Replace All | `Ctrl+Alt+Enter` |
+| Toggle Match Case | `Alt+C` |
+| Toggle Regular Expression | `Alt+R` |
+| Toggle Whole Word | `Alt+W` |
+| Go to Line… | `Ctrl+G` |
+
+### View
+
+| Action | Shortcut |
+|---|---|
+| Word Wrap | `Alt+Z` |
+| Zoom In | `Ctrl+=` |
+| Zoom Out | `Ctrl+-` |
+| Reset Zoom | `Ctrl+0` |
+| Terminal | ``Ctrl+` `` |
+| Toggle Sidebar | `Ctrl+B` |
+| Toggle Theme (dark/light) | `Ctrl+Shift+T` |
+| Split Right | `Ctrl+\` |
+| Focus Group 1 / 2 / 3 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| Next / Previous Tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| Rename Selected (in sidebar) | `F2` |
+
+### While editing
+
+- `Tab` / `Shift+Tab` indent and unindent the selection.
+- Arrow keys, `Home`/`End`, `PageUp`/`PageDown` move by line and screenful (visual rows when wrapped).
+- `Ctrl` + mouse wheel over the code zooms; `Shift` + wheel scrolls horizontally.
+- `Esc` closes the prompt bar, menus and dialogs.
+
+> Note: regular-expression search is reserved in the UI but not implemented yet — the find bar reports it as unsupported.
 
 ## Themes
 
-Themes are plain JSON files in `src/themes/`. Each file has a `name`, a `type` (`dark` or `light`), a `ui` section for the interface colors and a `syntax` section for code colors. The built-in themes are based on the [Catppuccin](https://catppuccin.com) Mocha and Latte palettes.
+Themes are plain JSON data — colors are never hard-coded in the app. The built-in **Fasditor Dark** (Catppuccin Mocha) and **Fasditor Light** (Catppuccin Latte) live in `assets/themes/`.
 
-To change a color, edit the value in the theme file. All colors are defined only in those files.
+**Your own themes:** open **View → Theme → Open Themes Folder**, drop JSON files there, and they appear in the same menu (sorted by name; duplicates show as `Name (2)`). The folder is:
 
+- Windows: `%APPDATA%\Fasditor\themes`
+- Linux: `~/.config/fasditor/themes`
+
+Each file needs a `name` and a `type` (`dark` or `light`), a `ui` section (interface colors) and a `syntax` section (token colors). The easiest starting point is to copy a built-in file from `assets/themes/` and change the colors. Keys you omit fall back to the built-in theme of the same type; invalid files are ignored. Your choice is remembered between launches, and `Ctrl+Shift+T` always returns to a built-in theme. Files are re-read when you open the Theme menu, so edits while the app runs apply on the next open.
+
+Switching themes is instant. On first launch the app follows your OS appearance.
+
+## Project structure
+
+```text
+crates/
+  core/   Pure Rust, no UI: text buffer, undo/redo, search, file IO, theme parsing, settings
+  app/    GPUI application: window, editor view, menus/commands, live server
+assets/   Fonts, themes/*.json, icons/*.svg
+docs/     DECISIONS.md (why things are the way they are), PERF.md (measurements)
+```
+
+One command registry (`crates/app/src/commands.rs`) drives menus, shortcuts and context menus. One settings file (`settings.json` in the app-data folder) holds your preferences.
+
+## Notes and limits
+
+- Only UTF-8 text files open; anything else shows a short message instead of garbled text.
+- The live server binds `127.0.0.1` only, serves files only (no dotfiles, no escaping the project folder), and stops completely when you press stop — no thread, socket or timer remains.
+- Linux uses the platform window decorations; the custom title bar (menus, tab arrows, split button) is a Windows/macOS layout.
+
+See [LICENSE](LICENSE) for license terms.

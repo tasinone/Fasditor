@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 use fasditor_core::{
     Change, DirEntryInfo, EditKind, FileError, History, Indent, Language, LoadedText,
-    SearchOptions, Selection, TextBuffer, Theme, create_folder, create_new_file, detect_indent,
-    edit, list_dir, movement, normalize_line_endings, read_text_file, rename_path, save_text_file,
-    validate_name,
+    SearchOptions, Selection, TextBuffer, Theme, ThemeKind, create_folder, create_new_file,
+    detect_indent, edit, list_dir, movement, normalize_line_endings, read_text_file, rename_path,
+    save_text_file, validate_name,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
     ScrollDelta, ScrollEvent, UTF16Selection, Window, prelude::*,
 };
 
+use crate::commands::{CommandId, MenuKind};
 use crate::editor_element::EditorElement;
 use crate::font::EditorFont;
 
@@ -31,6 +32,10 @@ pub const CARET_WIDTH: f32 = 2.0;
 const SCROLL_MARGIN_LINES: usize = 3;
 /// Horizontal padding inside the gutter and between gutter and code.
 pub const TEXT_PADDING: f32 = 8.0;
+/// Title bar height (custom-drawn row at the top of the window).
+pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+/// Tab strip height.
+pub const TAB_STRIP_HEIGHT: f32 = 30.0;
 
 /// Hash of a line's text, font size and highlight runs, used as the cache key.
 /// Runs are `(byte length, syntax kind)` segments covering the line; `None`
@@ -574,6 +579,10 @@ pub struct Editor {
     pub font: EditorFont,
     /// Active theme; the paint pass reads its UI colors each frame.
     pub theme: Arc<Theme>,
+    /// Which built-in theme is active (both are kept loaded for switching).
+    theme_kind: ThemeKind,
+    dark_theme: Arc<Theme>,
+    light_theme: Arc<Theme>,
     /// Viewport size in logical pixels, refreshed every paint.
     pub viewport: (f32, f32),
     /// Shaped-line cache for the visible lines, keyed by text hash + font size.
@@ -617,16 +626,36 @@ pub struct Editor {
     /// Latest status-bar message, when any (auto-expires via a timer task).
     status_message: Option<StatusMessage>,
     status_seq: u64,
+    /// The open title-bar menu, when any.
+    open_menu: Option<MenuKind>,
+    /// Whether the Appearance flyout is shown (while View is open).
+    appearance_open: bool,
+    /// Whether the About modal is up.
+    about_open: bool,
+    /// Window close was requested; modified tabs are being confirmed one
+    /// by one before the window actually closes.
+    close_window_pending: bool,
+    /// A save-completed close finished without a Window at hand; the next
+    /// render continues the window-close sequence.
+    resume_window_close: bool,
+    /// Horizontal scroll offset of the tab strip in pixels.
+    tab_scroll_x: f32,
 }
 
 impl Editor {
     pub fn new(
         path: Option<PathBuf>,
         font: EditorFont,
-        theme: Arc<Theme>,
+        dark_theme: Arc<Theme>,
+        light_theme: Arc<Theme>,
+        theme_kind: ThemeKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let theme = match theme_kind {
+            ThemeKind::Dark => dark_theme.clone(),
+            ThemeKind::Light => light_theme.clone(),
+        };
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let mut editor = Self {
@@ -636,6 +665,9 @@ impl Editor {
             focus_handle,
             font,
             theme,
+            theme_kind,
+            dark_theme,
+            light_theme,
             viewport: (0.0, 0.0),
             line_cache: std::collections::HashMap::new(),
             title_cache: None,
@@ -659,6 +691,12 @@ impl Editor {
             pending_delete: None,
             status_message: None,
             status_seq: 0,
+            open_menu: None,
+            appearance_open: false,
+            about_open: false,
+            close_window_pending: false,
+            resume_window_close: false,
+            tab_scroll_x: 0.0,
         };
         if let Some(path) = path {
             editor.open_path(path, cx);
@@ -2198,6 +2236,9 @@ impl Editor {
                     self.pending_close = None;
                     self.remove_tab_by_id(tab_id);
                     self.refocus_editor = true;
+                    if self.close_window_pending {
+                        self.resume_window_close = true;
+                    }
                 } else if let Some(title) = self.tab_document(tab_id).map(|d| d.title.clone()) {
                     self.set_status_message(format!("Saved {title}"), false, cx);
                 }
@@ -2282,9 +2323,249 @@ impl Editor {
         }
     }
 
+    /// Run one registered command (from a menu or a shortcut). Menu-driven
+    /// calls close the menu first; keyboard calls find it already closed.
+    fn dispatch_command(&mut self, id: CommandId, window: &mut Window, cx: &mut Context<Self>) {
+        use CommandId::*;
+        self.open_menu = None;
+        self.appearance_open = false;
+        match id {
+            NewFile => self.new_untitled(cx),
+            OpenFile => self.prompt_open_file(cx),
+            OpenFolder => self.prompt_open_folder(cx),
+            CloseFolder => self.close_folder(cx),
+            Save => self.save_document(cx),
+            SaveAs => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    let tab_id = tab.id;
+                    self.save_as_tab(tab_id, cx);
+                }
+            }
+            SaveAll => self.save_all(cx),
+            NewWindow => match std::env::current_exe() {
+                Ok(exe) => {
+                    if let Err(error) = std::process::Command::new(exe).spawn() {
+                        self.set_status_message(
+                            format!("Could not open a new window. ({error})"),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.set_status_message(
+                        format!("Could not open a new window. ({error})"),
+                        true,
+                        cx,
+                    );
+                }
+            },
+            CloseWindow | Exit => {
+                if self.begin_window_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+            CloseFile => {
+                if !self.tabs.is_empty() {
+                    let active = self.active;
+                    self.close_tab(active, window, cx);
+                }
+            }
+            RevertFile => self.set_status_message("Revert File arrives in a later step", false, cx),
+            CloseAllFiles => {
+                self.set_status_message("Close All Files arrives in a later step", false, cx)
+            }
+            Undo => {
+                self.undo(cx);
+                self.scroll_caret_into_view();
+            }
+            Redo => {
+                self.redo(cx);
+                self.scroll_caret_into_view();
+            }
+            Cut => self.cut_selection(cx),
+            Copy => self.copy_selection(cx),
+            Paste => self.paste(cx),
+            SelectAll => self.select_all_doc(cx),
+            Find => self.open_find(false, window, cx),
+            FindNext => {
+                if self.prompt.is_none() {
+                    self.open_find(false, window, cx);
+                }
+                self.find_nav(true, cx);
+            }
+            FindPrevious => {
+                if self.prompt.is_none() {
+                    self.open_find(false, window, cx);
+                }
+                self.find_nav(false, cx);
+            }
+            Replace => self.open_find(true, window, cx),
+            ReplaceNext => {
+                if !matches!(
+                    self.prompt.as_ref().map(|p| p.kind),
+                    Some(crate::editor::PromptKind::Replace)
+                ) {
+                    self.open_find(true, window, cx);
+                }
+                self.refresh_matches();
+                self.replace_current(cx);
+            }
+            ReplaceAll => {
+                if !matches!(
+                    self.prompt.as_ref().map(|p| p.kind),
+                    Some(crate::editor::PromptKind::Replace)
+                ) {
+                    self.open_find(true, window, cx);
+                }
+                self.refresh_matches();
+                self.replace_all_matches(cx);
+            }
+            ToggleMatchCase => {
+                if let Some(prompt) = &mut self.prompt
+                    && prompt.kind != PromptKind::Input
+                {
+                    prompt.match_case = !prompt.match_case;
+                    cx.notify();
+                }
+            }
+            ToggleRegex => {
+                if let Some(prompt) = &mut self.prompt
+                    && prompt.kind != PromptKind::Input
+                {
+                    prompt.regex = !prompt.regex;
+                    cx.notify();
+                }
+            }
+            ToggleWholeWord => {
+                if let Some(prompt) = &mut self.prompt
+                    && prompt.kind != PromptKind::Input
+                {
+                    prompt.whole_word = !prompt.whole_word;
+                    cx.notify();
+                }
+            }
+            GoToLine => self.open_go_to_line(window, cx),
+            // The Appearance row itself only hosts the flyout (hover).
+            Appearance => {}
+            AppearanceDark => self.set_theme_kind(ThemeKind::Dark, cx),
+            AppearanceLight => self.set_theme_kind(ThemeKind::Light, cx),
+            OpenThemesFolder => {
+                self.set_status_message("User themes arrive in a later milestone", false, cx)
+            }
+            WordWrap => self.set_status_message("Word wrap arrives later in M3", false, cx),
+            ZoomIn | ZoomOut | ZoomReset => {
+                self.set_status_message("Zoom arrives later in M3", false, cx)
+            }
+            Terminal => self.set_status_message("Terminal arrives in M4", false, cx),
+            ViewLicense => cx.open_url("https://github.com/tasinone/Fasditor/blob/native/LICENSE"),
+            About => {
+                self.about_open = true;
+                window.focus(&self.modal_handle, cx);
+                cx.notify();
+            }
+            ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                cx.notify();
+            }
+            ToggleTheme => {
+                let next = match self.theme_kind {
+                    ThemeKind::Dark => ThemeKind::Light,
+                    ThemeKind::Light => ThemeKind::Dark,
+                };
+                self.set_theme_kind(next, cx);
+            }
+            CycleTabNext => self.cycle_tab(1, cx),
+            CycleTabPrevious => self.cycle_tab(-1, cx),
+            RenameSelected => self.open_rename(window, cx),
+            SplitRight => self.set_status_message("Split view arrives in M4", false, cx),
+        }
+    }
+
+    /// Save every tab that has a path; untitled tabs are reported, not
+    /// prompted one-by-one yet.
+    fn save_all(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        let mut skipped = 0;
+        for id in ids {
+            if !self.start_save(id, cx) {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            self.set_status_message(
+                "Some tabs have no file yet — use Save As for those",
+                false,
+                cx,
+            );
+        }
+    }
+
+    fn select_all_doc(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = self.document() else {
+            return;
+        };
+        let next = movement::select_all(&document.buffer, document.selection, false);
+        self.move_selection(next, cx);
+        self.scroll_caret_into_view();
+    }
+
+    fn set_theme_kind(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
+        if self.theme_kind == kind {
+            return;
+        }
+        self.theme_kind = kind;
+        self.theme = match kind {
+            ThemeKind::Dark => self.dark_theme.clone(),
+            ThemeKind::Light => self.light_theme.clone(),
+        };
+        cx.notify();
+    }
+
+    /// Start closing the window. Returns true when the close may proceed
+    /// (no modified tabs); otherwise confirms the modified tabs one by
+    /// one via the close modal and returns false to veto the close.
+    pub fn begin_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.open_menu = None;
+        self.appearance_open = false;
+        match self.first_modified_tab() {
+            Some(index) => {
+                self.close_window_pending = true;
+                self.close_tab(index, window, cx);
+                false
+            }
+            None => {
+                self.close_window_pending = false;
+                true
+            }
+        }
+    }
+
+    fn first_modified_tab(&self) -> Option<usize> {
+        self.tabs.iter().position(
+            |tab| matches!(&tab.state, TabState::Ready(document) if document.history.is_modified()),
+        )
+    }
+
+    /// Continue a window close after one modified tab was resolved:
+    /// confirm the next modified tab, or actually close when none remain.
+    fn continue_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.first_modified_tab() {
+            Some(index) => self.close_tab(index, window, cx),
+            None => {
+                self.close_window_pending = false;
+                window.remove_window();
+            }
+        }
+    }
+
     fn confirm_close_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending_close.take() {
             self.remove_tab_by_id(pending.tab_id);
+        }
+        if self.close_window_pending {
+            self.continue_window_close(window, cx);
+            return;
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -2292,6 +2573,9 @@ impl Editor {
 
     fn confirm_close_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_close = None;
+        // Cancelling aborts any whole-window close in progress.
+        self.close_window_pending = false;
+        self.resume_window_close = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -2570,10 +2854,21 @@ impl Editor {
     ) -> bool {
         let extend = event.keystroke.modifiers.shift;
         let control = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
         let key = event.keystroke.key.as_str();
         // Any keypress dismisses the context menu; Esc only dismisses it.
         if self.context_menu.is_some() {
             self.close_context_menu(window, cx);
+            if key == "escape" {
+                return true;
+            }
+        }
+        // The title-bar menu behaves the same way: Esc only dismisses it,
+        // any other key closes it and then acts normally below.
+        if self.open_menu.is_some() {
+            self.open_menu = None;
+            self.appearance_open = false;
+            cx.notify();
             if key == "escape" {
                 return true;
             }
@@ -2584,63 +2879,11 @@ impl Editor {
         if self.prompt.is_some() && self.prompt_key_down(event, window, cx) {
             return true;
         }
-        // Tab/prompt management comes first: it must work with no document
-        // ready (empty window, or the active tab still loading).
-        match (key, control) {
-            ("f", true) if !extend => {
-                self.open_find(false, window, cx);
-                return true;
-            }
-            ("h", true) if !extend => {
-                self.open_find(true, window, cx);
-                return true;
-            }
-            ("g", true) if !extend => {
-                self.open_go_to_line(window, cx);
-                return true;
-            }
-            ("f3", false) => {
-                if self.prompt.is_none() {
-                    self.open_find(false, window, cx);
-                }
-                self.find_nav(!extend, cx);
-                return true;
-            }
-            ("f2", false) => {
-                self.open_rename(window, cx);
-                return true;
-            }
-            ("n", true) if !extend => {
-                self.new_untitled(cx);
-                return true;
-            }
-            ("b", true) if !extend => {
-                self.sidebar_visible = !self.sidebar_visible;
-                cx.notify();
-                return true;
-            }
-            ("o", true) if extend => {
-                self.prompt_open_folder(cx);
-                return true;
-            }
-            ("o", true) => {
-                self.prompt_open_file(cx);
-                return true;
-            }
-            ("w", true) if extend => {
-                self.close_folder(cx);
-                return true;
-            }
-            ("w", true) => {
-                let active = self.active;
-                self.close_tab(active, window, cx);
-                return true;
-            }
-            ("tab", true) => {
-                self.cycle_tab(if extend { -1 } else { 1 }, cx);
-                return true;
-            }
-            _ => {}
+        // Bound commands come next, resolved from the one registry. They
+        // must work with no document ready (empty window, loading tab).
+        if let Some(id) = crate::commands::command_for_keystroke(key, control, extend, alt) {
+            self.dispatch_command(id, window, cx);
+            return true;
         }
         let Some(document) = self.document() else {
             return false;
@@ -2729,6 +2972,15 @@ impl Editor {
                 f32::from(point.y) / LINE_HEIGHT,
             ),
         };
+        // Over the tab strip the wheel slides the tabs sideways.
+        if !self.tabs.is_empty()
+            && f32::from(position.y) >= TITLE_BAR_HEIGHT
+            && f32::from(position.y) < TITLE_BAR_HEIGHT + TAB_STRIP_HEIGHT
+            && (!self.sidebar_visible || f32::from(position.x) > self.sidebar_width + 5.0)
+        {
+            self.scroll_tabs(-dy * 40.0, cx);
+            return;
+        }
         // Over the sidebar the wheel scrolls the tree by whole rows
         // (same sign convention as the editor: subtract).
         if self.sidebar_visible && f32::from(position.x) < self.sidebar_width {
@@ -2780,7 +3032,12 @@ impl Editor {
         } else {
             0.0
         };
-        let y = if self.tabs.is_empty() { 0.0 } else { 30.0 };
+        let y = TITLE_BAR_HEIGHT
+            + if self.tabs.is_empty() {
+                0.0
+            } else {
+                TAB_STRIP_HEIGHT
+            };
         (x, y)
     }
 
@@ -2973,9 +3230,65 @@ impl Editor {
         }
     }
 
+    fn tab_label(&self, tab: &Tab) -> (String, bool) {
+        match &tab.state {
+            TabState::Ready(document) => (document.title.clone(), document.history.is_modified()),
+            TabState::Loading => {
+                let name = tab
+                    .path
+                    .as_deref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("…")
+                    .to_string();
+                (name, false)
+            }
+            TabState::Error { path, .. } => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("…")
+                    .to_string();
+                (name, false)
+            }
+        }
+    }
+
+    /// Estimated total tab-strip width (13 px UI text ≈ 7 px/char plus
+    /// padding, gap and the close slot). Used only for scroll clamping
+    /// and arrow grey-out, never for layout of the tabs themselves.
+    fn tab_strip_total_width(&self) -> f32 {
+        self.tabs
+            .iter()
+            .map(|tab| self.tab_label(tab).0.chars().count() as f32 * 7.0 + 54.0)
+            .sum()
+    }
+
+    fn tab_strip_visible_width(&self) -> f32 {
+        let sidebar = if self.sidebar_visible {
+            self.sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        (self.viewport.0 - sidebar).max(0.0)
+    }
+
+    fn tab_strip_max_scroll(&self) -> f32 {
+        (self.tab_strip_total_width() - self.tab_strip_visible_width()).max(0.0)
+    }
+
+    fn scroll_tabs(&mut self, dx: f32, cx: &mut Context<Self>) {
+        let next = (self.tab_scroll_x + dx).clamp(0.0, self.tab_strip_max_scroll());
+        if next != self.tab_scroll_x {
+            self.tab_scroll_x = next;
+            cx.notify();
+        }
+    }
+
     /// The tab strip: one item per tab, active tab joined to the editor
     /// surface. Clicking activates. A modified tab shows a • that swaps to
-    /// × on hover (VS Code style), so it stays closable by mouse.
+    /// × on hover (VS Code style), so it stays closable by mouse. The row
+    /// shifts left by the strip scroll offset (title-bar arrows/wheel).
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
@@ -2984,39 +3297,15 @@ impl Editor {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let accent = crate::theme::to_rgba(self.theme.ui.accent);
 
-        let mut strip = gpui::div()
-            .id("tab-strip")
+        let scroll = self.tab_scroll_x.min(self.tab_strip_max_scroll());
+        let mut row = gpui::div()
             .flex()
             .flex_none()
-            .w_full()
-            .h(gpui::px(30.0))
-            .bg(panel)
-            .border_b_1()
-            .border_color(border);
+            .h_full()
+            .relative()
+            .left(gpui::px(-scroll));
         for (index, tab) in self.tabs.iter().enumerate() {
-            let (title, modified) = match &tab.state {
-                TabState::Ready(document) => {
-                    (document.title.clone(), document.history.is_modified())
-                }
-                TabState::Loading => {
-                    let name = tab
-                        .path
-                        .as_deref()
-                        .and_then(|path| path.file_name())
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("…")
-                        .to_string();
-                    (name, false)
-                }
-                TabState::Error { path, .. } => {
-                    let name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("…")
-                        .to_string();
-                    (name, false)
-                }
-            };
+            let (title, modified) = self.tab_label(tab);
             let is_active = index == self.active;
             let mut item = gpui::div()
                 .id(("tab", tab.id))
@@ -3080,9 +3369,18 @@ impl Editor {
                         .child(gpui::SharedString::from("×")),
                 );
             }
-            strip = strip.child(item);
+            row = row.child(item);
         }
-        strip
+        gpui::div()
+            .id("tab-strip")
+            .flex_none()
+            .w_full()
+            .h(gpui::px(TAB_STRIP_HEIGHT))
+            .overflow_hidden()
+            .bg(panel)
+            .border_b_1()
+            .border_color(border)
+            .child(row)
     }
 
     /// The sidebar: header (project name, collapse-all button) over the lazy
@@ -3639,6 +3937,499 @@ impl Editor {
             }
         }
         bar.into_any_element()
+    }
+
+    /// The custom title bar: app icon, the five menus, a drag region,
+    /// tab-strip arrows, the split icon (M4) and the window buttons.
+    /// Menus/icons/buttons are outside the drag area; double-clicking the
+    /// drag area toggles maximize (platform behavior for drag areas).
+    fn title_bar_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chrome = crate::theme::to_rgba(self.theme.ui.chrome);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let dim = crate::theme::to_rgba(self.theme.ui.line_number);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        let error_color = crate::theme::to_rgba(self.theme.ui.error);
+
+        let mut bar = gpui::div()
+            .id("title-bar")
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(gpui::px(TITLE_BAR_HEIGHT))
+            .items_center()
+            .bg(chrome)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .id("title-logo")
+                    .flex()
+                    .flex_none()
+                    .w(gpui::px(34.0))
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .child(
+                        gpui::img("logo.png")
+                            .w(gpui::px(18.0))
+                            .h(gpui::px(18.0))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+            );
+
+        for (index, kind) in MenuKind::ALL.iter().enumerate() {
+            let kind = *kind;
+            let is_open = self.open_menu == Some(kind);
+            let mut title = gpui::div()
+                .id(("menu-title", index))
+                .flex()
+                .flex_none()
+                .h_full()
+                .px_2()
+                .items_center()
+                .cursor_pointer()
+                .text_size(gpui::px(13.0))
+                .text_color(text)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        if this.open_menu == Some(kind) {
+                            this.open_menu = None;
+                        } else {
+                            this.open_menu = Some(kind);
+                        }
+                        this.appearance_open = false;
+                        cx.notify();
+                    }),
+                )
+                .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                    if *hovered && this.open_menu.is_some() && this.open_menu != Some(kind) {
+                        this.open_menu = Some(kind);
+                        this.appearance_open = false;
+                        cx.notify();
+                    }
+                }))
+                .child(gpui::SharedString::from(kind.title()));
+            if is_open {
+                title = title.bg(hover_bg);
+            }
+            bar = bar.child(title);
+        }
+
+        let max_scroll = self.tab_strip_max_scroll();
+        let scroll = self.tab_scroll_x.min(max_scroll);
+        let tabs_left_color = if scroll > 0.0 { muted } else { dim };
+        let tabs_right_color = if scroll < max_scroll { muted } else { dim };
+        let maximized = window.is_maximized();
+
+        bar.child(
+            gpui::div()
+                .id("title-drag")
+                .flex_1()
+                .h_full()
+                .window_control_area(gpui::WindowControlArea::Drag),
+        )
+        .child(
+            gpui::div()
+                .id("title-tabs-left")
+                .flex()
+                .flex_none()
+                .w(gpui::px(28.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(hover_bg))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.scroll_tabs(-200.0, cx);
+                }))
+                .child(
+                    gpui::svg()
+                        .data(include_bytes!("../../../assets/icons/tab-left.svg"))
+                        .size(gpui::px(12.0))
+                        .text_color(tabs_left_color),
+                ),
+        )
+        .child(
+            gpui::div()
+                .id("title-tabs-right")
+                .flex()
+                .flex_none()
+                .w(gpui::px(28.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(hover_bg))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.scroll_tabs(200.0, cx);
+                }))
+                .child(
+                    gpui::svg()
+                        .data(include_bytes!("../../../assets/icons/tab-right.svg"))
+                        .size(gpui::px(12.0))
+                        .text_color(tabs_right_color),
+                ),
+        )
+        .child(self.status_icon_button(
+            cx,
+            "title-split",
+            include_bytes!("../../../assets/icons/split.svg"),
+            |this, _window, cx| {
+                this.set_status_message("Split view arrives in M4", false, cx);
+            },
+        ))
+        .child(
+            gpui::div()
+                .id("title-min")
+                .flex()
+                .flex_none()
+                .w(gpui::px(46.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .window_control_area(gpui::WindowControlArea::Min)
+                .hover(|style| style.bg(hover_bg))
+                .child(
+                    gpui::svg()
+                        .data(include_bytes!("../../../assets/icons/minus.svg"))
+                        .size(gpui::px(14.0))
+                        .text_color(text),
+                ),
+        )
+        .child(
+            gpui::div()
+                .id("title-max")
+                .flex()
+                .flex_none()
+                .w(gpui::px(46.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .window_control_area(gpui::WindowControlArea::Max)
+                .hover(|style| style.bg(hover_bg))
+                .child(if maximized {
+                    gpui::svg()
+                        .data(include_bytes!("../../../assets/icons/restore.svg"))
+                        .size(gpui::px(14.0))
+                        .text_color(text)
+                        .into_any_element()
+                } else {
+                    gpui::svg()
+                        .data(include_bytes!("../../../assets/icons/maximize.svg"))
+                        .size(gpui::px(14.0))
+                        .text_color(text)
+                        .into_any_element()
+                }),
+        )
+        .child(
+            gpui::div()
+                .id("title-close")
+                .flex()
+                .flex_none()
+                .w(gpui::px(46.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .window_control_area(gpui::WindowControlArea::Close)
+                .hover(|style| style.bg(error_color))
+                .child(
+                    gpui::svg()
+                        .data(include_bytes!("../../../assets/icons/x.svg"))
+                        .size(gpui::px(14.0))
+                        .text_color(text),
+                ),
+        )
+    }
+
+    fn menu_checked(&self, id: Option<CommandId>) -> bool {
+        use CommandId::*;
+        match id {
+            Some(AppearanceDark) => self.theme_kind == ThemeKind::Dark,
+            Some(AppearanceLight) => self.theme_kind == ThemeKind::Light,
+            Some(WordWrap) => false,
+            Some(ToggleMatchCase) => self
+                .prompt
+                .as_ref()
+                .map(|p| p.match_case)
+                .unwrap_or(self.find_memory.match_case),
+            Some(ToggleRegex) => self
+                .prompt
+                .as_ref()
+                .map(|p| p.regex)
+                .unwrap_or(self.find_memory.regex),
+            Some(ToggleWholeWord) => self
+                .prompt
+                .as_ref()
+                .map(|p| p.whole_word)
+                .unwrap_or(self.find_memory.whole_word),
+            _ => false,
+        }
+    }
+
+    fn menu_enabled(&self, id: Option<CommandId>) -> bool {
+        match id {
+            Some(CommandId::RevertFile) => self
+                .document()
+                .map(|document| document.path.is_some())
+                .unwrap_or(false),
+            Some(CommandId::CloseFile) => !self.tabs.is_empty(),
+            _ => true,
+        }
+    }
+
+    fn menu_item(
+        &self,
+        cx: &mut Context<Self>,
+        def: &'static crate::commands::CommandDef,
+        index: usize,
+        checked: bool,
+        enabled: bool,
+    ) -> impl IntoElement {
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let dim = crate::theme::to_rgba(self.theme.ui.line_number);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        let accent = crate::theme::to_rgba(self.theme.ui.accent);
+        let id = def.id;
+        let mut item = gpui::div()
+            .id(("menu-item", index))
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(gpui::px(28.0))
+            .px_2()
+            .text_size(gpui::px(13.0))
+            .text_color(if enabled { text } else { dim })
+            .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                if *hovered {
+                    let show = id == Some(CommandId::Appearance);
+                    if this.appearance_open != show {
+                        this.appearance_open = show;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                if enabled && let Some(id) = id {
+                    this.dispatch_command(id, window, cx);
+                }
+            }))
+            .child(
+                gpui::div()
+                    .flex_none()
+                    .w(gpui::px(16.0))
+                    .text_size(gpui::px(10.0))
+                    .text_color(accent)
+                    .child(gpui::SharedString::from(if checked { "●" } else { "" })),
+            )
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .child(gpui::SharedString::from(def.label)),
+            )
+            .child(
+                gpui::div()
+                    .flex_none()
+                    .text_size(gpui::px(12.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from(def.shortcut_label)),
+            );
+        if enabled {
+            item = item.cursor_pointer().hover(|style| style.bg(hover_bg));
+        }
+        item
+    }
+
+    /// The open menu's dropdown, painted as a top layer (last in the root)
+    /// so it floats over the workspace. X is the title's offset: logo
+    /// slot (34 px) plus preceding titles (padding + ~7 px per char).
+    fn menu_dropdown_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(kind) = self.open_menu else {
+            return gpui::div().into_any_element();
+        };
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+
+        let mut x = 34.0;
+        for preceding in MenuKind::ALL.iter().take_while(|k| **k != kind) {
+            x += 16.0 + preceding.title().chars().count() as f32 * 7.0;
+        }
+        let mut card = gpui::div()
+            .id("menu-dropdown")
+            .absolute()
+            .top(gpui::px(TITLE_BAR_HEIGHT))
+            .left(gpui::px(x))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(gpui::px(230.0))
+            .p_1()
+            .bg(panel)
+            .border_1()
+            .border_color(border);
+        for (index, def) in crate::commands::menu_commands(kind).enumerate() {
+            if def.separator {
+                card = card.child(
+                    gpui::div()
+                        .flex_none()
+                        .h(gpui::px(1.0))
+                        .mx_2()
+                        .my_1()
+                        .bg(border),
+                );
+                continue;
+            }
+            let checked = self.menu_checked(def.id);
+            let enabled = self.menu_enabled(def.id);
+            card = card.child(self.menu_item(cx, def, index, checked, enabled));
+            if def.id == Some(CommandId::Appearance) && self.appearance_open {
+                let mut flyout = gpui::div()
+                    .id("menu-appearance-flyout")
+                    .absolute()
+                    .left(gpui::px(226.0))
+                    .top(gpui::px(2.0))
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(gpui::px(200.0))
+                    .p_1()
+                    .bg(panel)
+                    .border_1()
+                    .border_color(border);
+                let mut fly_index = 100;
+                for fid in [
+                    CommandId::AppearanceDark,
+                    CommandId::AppearanceLight,
+                    CommandId::OpenThemesFolder,
+                ] {
+                    if fid == CommandId::OpenThemesFolder {
+                        flyout = flyout.child(
+                            gpui::div()
+                                .flex_none()
+                                .h(gpui::px(1.0))
+                                .mx_2()
+                                .my_1()
+                                .bg(border),
+                        );
+                    }
+                    if let Some(fdef) = crate::commands::COMMANDS.iter().find(|d| d.id == Some(fid))
+                    {
+                        let fchecked = self.menu_checked(Some(fid));
+                        flyout = flyout.child(self.menu_item(cx, fdef, fly_index, fchecked, true));
+                        fly_index += 1;
+                    }
+                }
+                card = card.child(flyout);
+            }
+        }
+        card.into_any_element()
+    }
+
+    /// About modal: app name and version, closed by Esc/Enter or the button.
+    fn about_modal_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.about_open {
+            return gpui::div().into_any_element();
+        }
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text_color = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+
+        let card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(gpui::px(320.0))
+            .p_4()
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(16.0))
+                    .text_color(text_color)
+                    .child(gpui::SharedString::from("Fasditor")),
+            )
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(13.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from(format!(
+                        "Version {}",
+                        env!("CARGO_PKG_VERSION")
+                    ))),
+            )
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(13.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from("A small, fast code editor.")),
+            )
+            .child(
+                gpui::div().flex().justify_end().child(
+                    gpui::div()
+                        .id("about-close")
+                        .flex_none()
+                        .h(gpui::px(28.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(border)
+                        .bg(panel)
+                        .cursor_pointer()
+                        .text_size(gpui::px(13.0))
+                        .text_color(text_color)
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.about_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(gpui::SharedString::from("OK")),
+                ),
+            );
+
+        gpui::div()
+            .id("about-modal")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .track_focus(&self.modal_handle)
+            .bg(gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" | "enter" => {
+                        this.about_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+                cx.stop_propagation();
+            }))
+            .child(card)
+            .into_any_element()
     }
 
     fn status_icon_button(
@@ -4322,6 +5113,14 @@ impl Render for Editor {
             self.refocus_editor = false;
             window.focus(&self.focus_handle, cx);
         }
+        // A save-completed tab close may be one step of a whole-window
+        // close; continue it now that a Window is at hand.
+        if self.resume_window_close {
+            self.resume_window_close = false;
+            if self.close_window_pending {
+                self.continue_window_close(window, cx);
+            }
+        }
         if let Some(pending) = &self.pending_close
             && self.tab_document(pending.tab_id).is_none()
         {
@@ -4380,6 +5179,7 @@ impl Render for Editor {
         gpui::div()
             .id("editor-root")
             .font_family(crate::font::UI_FAMILY)
+            .bg(crate::theme::to_rgba(self.theme.ui.editor))
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -4417,6 +5217,7 @@ impl Render for Editor {
                     }
                 }),
             )
+            .child(self.title_bar_view(window, cx))
             .child(workspace)
             .children(self.prompt.is_some().then(|| self.prompt_bar(cx)))
             .child(self.status_bar_view(cx))
@@ -4435,6 +5236,12 @@ impl Render for Editor {
                     .is_some()
                     .then(|| self.context_menu_view(cx)),
             )
+            .children(
+                self.open_menu
+                    .is_some()
+                    .then(|| self.menu_dropdown_view(cx)),
+            )
+            .children(self.about_open.then(|| self.about_modal_view(cx)))
     }
 }
 

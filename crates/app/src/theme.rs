@@ -12,12 +12,20 @@ use fasditor_core::{Color, Theme, parse_theme};
 use gpui::Rgba;
 
 const DARK_JSON: &str = include_str!("../../../assets/themes/fasditor-dark.json");
+const LIGHT_JSON: &str = include_str!("../../../assets/themes/fasditor-light.json");
 
 /// Load and validate the built-in dark theme.
 pub fn load_dark() -> Result<Arc<Theme>, String> {
     parse_theme(DARK_JSON)
         .map(Arc::new)
         .map_err(|error| format!("built-in dark theme is invalid: {error}"))
+}
+
+/// Load and validate the built-in light theme.
+pub fn load_light() -> Result<Arc<Theme>, String> {
+    parse_theme(LIGHT_JSON)
+        .map(Arc::new)
+        .map_err(|error| format!("built-in light theme is invalid: {error}"))
 }
 
 /// Convert a core color to GPUI's float RGBA.

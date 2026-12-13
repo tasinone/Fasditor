@@ -1495,6 +1495,7 @@ impl Editor {
                     false,
                     cx,
                 );
+                cx.open_url(&format!("http://127.0.0.1:{port}/"));
             }
             Err(message) => self.set_status_message(message, true, cx),
         }

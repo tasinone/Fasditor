@@ -262,6 +262,9 @@ Add `tiny_http = "0.12"` (locked 0.12.0, MIT OR Apache-2.0) to
   with `recv_timeout` and checks an `Arc<AtomicBool>` stop flag. Stopping
   ends the thread and frees the socket — nothing remains while off.
 - Served root is the project folder (fallback: the active file's folder).
+  Starting the server also opens the default browser at the root URL.
+  Directories without an `index.html` serve a simple listing page
+  (dotfiles hidden) instead of a 404; only truly missing paths 404.
 - Reload without a watcher: a save-counter endpoint
   (`/__fasditor_version`) is bumped by every successful in-editor save, and
   a small script injected into served HTML polls it and reloads the page

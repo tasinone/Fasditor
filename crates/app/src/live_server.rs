@@ -124,6 +124,31 @@ fn handle(request: Request, root: &Path, version: &AtomicU64) {
         );
         return;
     };
+    if path.is_dir() {
+        let index = path.join("index.html");
+        let index = if index.is_file() {
+            fs::canonicalize(&index)
+                .ok()
+                .filter(|c| c.starts_with(root))
+        } else {
+            None
+        };
+        match index {
+            Some(file) => serve_file(request, file, head),
+            None => respond(
+                request,
+                200,
+                "text/html; charset=utf-8",
+                Body::Data(directory_listing(root, &path)),
+                head,
+            ),
+        }
+    } else {
+        serve_file(request, path, head);
+    }
+}
+
+fn serve_file(request: Request, path: PathBuf, head: bool) {
     let mime = mime_of(&path);
     let is_html = mime.starts_with("text/html");
     let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -207,11 +232,11 @@ fn host_is_localhost(request: &Request) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-/// Maps a request path to a real file under `root` (already canonical),
-/// or None for anything unsafe or missing: percent-decoding happens here,
-/// `..` and dotfile segments are rejected, directories serve index.html,
+/// Maps a request path to an existing file or directory under `root`
+/// (already canonical), or None for anything unsafe or missing:
+/// percent-decoding happens here, `..` and dotfile segments are rejected,
 /// and the canonical result must still be inside the root so symlinks
-/// cannot escape it.
+/// cannot escape it. The caller picks file vs. directory listing.
 fn resolve(root: &Path, raw_path: &str) -> Option<PathBuf> {
     let decoded = String::from_utf8(percent_decode(raw_path)?).ok()?;
     if decoded.contains('\\') || decoded.contains('\0') {
@@ -227,14 +252,93 @@ fn resolve(root: &Path, raw_path: &str) -> Option<PathBuf> {
         }
         candidate.push(segment);
     }
-    if candidate.is_dir() {
-        candidate.push("index.html");
-    }
-    if !candidate.is_file() {
+    if !candidate.exists() {
         return None;
     }
     let canonical = fs::canonicalize(&candidate).ok()?;
     canonical.starts_with(root).then_some(canonical)
+}
+
+/// Simple HTML listing for a directory without index.html. Dotfiles are
+/// hidden (same rule as serving), folders sort before files, and links
+/// are absolute paths so they work with or without a trailing slash.
+fn directory_listing(root: &Path, dir: &Path) -> Vec<u8> {
+    let rel = dir.strip_prefix(root).unwrap_or(Path::new(""));
+    let display = if rel.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}/", rel.to_string_lossy().replace('\\', "/"))
+    };
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    if let Ok(read) = fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            entries.push((name, entry.path().is_dir()));
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    let mut base_href = String::from("/");
+    for component in rel.components() {
+        base_href.push_str(&url_encode_segment(
+            &component.as_os_str().to_string_lossy(),
+        ));
+        base_href.push('/');
+    }
+    let escaped = html_escape(&display);
+    let mut html = String::new();
+    html.push_str(&format!(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of {escaped}</title></head><body>"
+    ));
+    html.push_str(&format!("<h1>Index of {escaped}</h1><ul>"));
+    if !rel.as_os_str().is_empty() {
+        html.push_str("<li><a href=\"../\">../</a></li>");
+    }
+    for (name, is_dir) in &entries {
+        let href = format!(
+            "{base_href}{}{}",
+            url_encode_segment(name),
+            if *is_dir { "/" } else { "" }
+        );
+        let label = format!("{}{}", html_escape(name), if *is_dir { "/" } else { "" });
+        html.push_str(&format!("<li><a href=\"{href}\">{label}</a></li>"));
+    }
+    html.push_str("</ul>");
+    html.push_str(RELOAD_SCRIPT);
+    html.push_str("</body></html>");
+    html.into_bytes()
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn url_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &byte in segment.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn percent_decode(raw: &str) -> Option<Vec<u8>> {
@@ -342,7 +446,8 @@ mod tests {
         fs::write(root.join(".secret"), "no").unwrap();
         let root = fs::canonicalize(&root).unwrap();
 
-        assert_eq!(resolve(&root, "/").unwrap(), root.join("index.html"));
+        assert_eq!(resolve(&root, "/").unwrap(), root);
+        assert_eq!(resolve(&root, "/sub/").unwrap(), root.join("sub"));
         assert_eq!(
             resolve(&root, "/sub/page.html").unwrap(),
             root.join("sub/page.html")
@@ -352,7 +457,25 @@ mod tests {
         assert!(resolve(&root, "/.secret").is_none());
         assert!(resolve(&root, "/sub/../index.html").is_none());
         assert!(resolve(&root, "/missing.html").is_none());
-        assert!(resolve(&root, "/sub/").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn listing_hides_dotfiles_sorts_folders_first_and_encodes_links() {
+        let root = std::env::temp_dir().join(format!("fasditor-live-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("z-dir")).unwrap();
+        fs::write(root.join("a file.txt"), "a").unwrap();
+        fs::write(root.join(".hidden"), "h").unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+
+        let text = String::from_utf8(directory_listing(&root, &root)).unwrap();
+        assert!(text.contains("Index of /"));
+        assert!(!text.contains(".hidden"));
+        assert!(text.find("z-dir").unwrap() < text.find("a file.txt").unwrap());
+        assert!(text.contains("href=\"/a%20file.txt\""));
+        assert!(text.contains("href=\"/z-dir/\""));
+        assert!(!text.contains("href=\"../\"")); // root has no parent link
         let _ = fs::remove_dir_all(&root);
     }
 

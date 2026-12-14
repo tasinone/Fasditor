@@ -419,3 +419,60 @@ compatible with the pinned tree-sitter 0.23 runtime exists yet.
 - **Prompt fields have real clipboard keys:** Ctrl+C/X/V act on the
   field's own selection (paste strips line breaks); Ctrl+Z/Y stay
   swallowed (fields keep no undo history).
+
+## 0016 — Prompt-field slice oscillation: known issue, parked
+
+**Date:** 2026-12-14
+**Status:** Mitigated same day (owner ruling: treat the field as a
+normal single-line input, not a terminal). The caret now rides at the
+slice's right edge while typing and the slice stays full, which
+removes the visible jump/regrow cycle; the budget stays a measured
+estimate with a safety factor, so a few percent of under-fill can
+remain on very long lines. The pixel-exact measurement described
+under "Proper fix" is no longer required for acceptable behaviour
+and is dropped unless the wobble still bothers the owner.
+
+### Symptom (current behaviour in all prompt fields)
+
+Typing a long line (past one screenful) in any prompt field: the text
+fills the field, then the visible slice jumps so the field is only
+partly full with empty space at the right, slowly refills as typing
+continues, and jumps again — a repeating slide/partial-empty cycle.
+Occasionally characters appear to spill past the field's right border.
+No text is ever lost and caret/backspace/click all behave correctly
+underneath (verified by the owner); only the *presentation* of the
+scrolled slice is wrong.
+
+### Root cause
+
+The field renders a slice of the text sized by a character budget
+(`avail`) that estimates the field's real capacity. Two properties
+combine badly:
+
+1. **The budget is an estimate.** It is computed from the window
+   width minus measured chrome (labels, match count, buttons) at an
+   average per-character advance. Real capacity differs by a few
+   percent (mixed glyph widths; the match-count text also changes
+   width as matches appear/disappear while typing). Budget smaller
+   than capacity → the slice never fills the field (empty right
+   side). Budget larger → the slice overflows and the caret is
+   clipped at the right edge.
+2. **The caret anchors at 75% of the slice.** When typing at the end
+   pushes the caret past the slice end, the slice start jumps
+   forward by 25% of the budget, so the visible character count
+   drops by 25% and then regrows — the visible oscillation.
+
+History: the original *freeze* (slice start never advancing, text
+accumulating invisibly past the edge) was fixed by deriving the slice
+start from the caret during render (`slice_start`) and by measuring
+the chrome instead of guessing it. Those fixes are correct but leave
+this oscillation, because both still depend on the same estimate.
+
+### Proper fix (when unparked)
+
+Remove estimation entirely: measure the field's actual laid-out width
+each frame (GPUI paint/prepaint bounds, stored for the next frame),
+shape the slice against that pixel budget, and anchor the caret at
+the right edge when typing at the end (standard single-line input
+behaviour: a long slice always fills the field, no jumps). Until
+then the current behaviour stands — cosmetic only.

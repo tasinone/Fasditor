@@ -339,13 +339,94 @@ fn count_visible(nodes: &[TreeNode]) -> usize {
         .sum()
 }
 
-/// How many characters fit in a prompt field, estimated from the window
-/// width minus the fixed chrome around it (labels, buttons, counts).
-/// Only drives which slice of long input is shown; the field itself
-/// clips at its real bounds regardless.
-fn prompt_viewport_chars(window: &Window, reserved_px: f32) -> usize {
-    let vw = f32::from(window.viewport_size().width);
-    ((vw - reserved_px) / 6.5).max(8.0) as usize
+/// Shaped width of one run of UI text at `size` px (prompt chrome is
+/// measured, not guessed, when sizing the fields — see `prompt_avails`).
+fn ui_text_width(window: &Window, text: &str, size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(crate::font::UI_FAMILY),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(
+                gpui::SharedString::from(text.to_string()),
+                gpui::px(size),
+                &[run],
+                None,
+            )
+            .width,
+    )
+}
+
+/// Caption of the Input-mode prompt for an action (also used to
+/// measure the label when sizing the field).
+fn input_caption(action: Option<&PromptAction>) -> &'static str {
+    match action {
+        Some(PromptAction::NewFile(_)) => "File Name:",
+        Some(PromptAction::NewFolder(_)) => "Folder Name:",
+        Some(PromptAction::Rename(_)) => "New Name:",
+        _ => "Go to Line:",
+    }
+}
+
+/// First visible character of a field slice. Derived purely from the
+/// stored scroll (`view_start`), the caret and the budget, so the
+/// render can never freeze the slice while the caret runs past it.
+/// Like a normal single-line input, the caret rides at the slice's
+/// right edge while typing (the slice stays full), and snaps to the
+/// start when it moves before it (Home, click, backspace walk-back).
+fn slice_start(view_start: usize, caret: usize, avail: usize, len: usize) -> usize {
+    let avail = avail.max(1);
+    let mut start = view_start.min(len);
+    if caret < start {
+        start = caret;
+    } else if caret >= start.saturating_add(avail) {
+        start = (caret + 1).saturating_sub(avail);
+    }
+    start.min(len)
+}
+
+#[cfg(test)]
+mod prompt_slice_tests {
+    use super::slice_start;
+
+    #[test]
+    fn caret_past_a_frozen_start_pulls_the_slice_along() {
+        // view_start stuck at 0 (the reported freeze): typing to char
+        // 62 with a 34-char budget must still show the caret inside,
+        // riding at the slice's right edge (normal-input behaviour).
+        let start = slice_start(0, 62, 34, 62);
+        assert_eq!(start, 63 - 34);
+        assert_eq!(62 - start, 33);
+    }
+
+    #[test]
+    fn caret_inside_keeps_the_stored_start() {
+        assert_eq!(slice_start(10, 20, 34, 100), 10);
+        assert_eq!(slice_start(10, 43, 34, 100), 10);
+        // Crossing the right edge scrolls by exactly one character.
+        assert_eq!(slice_start(10, 44, 34, 100), 11);
+    }
+
+    #[test]
+    fn caret_before_start_snaps_back() {
+        assert_eq!(slice_start(10, 3, 34, 100), 3);
+        assert_eq!(slice_start(10, 0, 34, 100), 0);
+    }
+
+    #[test]
+    fn short_text_never_scrolls() {
+        assert_eq!(slice_start(0, 5, 34, 5), 0);
+        assert_eq!(slice_start(9, 5, 34, 5), 5);
+    }
 }
 
 /// One prompt-bar text field: contents plus caret/selection as char indices
@@ -377,11 +458,13 @@ impl FieldState {
     /// Scroll the visible slice so the caret stays comfortably inside it.
     fn ensure_visible(&mut self, avail_chars: usize) {
         let avail = avail_chars.max(1);
-        let anchor_at = self.view_start + avail * 3 / 4;
+        // A normal single-line input: while typing, the caret rides at
+        // the right edge of the visible slice and the slice stays full
+        // (no mid-field anchor that visibly jumps and regrows).
         if self.caret < self.view_start {
             self.view_start = self.caret;
-        } else if self.caret > anchor_at {
-            self.view_start = self.caret + 1 - avail * 3 / 4;
+        } else if self.caret >= self.view_start + avail {
+            self.view_start = self.caret + 1 - avail;
         }
         if self.view_start > self.caret {
             self.view_start = self.caret;
@@ -1874,19 +1957,69 @@ impl Editor {
     }
 
     /// Keep every prompt field's caret inside its visible slice.
+    /// Character budgets for the (Input, Find, Replace) prompt fields:
+    /// the window width minus each row's measured chrome (labels, match
+    /// count, buttons, gaps, bar/field padding), at a measured per-char
+    /// advance with a small safety factor. The budgets must match the
+    /// real field widths — too small and the slice never fills the field
+    /// (text slides with empty space at the right), too large and the
+    /// caret is clipped off the end. The advance safety factor keeps
+    /// the slice just inside the field; the caret rides at its right
+    /// edge, like a normal single-line input.
+    fn prompt_avails(&self, window: &Window) -> (usize, usize, usize) {
+        let vw = f32::from(window.viewport_size().width);
+        let advance = (ui_text_width(window, "x", 13.0) * 1.08).max(1.0);
+        let budget = |chrome: f32| -> usize { (((vw - chrome) / advance) as usize).clamp(8, 400) };
+        let Some(prompt) = &self.prompt else {
+            return (budget(220.0), budget(380.0), budget(380.0));
+        };
+        // Bar padding 2×12 + field border/padding 18 belong to every row.
+        let input_chrome = 24.0
+            + ui_text_width(window, input_caption(prompt.action.as_ref()), 13.0)
+            + 18.0
+            + 16.0
+            + 28.0
+            + prompt
+                .error
+                .as_ref()
+                .map_or(0.0, |e| ui_text_width(window, e, 12.0) + 8.0);
+        let count_w = match &prompt.search_error {
+            Some(error) => ui_text_width(window, error, 12.0),
+            None => ui_text_width(
+                window,
+                &format!(
+                    "{} of {}",
+                    prompt.current_match.map(|c| c + 1).unwrap_or(0),
+                    prompt.matches.len()
+                ),
+                12.0,
+            ),
+        };
+        let find_chrome =
+            24.0 + ui_text_width(window, "Find:", 13.0) + count_w + 84.0 + 84.0 + 64.0 + 18.0;
+        let replace_chrome = 24.0
+            + ui_text_width(window, "Replace:", 13.0)
+            + ui_text_width(window, "Replace", 12.0)
+            + 18.0
+            + ui_text_width(window, "Replace All", 12.0)
+            + 18.0
+            + 24.0
+            + 18.0;
+        (
+            budget(input_chrome),
+            budget(find_chrome),
+            budget(replace_chrome),
+        )
+    }
+
     fn ensure_prompt_visible(&mut self, window: &Window) {
+        let (input_avail, find_avail, replace_avail) = self.prompt_avails(window);
         if let Some(prompt) = &mut self.prompt {
             match prompt.kind {
-                PromptKind::Input => prompt
-                    .input
-                    .ensure_visible(prompt_viewport_chars(window, 340.0)),
+                PromptKind::Input => prompt.input.ensure_visible(input_avail),
                 PromptKind::Find | PromptKind::Replace => {
-                    prompt
-                        .find
-                        .ensure_visible(prompt_viewport_chars(window, 460.0));
-                    prompt
-                        .replace
-                        .ensure_visible(prompt_viewport_chars(window, 400.0));
+                    prompt.find.ensure_visible(find_avail);
+                    prompt.replace.ensure_visible(replace_avail);
                 }
             }
         }
@@ -5489,7 +5622,7 @@ impl Editor {
         // clips at its flex bounds, so long input can no longer widen
         // the prompt bar or paint over the buttons beside it.
         let chars = field.chars();
-        let start = field.view_start.min(chars.len());
+        let start = slice_start(field.view_start, field.caret, avail_chars, chars.len());
         let end = (start + avail_chars).min(chars.len());
         let slice: Vec<char> = chars[start..end].to_vec();
         let slice_text: String = slice.iter().collect();
@@ -5675,6 +5808,7 @@ impl Editor {
                 .text_color(text_color)
                 .child(gpui::SharedString::from(text.to_string()))
         };
+        let (input_avail, find_avail, replace_avail) = self.prompt_avails(window);
 
         let mut bar = gpui::div()
             .id("prompt-bar")
@@ -5697,12 +5831,7 @@ impl Editor {
 
         match prompt.kind {
             PromptKind::Input => {
-                let caption = match &prompt.action {
-                    Some(PromptAction::NewFile(_)) => "File Name:",
-                    Some(PromptAction::NewFolder(_)) => "Folder Name:",
-                    Some(PromptAction::Rename(_)) => "New Name:",
-                    Some(PromptAction::GoToLine) | None => "Go to Line:",
-                };
+                let caption = input_caption(prompt.action.as_ref());
                 let mut row = gpui::div()
                     .flex()
                     .items_center()
@@ -5713,7 +5842,7 @@ impl Editor {
                         cx,
                         &prompt.input,
                         self.prompt_active_input,
-                        prompt_viewport_chars(window, 340.0),
+                        input_avail,
                         0,
                         caption,
                     ));
@@ -5772,7 +5901,7 @@ impl Editor {
                         cx,
                         &prompt.find,
                         self.prompt_active_input && prompt.active == PromptFieldKind::Search,
-                        prompt_viewport_chars(window, 460.0),
+                        find_avail,
                         1,
                         "Find:",
                     ))
@@ -5861,7 +5990,7 @@ impl Editor {
                             cx,
                             &prompt.replace,
                             self.prompt_active_input && prompt.active == PromptFieldKind::Replace,
-                            prompt_viewport_chars(window, 400.0),
+                            replace_avail,
                             2,
                             "Replace:",
                         ))

@@ -143,7 +143,10 @@ session restore.
 |---|---|
 | `target/release/fasditor.exe` size | 17,485,824 bytes (16.7 MiB) |
 
-Startup time, idle CPU and idle memory at 0.2.0 are **not yet re-measured**;
+Post-0.2.0 prompt-field fixes plus the Markdown inline pass (inline
+grammar now linked): 17,853,440 bytes (+2.1% over 0.2.0, within the
+10% budget; growth is the inline grammar). Startup time, idle CPU and
+idle memory at 0.2.0 are **not yet re-measured**;
 the M0 baselines above remain the reference until a fresh measurement run.
 The size growth from 7.7 MiB (M0) is the GPUI app plus eight further grammars
 (DECISIONS 0013). A 10 MB file opens and scrolls without the owner hitting any

@@ -342,12 +342,20 @@ fn count_visible(nodes: &[TreeNode]) -> usize {
 /// Shaped width of one run of UI text at `size` px (prompt chrome is
 /// measured, not guessed, when sizing the fields — see `prompt_avails`).
 fn ui_text_width(window: &Window, text: &str, size: f32) -> f32 {
+    ui_text_width_w(window, text, size, gpui::FontWeight::NORMAL)
+}
+
+/// `ui_text_width` at an explicit weight (the menu titles measure at
+/// SemiBold, the weight they actually render at).
+fn ui_text_width_w(window: &Window, text: &str, size: f32, weight: gpui::FontWeight) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
+    let mut font = gpui::font(crate::font::UI_FAMILY);
+    font.weight = weight;
     let run = gpui::TextRun {
         len: text.len(),
-        font: gpui::font(crate::font::UI_FAMILY),
+        font,
         color: gpui::black(),
         background_color: None,
         underline: None,
@@ -1003,6 +1011,13 @@ pub struct Editor {
     window_bounds: Option<fasditor_core::SessionWindow>,
     /// The open title-bar menu, when any.
     open_menu: Option<MenuKind>,
+    /// Title-bar menu currently under the mouse (drives the hover
+    /// pill; GPUI hover styles alone do not fire on plain hover here).
+    hovered_menu: Option<MenuKind>,
+    /// Actual painted left edges of the five menu titles (window
+    /// coordinates), refreshed every frame by the title bar's
+    /// prepaint listener; the dropdown anchors to these.
+    menu_title_xs: std::rc::Rc<[std::cell::Cell<f32>; 5]>,
     /// Whether the Appearance flyout is shown (while View is open).
     appearance_open: bool,
     /// Whether the About modal is up.
@@ -1157,6 +1172,14 @@ impl Editor {
             tab_restore: std::collections::HashMap::new(),
             window_bounds: None,
             open_menu: None,
+            hovered_menu: None,
+            menu_title_xs: std::rc::Rc::new([
+                std::cell::Cell::new(0.0),
+                std::cell::Cell::new(0.0),
+                std::cell::Cell::new(0.0),
+                std::cell::Cell::new(0.0),
+                std::cell::Cell::new(0.0),
+            ]),
             appearance_open: false,
             about_open: false,
             close_window_pending: false,
@@ -5218,7 +5241,6 @@ impl Editor {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
         let border = crate::theme::to_rgba(self.theme.ui.border);
-        let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let accent = crate::theme::to_rgba(self.theme.ui.accent);
 
@@ -5245,8 +5267,8 @@ impl Editor {
                 .flex_none()
                 .cursor_pointer()
                 .bg(if is_active { editor_bg } else { panel })
-                .text_size(gpui::px(13.0))
-                .text_color(if is_active { text } else { muted })
+                .text_size(gpui::px(12.0))
+                .text_color(if is_active { accent } else { muted })
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.activate_tab(group_index, index, cx);
@@ -5604,7 +5626,7 @@ impl Editor {
                 .pr_2()
                 .cursor_pointer()
                 .bg(if is_selected { selected_bg } else { panel })
-                .text_size(gpui::px(13.0))
+                .text_size(gpui::px(12.0))
                 .text_color(text)
                 .on_mouse_down(
                     gpui::MouseButton::Right,
@@ -6188,7 +6210,20 @@ impl Editor {
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let error_color = crate::theme::to_rgba(self.theme.ui.error);
 
+        let menu_title_xs = self.menu_title_xs.clone();
         let mut bar = gpui::div()
+            // Record each menu title's actual painted left edge so
+            // the dropdown can anchor to the button itself. Bar
+            // children: logo, the five titles, drag region, window
+            // buttons — the titles start at index 1. (Applied before
+            // .id(): the method lives on Div, not Stateful<Div>.)
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                for (slot, cell) in menu_title_xs.iter().enumerate() {
+                    if let Some(bound) = bounds.get(slot + 1) {
+                        cell.set(f32::from(bound.origin.x));
+                    }
+                }
+            })
             .id("title-bar")
             .flex()
             .flex_none()
@@ -6219,15 +6254,27 @@ impl Editor {
         for (index, kind) in MenuKind::ALL.iter().enumerate() {
             let kind = *kind;
             let is_open = self.open_menu == Some(kind);
-            let mut title = gpui::div()
+            // VS Code-style: the label sits in a rounded pill that
+            // highlights on hover and while its menu is open.
+            let mut pill = gpui::div()
+                .flex_none()
+                .px_2()
+                .py(gpui::px(2.0))
+                .rounded(gpui::px(4.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(gpui::SharedString::from(kind.title()));
+            if is_open || self.hovered_menu == Some(kind) {
+                pill = pill.bg(hover_bg);
+            }
+            let title = gpui::div()
                 .id(("menu-title", index))
                 .flex()
                 .flex_none()
                 .h_full()
-                .px_2()
+                .px_1()
                 .items_center()
                 .cursor_pointer()
-                .text_size(gpui::px(13.0))
+                .text_size(gpui::px(12.0))
                 .text_color(text)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -6243,16 +6290,26 @@ impl Editor {
                     }),
                 )
                 .on_hover(cx.listener(move |this, hovered, _window, cx| {
-                    if *hovered && this.open_menu.is_some() && this.open_menu != Some(kind) {
-                        this.open_menu = Some(kind);
-                        this.appearance_open = false;
+                    let mut changed = false;
+                    if *hovered {
+                        if this.hovered_menu != Some(kind) {
+                            this.hovered_menu = Some(kind);
+                            changed = true;
+                        }
+                        if this.open_menu.is_some() && this.open_menu != Some(kind) {
+                            this.open_menu = Some(kind);
+                            this.appearance_open = false;
+                            changed = true;
+                        }
+                    } else if this.hovered_menu == Some(kind) {
+                        this.hovered_menu = None;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }))
-                .child(gpui::SharedString::from(kind.title()));
-            if is_open {
-                title = title.bg(hover_bg);
-            }
+                .child(pill);
             bar = bar.child(title);
         }
 
@@ -6394,7 +6451,7 @@ impl Editor {
             .items_center()
             .h(gpui::px(28.0))
             .px_2()
-            .text_size(gpui::px(13.0))
+            .text_size(gpui::px(12.0))
             .text_color(if enabled { text } else { dim })
             .on_hover(cx.listener(move |this, hovered, _window, cx| {
                 // Flyout rows must not close their own flyout on hover.
@@ -6444,18 +6501,32 @@ impl Editor {
     }
 
     /// The open menu's dropdown, painted as a top layer (last in the root)
-    /// so it floats over the workspace. X is the title's offset: logo
-    /// slot (34 px) plus preceding titles (padding + ~7 px per char).
-    fn menu_dropdown_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// so it floats over the workspace. X is measured from the real
+    /// titles (logo slot + preceding titles at their shaped widths),
+    /// aligned to the open title's pill edge — the dropdown opens
+    /// right under its menu text, like VS Code.
+    fn menu_dropdown_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(kind) = self.open_menu else {
             return gpui::div().into_any_element();
         };
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let border = crate::theme::to_rgba(self.theme.ui.border);
 
-        let mut x = 34.0;
-        for preceding in MenuKind::ALL.iter().take_while(|k| **k != kind) {
-            x += 16.0 + preceding.title().chars().count() as f32 * 7.0;
+        // The card's left edge aligns with the clicked title's
+        // actual painted left edge (recorded by the title bar's
+        // prepaint listener). The measured-width estimate is only
+        // a fallback for before the first frame has painted.
+        let mut x = MenuKind::ALL
+            .iter()
+            .position(|k| *k == kind)
+            .and_then(|index| self.menu_title_xs.get(index))
+            .map_or(0.0, |cell| cell.get());
+        if x <= 0.0 {
+            x = 34.0;
+            for preceding in MenuKind::ALL.iter().take_while(|k| **k != kind) {
+                x += 24.0
+                    + ui_text_width_w(window, preceding.title(), 12.0, gpui::FontWeight::SEMIBOLD);
+            }
         }
         let mut card = gpui::div()
             .id("menu-dropdown")
@@ -6906,7 +6977,7 @@ impl Editor {
             .h(gpui::px(28.0))
             .px_2()
             .cursor_pointer()
-            .text_size(gpui::px(13.0))
+            .text_size(gpui::px(12.0))
             .text_color(fg)
             .hover(|style| style.bg(hover_bg))
             .on_click(cx.listener(move |this, _event, window, cx| {
@@ -7546,7 +7617,7 @@ impl Render for Editor {
             .children(
                 self.open_menu
                     .is_some()
-                    .then(|| self.menu_dropdown_view(cx)),
+                    .then(|| self.menu_dropdown_view(window, cx)),
             )
             .children(self.about_open.then(|| self.about_modal_view(cx)))
     }

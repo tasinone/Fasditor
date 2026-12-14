@@ -121,7 +121,7 @@ From top to bottom:
 - `panel`: sidebar, tab strip, inactive tabs, prompt bar, menus, context menus, modals
 - `editor`: code area, line-number gutter and the active tab (the active tab joins the editor)
 
-**Fonts (bundled locally):** JetBrains Mono for code, 14 px, line height 1.4. Inter for the interface, 13 px. Whole-pixel line heights.
+**Fonts (bundled locally):** JetBrains Mono for code, 14 px, line height 1.4. Inter for the interface, 13 px — except menu titles/items, tab names and sidebar rows at 12 px, with menu titles in SemiBold weight; the active tab's label is Normal weight in the theme accent colour (owner ruling, DECISIONS 0019/0020). Whole-pixel line heights.
 
 **Themes:** two built-in themes, "Fasditor Dark" (Catppuccin Mocha) and "Fasditor Light" (Catppuccin Latte), defined only in JSON files (`assets/themes/fasditor-dark.json`, `fasditor-light.json`). Keys:
 - `ui`: chrome, panel, editor, border, text, textMuted, lineNumber, lineNumberActive, selection, activeLine, hover, selected, accent, cursor, searchMatch, searchMatchActive, error, warning, success

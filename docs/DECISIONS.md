@@ -535,3 +535,54 @@ Consequences, accepted knowingly:
   Sharing a Document between tabs is a larger refactor and stays
   parked unless divergence bites in practice.
 - AGENTS.md section 8 updated.
+
+## 0019 — Menu hover pill is state-driven; UI text −1 px in places
+
+**Date:** 2026-12-14
+**Status:** Accepted (owner UI polishing round 2)
+
+- The menu-title hover pill did not appear on plain hover (only
+  while a menu was open): GPUI's `.hover()` style alone does not
+  fire for the pill here. The pill background is now driven by
+  tracked state (`hovered_menu`, set from the titles' existing
+  `on_hover` handlers — the same pattern as the tab close buttons),
+  so it highlights on hover and while open, including while
+  sweeping across menus.
+- Menu titles, dropdown and context-menu items, tab names, and
+  sidebar tree rows drop from 13 px to 12 px (owner preference).
+  Everything else stays 13 px; row heights unchanged. AGENTS.md
+  section 8 fonts line updated.
+
+## 0020 — Dropdown aligned by measurement; Medium titles/active tab
+
+**Date:** 2026-12-15
+**Status:** Accepted (owner UI polishing round 3)
+
+- The menu dropdown's X was estimated (`chars × 7 px` from the old
+  13 px titles), so it opened noticeably off its menu text. It is
+  now measured from the shaped title widths (logo slot + preceding
+  titles, aligned to the pill edge), so the dropdown opens right
+  under its menu text like VS Code.
+- Menu titles render in Inter **SemiBold** (600) — firmer,
+  matching the VS Code menubar look in the owner's screenshot;
+  dropdown items stay Regular. The active tab's label is SemiBold
+  too, on top of its existing brighter colour (inactive tabs stay
+  Regular + muted). (First tried Medium (500): indistinguishable
+  from Regular at 12 px in practice, so SemiBold — still far from
+  Bold's heaviness. The weight is set on the element holding the
+  text, the pattern the sidebar's Bold header already proves.)
+  AGENTS.md section 8 fonts line updated.
+- Follow-up same day: the dropdown aligns just left of the menu
+  *text* (pill padding − 2 px optical inset, as in the owner's
+  screenshot), and the active tab's label takes the theme **accent**
+  colour (inactive tabs stay muted) so it stands apart at a glance.
+- Second follow-up (owner spec): the dropdown now anchors to the
+  clicked menu title's **actual painted left edge** — the title
+  bar's `on_children_prepainted` listener (GPUI 0.3.0) records each
+  title's window X every frame into `menu_title_xs`; the card's
+  left edge equals the button's left edge and its top touches the
+  titlebar's bottom edge (titles are full-height), like VS Code.
+  The measured-width estimate remains only as a pre-first-frame
+  fallback. Also per owner: the active tab's label weight returns
+  to **Normal** (accent colour kept); menu titles stay SemiBold.
+  AGENTS.md section 8 fonts line updated.

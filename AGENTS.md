@@ -103,17 +103,18 @@ Follow this without re-asking. Ask the owner only when something here conflicts 
 
 From top to bottom:
 
-1. **Title bar,** one custom-drawn row (about 32 px). Left to right: the app icon, the menus **File, Edit, Find, View, Help**, an empty drag region (double-click toggles maximize), then the **tab arrows** (left, right) and the **split** icon, then the window buttons (minimize, maximize/restore, close). Menus, icons and window buttons are not part of the drag region.
+1. **Title bar,** one custom-drawn row (about 32 px). Left to right: the app icon, the menus **File, Edit, Find, View, Help**, an empty drag region (double-click toggles maximize), then the window buttons (minimize, maximize/restore, close). Menus, icons and window buttons are not part of the drag region.
 2. **Workspace.** The sidebar (file tree) on the left, then one to three editor groups side by side. Each group has its own tab strip and editor.
 3. **Prompt bar,** shown only when needed, full width, directly above the status bar. It is used for search and for every one-line input (see below).
 4. **Status bar,** full window width, at the very bottom. The sidebar toggle is its first item. It is not in the title bar.
 
 **Menus in the title bar:** click a menu to open it. While one is open, hovering another menu switches to it. Click outside or press Esc to close it. Set a minimum window width so the menus, icons and window buttons never overlap.
 
-**Title bar icons (left arrow, right arrow, split):**
-- They exist **once**, in the title bar. Editor groups never get their own copies.
-- The arrows scroll the **active group's** tab strip by about 200 px. They are always visible, and greyed out when the active strip fits or is already at that end. The mouse wheel over a tab strip also scrolls it.
+**Tab bar icons (live server, terminal, split):**
+- They sit in their own fixed holder at the workspace's right edge, level with the tab bars (VS Code style), in that order. The workspace is two side-by-side holders: the groups area (tab bars + editors, which divides on split) and the icon holder (never divides, never follows the active group). The icons act on the active group/tab. A group with no tabs draws no tab bar; with nothing open anywhere, the icon holder is hidden too (owner ruling).
+- Live server icon: starts the live server; while it runs it becomes a stop square. Terminal icon: opens the system terminal in the project folder.
 - Split icon: Split Right (`Ctrl+\`). At most 3 groups. At 3 it is disabled with the tooltip "Maximum 3 columns".
+- There are no tab-strip arrow buttons (owner ruling, DECISIONS 0017): the mouse wheel over a tab strip scrolls it.
 
 **Three surfaces (Zed-style):**
 - `chrome`: title bar (including its menus) and status bar
@@ -131,8 +132,8 @@ Colors are validated hex values (`#rgb`, `#rrggbb`, `#rrggbbaa`). Missing keys f
 ### Tabs and groups
 
 - One tab per file, with an unsaved dot and drag-to-reorder inside its group.
-- A file is open in only one group at a time. Opening a file that is already open activates its tab, in whichever group it is.
-- Split view has **at most 3 columns**. Split Right creates a group to the right of the active group. If the source group has two or more tabs, its active tab moves into the new group (keeping its undo history and unsaved state). Otherwise the new group starts empty. Closing the last tab of a group removes that group.
+- Opening a file that is already open activates its first tab, in whichever group it is. (Split copies, below, are the one way a file gets a second tab.)
+- Split view has **at most 3 columns**. Split Right creates a group to the right of the active group, opening a **copy of the active tab** there (file or untitled; the source tab stays put). With no active tab the new group starts empty. Copies are independent buffers with their own undo history: editing or saving one does not change the other (DECISIONS 0018). Closing the last tab of a group removes that group.
 - `Ctrl+1`, `Ctrl+2`, `Ctrl+3` focus a group. `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs.
 - Every command (save, close, search, status bar, zoom) acts on the active group's active tab.
 
@@ -152,10 +153,10 @@ Right side, in order:
 1. **Line ending** (`LF` or `CRLF`). Click toggles it for the active tab and marks the tab as modified.
 2. **Indentation** (`Spaces: 2` or `Tab Size: 4`). Display only.
 3. **Language name** (`Plain Text`, `Rust`, ...). Display only.
-4. **Play icon.** Starts the live server. While it runs, the icon becomes a stop square.
-5. **Terminal icon.** Opens the system terminal in the project folder.
 
-With no tab open, hide line and column, line ending, indentation and language. The sidebar toggle, play and terminal icons always stay.
+(The live-server play/stop and terminal icons live at the right end of the tab bar, DECISIONS 0017; the `Live: <port>` indicator above stays in the status bar while the server runs.)
+
+With no tab open, hide line and column, line ending, indentation and language. The sidebar toggle always stays.
 
 ### Prompt bar (one component, three modes)
 

@@ -22,7 +22,7 @@ Written in Rust with GPUI — no WebView, no Electron, no Tauri.
 - Find & replace prompt bar with match case / whole word toggles, and Go to Line (`line:column` works too).
 - Zoom the code area only (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + mouse wheel), 8–40 px.
 - Two built-in themes (Catppuccin Mocha/Latte) plus your own JSON themes — see [Themes](#themes).
-- Live server: press play in the status bar and your project is served on `http://127.0.0.1:5500` (localhost only, GET/HEAD only). Saving inside the editor reloads open pages automatically; folders without an `index.html` show a listing.
+- Live server: press play at the right end of the tab bar and your project is served on `http://127.0.0.1:5500` (localhost only, GET/HEAD only). Saving inside the editor reloads open pages automatically; folders without an `index.html` show a listing.
 - Terminal button opens a new system terminal window in the project folder.
 - UTF-8 files only, with BOM and LF/CRLF line endings preserved on save.
 
@@ -161,6 +161,6 @@ One command registry (`crates/app/src/commands.rs`) drives menus, shortcuts and 
 
 - Only UTF-8 text files open; anything else shows a short message instead of garbled text.
 - The live server binds `127.0.0.1` only, serves files only (no dotfiles, no escaping the project folder), and stops completely when you press stop — no thread, socket or timer remains.
-- Linux uses the platform window decorations; the custom title bar (menus, tab arrows, split button) is a Windows/macOS layout.
+- Linux uses the platform window decorations; the custom title bar (menus) is a Windows/macOS layout.
 
 See [LICENSE](LICENSE) for license terms.

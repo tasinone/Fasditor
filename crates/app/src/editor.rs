@@ -1186,11 +1186,12 @@ impl Editor {
             self.load_tree_level(None, cx);
         }
         let mut groups: Vec<Group> = Vec::new();
-        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for session_group in &session.groups {
             let mut group = Group::new();
             for tab in &session_group.tabs {
-                if !tab.path.is_file() || !seen.insert(tab.path.clone()) {
+                // Split copies may legitimately repeat a path across
+                // groups; only missing files are skipped.
+                if !tab.path.is_file() {
                     continue;
                 }
                 let id = self.next_tab_id;
@@ -1317,17 +1318,22 @@ impl Editor {
         cx.notify();
     }
 
-    /// Open a new untitled tab and activate it.
-    fn new_untitled(&mut self, cx: &mut Context<Self>) {
+    /// A fresh untitled tab (next free Untitled-N name, empty buffer).
+    fn blank_tab(&mut self) -> Tab {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let title = self.untitled_title();
-        let group = self.group_mut();
-        group.tabs.push(Tab {
+        Tab {
             id,
             path: None,
-            state: TabState::Ready(Box::new(Document::blank(title))),
-        });
+            state: TabState::Ready(Box::new(Document::blank(self.untitled_title()))),
+        }
+    }
+
+    /// Open a new untitled tab and activate it.
+    fn new_untitled(&mut self, cx: &mut Context<Self>) {
+        let tab = self.blank_tab();
+        let group = self.group_mut();
+        group.tabs.push(tab);
         group.active = group.tabs.len() - 1;
         self.title_cache = None;
         self.scroll_caret_into_view();
@@ -1482,6 +1488,47 @@ impl Editor {
     /// two or more tabs in the source group its active tab moves over
     /// (keeping undo history and unsaved state); otherwise the new group
     /// starts empty. The new group takes focus.
+    /// A copy of a group's active tab for split view: same text, path,
+    /// title, language, indent and caret, with its own fresh undo
+    /// history. The copies are independent buffers — editing or
+    /// saving one does not touch the other (sharing one Document
+    /// between tabs would be a bigger refactor). `None` when the
+    /// active tab is not ready (loading/error) or absent.
+    fn duplicate_active_tab(&mut self, group_index: usize) -> Option<Tab> {
+        let group = self.groups.get(group_index)?;
+        let tab = group.tabs.get(group.active)?;
+        let TabState::Ready(document) = &tab.state else {
+            return None;
+        };
+        let (title, buffer, path, language, indent, selection, scroll_line, modified) = (
+            document.title.clone(),
+            document.buffer.clone(),
+            tab.path.clone(),
+            document.language,
+            document.indent,
+            document.selection,
+            document.scroll_line,
+            document.history.is_modified(),
+        );
+        let mut copy = Document::blank(title);
+        copy.buffer = buffer;
+        copy.path = path.clone();
+        copy.language = language;
+        copy.indent = indent;
+        copy.selection = selection;
+        copy.scroll_line = scroll_line;
+        if modified {
+            copy.history.mark_modified();
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        Some(Tab {
+            id,
+            path,
+            state: TabState::Ready(Box::new(copy)),
+        })
+    }
+
     fn split_right(&mut self, cx: &mut Context<Self>) {
         if self.groups.len() >= 3 {
             self.set_status_message("Maximum 3 columns", false, cx);
@@ -1489,12 +1536,11 @@ impl Editor {
         }
         let source = self.active_group;
         let mut new_group = Group::new();
-        if self.groups[source].tabs.len() >= 2 {
-            let index = self.groups[source].active;
-            let tab = self.groups[source].tabs.remove(index);
-            let source_group = &mut self.groups[source];
-            source_group.active = source_group.active.min(source_group.tabs.len() - 1);
-            new_group.tabs.push(tab);
+        // Split opens a copy of the active tab in the new group
+        // (file or untitled — the source tab stays where it is).
+        // With no active tab the new group starts empty.
+        if let Some(copy) = self.duplicate_active_tab(source) {
+            new_group.tabs.push(copy);
         }
         self.groups.insert(source + 1, new_group);
         self.switch_group(source + 1);
@@ -4659,7 +4705,7 @@ impl Editor {
         // Wheel over another column focuses that group first.
         self.focus_group_at(f32::from(position.x), f32::from(position.y));
         // Over the tab strip the wheel slides the tabs sideways.
-        if !self.groups[self.active_group].tabs.is_empty()
+        if self.strip_shown(self.active_group)
             && f32::from(position.y) >= TITLE_BAR_HEIGHT
             && f32::from(position.y) < TITLE_BAR_HEIGHT + TAB_STRIP_HEIGHT
             && (!self.sidebar_visible || f32::from(position.x) > self.sidebar_width + 5.0)
@@ -4745,6 +4791,13 @@ impl Editor {
     /// Window-space origin of the editor element: right of the sidebar and
     /// its divider, below the tab strip. The layout is ours, so the origin
     /// is known exactly without storing paint bounds.
+    /// Whether a group's tab strip row is drawn: only groups with
+    /// tabs. With no tab open there is no strip and no tab-bar icons
+    /// (owner ruling). Render and every hit-test must agree on this.
+    fn strip_shown(&self, group_index: usize) -> bool {
+        !self.groups[group_index].tabs.is_empty()
+    }
+
     fn editor_origin(&self) -> (f32, f32) {
         // Column widths come from each group's last painted size (flex
         // weights distribute the rest), so origins accumulate them.
@@ -4759,10 +4812,10 @@ impl Editor {
                 .map(|group| group.viewport.0)
                 .sum::<f32>();
         let y = TITLE_BAR_HEIGHT
-            + if self.groups[self.active_group].tabs.is_empty() {
-                0.0
-            } else {
+            + if self.strip_shown(self.active_group) {
                 TAB_STRIP_HEIGHT
+            } else {
+                0.0
             };
         (x, y)
     }
@@ -4787,10 +4840,10 @@ impl Editor {
         let mut col_x = sidebar_w;
         for (index, group) in self.groups.iter().enumerate() {
             let origin_y = TITLE_BAR_HEIGHT
-                + if group.tabs.is_empty() {
-                    0.0
-                } else {
+                + if self.strip_shown(index) {
                     TAB_STRIP_HEIGHT
+                } else {
+                    0.0
                 };
             let line_count = group.document().map_or(1, |d| d.buffer.line_count());
             if x >= col_x
@@ -5258,6 +5311,126 @@ impl Editor {
             .child(row)
     }
 
+    /// The icon holder: [live server][terminal][split] in a fixed
+    /// segment at the workspace's right edge, level with the tab
+    /// bars. This holder never divides with split view and never
+    /// follows the active group (owner layout rule); the buttons
+    /// still act on the active group/tab.
+    fn tab_bar_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let dim = crate::theme::to_rgba(self.theme.ui.line_number);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        let text = crate::theme::to_rgba(self.theme.ui.text);
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let live_icon: &[u8] = if self.live_server.is_some() {
+            include_bytes!("../../../assets/icons/stop.svg")
+        } else {
+            include_bytes!("../../../assets/icons/play.svg")
+        };
+        let button = |id: &'static str,
+                      icon: &'static [u8],
+                      cx: &mut Context<Self>,
+                      on_click: fn(&mut Editor, &mut Context<Self>)| {
+            gpui::div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .w(gpui::px(28.0))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(hover_bg))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    on_click(this, cx);
+                }))
+                .child(
+                    gpui::svg()
+                        .data(icon)
+                        .size(gpui::px(14.0))
+                        .text_color(muted),
+                )
+        };
+        let mut actions = gpui::div()
+            .id("tab-bar-actions")
+            .flex()
+            .flex_none()
+            .h_full()
+            .items_center()
+            .child(button("tab-live", live_icon, cx, |this, cx| {
+                this.toggle_live_server(cx)
+            }))
+            .child(button(
+                "tab-terminal",
+                include_bytes!("../../../assets/icons/terminal.svg"),
+                cx,
+                |this, cx| this.open_terminal(cx),
+            ));
+        // Split Right: disabled (greyed, with tooltip) at 3 groups.
+        let split_enabled = self.groups.len() < 3;
+        let mut split = gpui::div()
+            .id("tab-split")
+            .flex()
+            .flex_none()
+            .w(gpui::px(28.0))
+            .h_full()
+            .items_center()
+            .justify_center();
+        if split_enabled {
+            split = split
+                .cursor_pointer()
+                .hover(|style| style.bg(hover_bg))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.split_right(cx);
+                }));
+        } else {
+            let tip_bg = crate::theme::to_rgba(self.theme.ui.panel);
+            let tip_fg = text;
+            split = split.tooltip(move |_window, cx| {
+                cx.new(|_| TextTooltip {
+                    text: "Maximum 3 columns".into(),
+                    bg: tip_bg,
+                    fg: tip_fg,
+                })
+                .into()
+            });
+        }
+        actions = actions.child(
+            split.child(
+                gpui::svg()
+                    .data(include_bytes!("../../../assets/icons/split.svg"))
+                    .size(gpui::px(14.0))
+                    .text_color(if split_enabled { muted } else { dim }),
+            ),
+        );
+        // Fixed holder beside the groups area: the icon segment sits
+        // level with the tab bars; below it the editor surface colour
+        // fills the column so it reads as part of the workspace.
+        gpui::div()
+            .id("tab-bar-holder")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(gpui::px(88.0))
+            .h_full()
+            .child(
+                gpui::div()
+                    .flex_none()
+                    .w_full()
+                    .h(gpui::px(TAB_STRIP_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(panel)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(actions),
+            )
+            .child(gpui::div().flex_1().w_full().bg(editor_bg))
+    }
+
     /// The sidebar: header (project name, collapse-all button) over the lazy
     /// file tree. Only the visible window of rows renders; the wheel over
     /// the sidebar scrolls by whole rows.
@@ -5295,6 +5468,7 @@ impl Editor {
                     .border_b_1()
                     .border_color(border)
                     .text_size(gpui::px(12.0))
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_color(text)
                     .child(gpui::SharedString::from(header_title))
                     .child({
@@ -6011,8 +6185,6 @@ impl Editor {
         let chrome = crate::theme::to_rgba(self.theme.ui.chrome);
         let border = crate::theme::to_rgba(self.theme.ui.border);
         let text = crate::theme::to_rgba(self.theme.ui.text);
-        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
-        let dim = crate::theme::to_rgba(self.theme.ui.line_number);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let error_color = crate::theme::to_rgba(self.theme.ui.error);
 
@@ -6084,10 +6256,6 @@ impl Editor {
             bar = bar.child(title);
         }
 
-        let max_scroll = self.tab_strip_max_scroll(self.active_group);
-        let scroll = self.groups[self.active_group].tab_scroll_x.min(max_scroll);
-        let tabs_left_color = if scroll > 0.0 { muted } else { dim };
-        let tabs_right_color = if scroll < max_scroll { muted } else { dim };
         let maximized = window.is_maximized();
 
         bar.child(
@@ -6097,87 +6265,6 @@ impl Editor {
                 .h_full()
                 .window_control_area(gpui::WindowControlArea::Drag),
         )
-        .child(
-            gpui::div()
-                .id("title-tabs-left")
-                .flex()
-                .flex_none()
-                .w(gpui::px(28.0))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(hover_bg))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    let group = this.active_group;
-                    this.scroll_tabs(group, -200.0, cx);
-                }))
-                .child(
-                    gpui::svg()
-                        .data(include_bytes!("../../../assets/icons/tab-left.svg"))
-                        .size(gpui::px(12.0))
-                        .text_color(tabs_left_color),
-                ),
-        )
-        .child(
-            gpui::div()
-                .id("title-tabs-right")
-                .flex()
-                .flex_none()
-                .w(gpui::px(28.0))
-                .h_full()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(hover_bg))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    let group = this.active_group;
-                    this.scroll_tabs(group, 200.0, cx);
-                }))
-                .child(
-                    gpui::svg()
-                        .data(include_bytes!("../../../assets/icons/tab-right.svg"))
-                        .size(gpui::px(12.0))
-                        .text_color(tabs_right_color),
-                ),
-        )
-        .child({
-            // Split Right: disabled (greyed, with tooltip) at 3 groups.
-            let split_enabled = self.groups.len() < 3;
-            let mut split = gpui::div()
-                .id("title-split")
-                .flex()
-                .flex_none()
-                .w(gpui::px(28.0))
-                .h_full()
-                .items_center()
-                .justify_center();
-            if split_enabled {
-                split = split
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hover_bg))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.split_right(cx);
-                    }));
-            } else {
-                let tip_bg = crate::theme::to_rgba(self.theme.ui.panel);
-                let tip_fg = text;
-                split = split.tooltip(move |_window, cx| {
-                    cx.new(|_| TextTooltip {
-                        text: "Maximum 3 columns".into(),
-                        bg: tip_bg,
-                        fg: tip_fg,
-                    })
-                    .into()
-                });
-            }
-            split.child(
-                gpui::svg()
-                    .data(include_bytes!("../../../assets/icons/split.svg"))
-                    .size(gpui::px(14.0))
-                    .text_color(if split_enabled { muted } else { dim }),
-            )
-        })
         .child(
             gpui::div()
                 .id("title-min")
@@ -6622,39 +6709,11 @@ impl Editor {
             .into_any_element()
     }
 
-    fn status_icon_button(
-        &self,
-        cx: &mut Context<Self>,
-        id: &'static str,
-        icon: &'static [u8],
-        on_click: impl Fn(&mut Editor, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
-        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
-        gpui::div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .w(gpui::px(26.0))
-            .h_full()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(hover_bg))
-            .on_click(cx.listener(move |this, _event, window, cx| on_click(this, window, cx)))
-            .child(
-                gpui::svg()
-                    .data(icon)
-                    .size(gpui::px(14.0))
-                    .text_color(muted),
-            )
-    }
-
     /// The status bar (chrome surface): sidebar toggle, line/column,
-    /// transient message area, then line ending / indentation / language
-    /// and the play/terminal icons on the right. Document segments hide
-    /// when no tab is ready. Play and terminal arrive with M4; until then
-    /// their buttons say so in the message area.
+    /// transient message area, the Live indicator while the server
+    /// runs, then line ending / indentation / language on the right.
+    /// Document segments hide when no tab is ready. The live-server
+    /// and terminal buttons live in the title bar (DECISIONS 0017).
     fn status_bar_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = crate::theme::to_rgba(self.theme.ui.chrome);
         let border = crate::theme::to_rgba(self.theme.ui.border);
@@ -6821,24 +6880,7 @@ impl Editor {
                 );
         }
 
-        let play_icon: &[u8] = if self.live_server.is_some() {
-            include_bytes!("../../../assets/icons/stop.svg")
-        } else {
-            include_bytes!("../../../assets/icons/play.svg")
-        };
-        bar.child(
-            self.status_icon_button(cx, "status-play", play_icon, |this, _window, cx| {
-                this.toggle_live_server(cx);
-            }),
-        )
-        .child(self.status_icon_button(
-            cx,
-            "status-terminal",
-            include_bytes!("../../../assets/icons/terminal.svg"),
-            |this, _window, cx| {
-                this.open_terminal(cx);
-            },
-        ))
+        bar
     }
 
     fn context_menu_item(
@@ -7391,7 +7433,7 @@ impl Render for Editor {
                 .flex_col()
                 .h_full()
                 .min_h(gpui::px(0.0));
-            if !self.groups[group_index].tabs.is_empty() {
+            if self.strip_shown(group_index) {
                 column = column.child(self.tab_strip(group_index, cx));
             }
             let body = gpui::div().flex_1().size_full().min_h(gpui::px(0.0));
@@ -7417,6 +7459,12 @@ impl Render for Editor {
                 }
             };
             workspace = workspace.child(column);
+        }
+        // The fixed icon holder beside the groups area (shown when
+        // any tab is open). Split view divides only the groups area;
+        // this holder stays put and never follows the active group.
+        if self.groups.iter().any(|group| !group.tabs.is_empty()) {
+            workspace = workspace.child(self.tab_bar_actions(cx));
         }
 
         gpui::div()

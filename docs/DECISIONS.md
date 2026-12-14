@@ -476,3 +476,62 @@ shape the slice against that pixel budget, and anchor the caret at
 the right edge when typing at the end (standard single-line input
 behaviour: a long slice always fills the field, no jumps). Until
 then the current behaviour stands — cosmetic only.
+
+## 0017 — Tab-bar action icons; tab arrows removed
+
+**Date:** 2026-12-14
+**Status:** Accepted (owner layout request, UI polishing round 1;
+placement corrected same day from a VS Code screenshot: the icons
+belong on the tab bar, not the title bar)
+
+- **[live server][terminal][split]** now sit at the very right end
+  of the tab bar (VS Code style) — one set only, rendered on the
+  active group's tab strip, never per group; they act on the active
+  group/tab like every other command. The live-server and terminal
+  icons moved here from the status bar (the status bar keeps its
+  `Live: <port>` indicator while the server runs; clicking it still
+  stops the server). Amended same day at the owner's direction: a
+  group with no tabs draws no tab bar at all, so with nothing open
+  neither the strip nor the icons show (`strip_shown` = has tabs;
+  render and hit-testing share the rule). Also amended: splitting
+  when the source group's only tab is untitled opens a fresh
+  untitled tab in the new group instead of leaving it empty.
+  Amended again: the icons must not follow the active group. The
+  workspace is two side-by-side holders — the groups area (tab
+  bars + editors, which divides on split) and a fixed 88 px icon
+  holder at the right edge whose top segment aligns with the tab
+  bars (editor-surface filler below it). Split divides only the
+  groups area; the holder stays put.
+- The tab-strip **arrow buttons are removed**, with their code and
+  icon assets (`tab-left.svg`, `tab-right.svg` deleted). The owner
+  scrolls tab strips with the mouse wheel, which still works
+  (`scroll_tabs` remains for the wheel handler).
+- The sidebar header (**EXPLORER** / opened folder name) is now bold.
+- AGENTS.md section 8 and the README updated to match. No behaviour
+  changes beyond placement: same commands, same shortcuts.
+
+## 0018 — Split duplicates the active tab
+
+**Date:** 2026-12-14
+**Status:** Accepted (owner ruling; supersedes the move/fresh-untitled
+split rules in 0017)
+
+Split Right now opens a **copy of the active tab** in the new group —
+file or untitled — and the source tab stays put (VS Code behaviour
+the owner expects: Ctrl+N → Untitled-1 → split → the new group shows
+the untitled tab; same for an open index.html). With no active tab
+the new group starts empty. This replaces all earlier split rules
+(move active tab when 2+ tabs, fresh untitled for a lone untitled,
+empty otherwise).
+
+Consequences, accepted knowingly:
+
+- The same file can now be open in two tabs (one per group).
+  Opening the file again activates the first instance. Session
+  restore no longer de-duplicates paths across groups.
+- Copies are **independent buffers** with fresh undo history (the
+  modified state carries over). Editing or saving one copy does
+  not update the other — unlike VS Code, which shares one model.
+  Sharing a Document between tabs is a larger refactor and stays
+  parked unless divergence bites in practice.
+- AGENTS.md section 8 updated.

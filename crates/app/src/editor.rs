@@ -1350,6 +1350,11 @@ impl Editor {
                 self.active_group = group_index.min(self.groups.len() - 1);
             }
         }
+        if self.groups.len() == 1 {
+            // A lone column fills the workspace; drop any split-era
+            // weight so it cannot linger as a partial-width column.
+            self.groups[0].width_weight = 1.0;
+        }
         self.viewport = self.groups[self.active_group].viewport;
         self.title_cache = None;
         self.scroll_caret_into_view();
@@ -4003,8 +4008,22 @@ impl Editor {
             self.close_all_pending = true;
             self.continue_close_all(window, cx);
         } else {
+            self.collapse_after_close_all();
             self.save_session_now();
             cx.notify();
+        }
+    }
+
+    /// After Close All Files every group is empty; keep exactly one
+    /// full-width editor instead of a row of empty columns keeping
+    /// their old split shares.
+    fn collapse_after_close_all(&mut self) {
+        if self.groups.iter().all(|group| group.tabs.is_empty()) {
+            self.groups.truncate(1);
+            self.groups[0].width_weight = 1.0;
+            self.groups[0].active = 0;
+            self.active_group = 0;
+            self.viewport = self.groups[0].viewport;
         }
     }
 
@@ -4030,6 +4049,7 @@ impl Editor {
             }
             None => {
                 self.close_all_pending = false;
+                self.collapse_after_close_all();
                 self.save_session_now();
                 cx.notify();
             }
@@ -7228,7 +7248,13 @@ impl Render for Editor {
                 workspace = workspace.child(self.group_divider_view(group_index - 1, cx));
             }
             let mut column = gpui::div()
-                .flex_grow(self.groups[group_index].width_weight)
+                // A lone column always takes the full workspace width,
+                // whatever split weight it was saved with.
+                .flex_grow(if self.groups.len() == 1 {
+                    1.0
+                } else {
+                    self.groups[group_index].width_weight
+                })
                 .flex_shrink(1.0)
                 .flex_basis(gpui::relative(0.0))
                 .min_w(gpui::px(0.0))

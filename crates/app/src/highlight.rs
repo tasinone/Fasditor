@@ -598,18 +598,60 @@ fn parse_json(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
 
 #[cfg(feature = "lang-markdown")]
 fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    // Block grammar only (same as Athas): headings, code fences and
-    // links colour at block level. Inline emphasis/code spans inside
-    // paragraphs need the inline grammar's injection pass and stay
-    // plain for now.
+    // Two grammars: the block grammar sees headings, fences and
+    // paragraphs; the text inside a paragraph is held in `inline`
+    // nodes and belongs to a second grammar. Following the grammar's
+    // own injection query, each `inline` node is reparsed with the
+    // inline grammar and its spans offset back into the document.
+    // Block spans stay first after the sort, so block-level colour
+    // (e.g. a whole heading) wins where the two overlap.
     let language = tree_sitter::Language::new(tree_sitter_md::LANGUAGE);
-    parse_with_query(
+    let (tree, mut spans) = parse_with_query(
         &language,
         "Markdown",
         &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
         text,
         old_tree,
-    )
+    );
+    if let Some(tree) = &tree {
+        let inline_language = tree_sitter::Language::new(tree_sitter_md::INLINE_LANGUAGE);
+        let mut inline_nodes = Vec::new();
+        collect_inline_nodes(tree.root_node(), &mut inline_nodes);
+        for (start, end) in inline_nodes {
+            let Some(slice) = text.get(start..end) else {
+                continue;
+            };
+            let (_, mut inline_spans) = parse_with_query(
+                &inline_language,
+                "MarkdownInline",
+                &[tree_sitter_md::HIGHLIGHT_QUERY_INLINE],
+                slice,
+                None,
+            );
+            for span in &mut inline_spans {
+                span.start += start;
+                span.end += start;
+            }
+            spans.extend(inline_spans);
+        }
+        spans.sort_by_key(|span| span.start);
+    }
+    (tree, spans)
+}
+
+/// Byte ranges of every `inline` node in the block tree (the injection
+/// points), without descending into them.
+#[cfg(feature = "lang-markdown")]
+fn collect_inline_nodes(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize)>) {
+    if node.kind() == "inline" {
+        out.push((node.start_byte(), node.end_byte()));
+        return;
+    }
+    for i in 0..node.child_count() {
+        if let Some(child) = node.child(i) {
+            collect_inline_nodes(child, out);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "lang-html"))]
@@ -1131,5 +1173,15 @@ mod added_language_tests {
                     && text[span.start..span.end].contains("code")),
             "fenced code span: {spans:?}"
         );
+    }
+
+    #[cfg(feature = "lang-markdown")]
+    #[test]
+    fn markdown_inline_spans_cover_emphasis_code_and_strong() {
+        let text = "A *little* `code` and **bold** text.";
+        let (_, spans) = parse_markdown(text, None);
+        span_of(text, &spans, "*little*", SyntaxKey::Emphasis);
+        span_of(text, &spans, "`code`", SyntaxKey::String);
+        span_of(text, &spans, "**bold**", SyntaxKey::Strong);
     }
 }

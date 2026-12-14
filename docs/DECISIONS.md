@@ -394,3 +394,28 @@ compatible with the pinned tree-sitter 0.23 runtime exists yet.
   until the editor is actually used on Linux. `assets/icon.ico` is a
   multi-size file (16/24/32/48/64/256), which covers Windows; Linux will
   need PNGs generated from `app-logo.png` at packaging time.
+
+## 0015 — Markdown inline pass; find recompute debounced
+
+**Date:** 2026-12-14
+**Status:** Accepted
+
+- **Markdown inline highlighting** now runs (supersedes the block-only
+  note in 0013): each `inline` node of the block tree is reparsed with
+  `tree_sitter_md::INLINE_LANGUAGE` and highlighted with
+  `HIGHLIGHT_QUERY_INLINE`, spans offset back to document bytes —
+  exactly the crate's injection query. Block spans keep priority where
+  they overlap (a whole heading keeps its colour). Emphasis → italic
+  Emphasis colour, strong → Strong, code spans → String, delimiters →
+  Punctuation, URIs/labels → Link. Cost: one small fresh parse per
+  inline node on the background parse thread; no new dependency.
+- **Find-match recompute is debounced (120 ms)** while typing in the
+  prompt bar. Recomputing cloned and scanned the whole buffer on every
+  keystroke during render, which made held-key typing stick on large
+  files. Query edits bump a generation counter; a single finite timer
+  (the DECISIONS 0005 pattern) recomputes only when its generation is
+  still current. Document edits under an unchanged query, Enter/F3
+  navigation and replace still recompute immediately.
+- **Prompt fields have real clipboard keys:** Ctrl+C/X/V act on the
+  field's own selection (paste strips line breaks); Ctrl+Z/Y stay
+  swallowed (fields keep no undo history).

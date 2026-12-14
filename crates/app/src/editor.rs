@@ -567,6 +567,9 @@ struct PromptState {
     /// (tab id, buffer revision, query, match_case, regex, whole_word) the
     /// current matches were computed from; a mismatch triggers a recompute.
     snapshot: Option<(u64, u64, String, bool, bool, bool)>,
+    /// Bumped on every query edit; the debounce timer only recomputes
+    /// matches when its captured generation is still current.
+    refresh_gen: u64,
 }
 
 impl PromptState {
@@ -1908,6 +1911,7 @@ impl Editor {
                 current_match: None,
                 search_error: None,
                 snapshot: None,
+                refresh_gen: 0,
             },
             window,
             cx,
@@ -1999,6 +2003,7 @@ impl Editor {
             current_match: None,
             search_error: None,
             snapshot: None,
+            refresh_gen: 0,
         };
         // The find field opens with the last query only — never seeded
         // from the selection (owner ruling, 2026-12-14: a multi-line
@@ -2223,6 +2228,54 @@ impl Editor {
         cx.notify();
     }
 
+    /// Debounced match recompute after typing in the find field. A full
+    /// scan clones the whole buffer, so doing it on every keystroke (held
+    /// keys repeat ~30/s) made typing feel stuck on large files; one
+    /// short finite timer (DECISIONS 0005 pattern) coalesces a burst —
+    /// only the timer holding the latest generation recomputes.
+    fn schedule_find_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        if prompt.kind == PromptKind::Input {
+            return;
+        }
+        prompt.refresh_gen += 1;
+        let generation = prompt.refresh_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            this.update(cx, |view, cx| {
+                if view.prompt.as_ref().map(|p| p.refresh_gen) == Some(generation) {
+                    view.refresh_matches();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Render-time recompute: only when the document moved under an
+    /// unchanged query. Query edits wait for the debounce timer above.
+    fn refresh_matches_for_render(&mut self) {
+        let query_changed = match &self.prompt {
+            Some(prompt) if prompt.kind != PromptKind::Input => {
+                prompt.snapshot.as_ref().is_some_and(|s| {
+                    s.2 != prompt.find.text
+                        || s.3 != prompt.match_case
+                        || s.4 != prompt.regex
+                        || s.5 != prompt.whole_word
+                })
+            }
+            _ => false,
+        };
+        if !query_changed {
+            self.refresh_matches();
+        }
+    }
+
     /// Recompute find matches when tab/revision/query/toggles moved on.
     /// A failed search (unsupported regex) keeps the previous matches.
     fn refresh_matches(&mut self) {
@@ -2399,6 +2452,17 @@ impl Editor {
         }
     }
 
+    /// The active field's selected text, or `None` for an empty selection.
+    fn active_field_selection_text(&self) -> Option<String> {
+        let prompt = self.prompt.as_ref()?;
+        let field = prompt.field();
+        let range = field.sel_range();
+        if range.start == range.end {
+            return None;
+        }
+        Some(field.chars()[range].iter().collect())
+    }
+
     fn with_active_field(&mut self, edit: impl FnOnce(&mut FieldState)) {
         if let Some(prompt) = &mut self.prompt {
             edit(prompt.field_mut());
@@ -2440,6 +2504,7 @@ impl Editor {
                     1 => prompt.regex = !prompt.regex,
                     _ => prompt.whole_word = !prompt.whole_word,
                 }
+                self.schedule_find_refresh(cx);
                 cx.notify();
                 return true;
             }
@@ -2462,6 +2527,7 @@ impl Editor {
             if kind == PromptKind::Input {
                 self.refresh_input_error();
             }
+            self.schedule_find_refresh(cx);
             cx.notify();
             return true;
         }
@@ -2496,6 +2562,7 @@ impl Editor {
             }
             ("backspace", false) => {
                 self.with_active_field(|f| f.backspace());
+                self.schedule_find_refresh(cx);
                 cx.notify();
                 true
             }
@@ -2504,11 +2571,13 @@ impl Editor {
                     f.anchor = word_left_index(&f.chars(), f.caret);
                     f.backspace();
                 });
+                self.schedule_find_refresh(cx);
                 cx.notify();
                 true
             }
             ("delete", false) => {
                 self.with_active_field(|f| f.delete_forward());
+                self.schedule_find_refresh(cx);
                 cx.notify();
                 true
             }
@@ -2517,6 +2586,7 @@ impl Editor {
                     f.anchor = word_right_index(&f.chars(), f.caret);
                     f.delete_forward();
                 });
+                self.schedule_find_refresh(cx);
                 cx.notify();
                 true
             }
@@ -2548,9 +2618,40 @@ impl Editor {
                 cx.notify();
                 true
             }
+            // Clipboard acts on the prompt field itself (never the
+            // document behind it). An empty selection copies nothing,
+            // matching the document behaviour.
+            ("c", true) => {
+                if let Some(text) = self.active_field_selection_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                true
+            }
+            ("x", true) => {
+                if let Some(text) = self.active_field_selection_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.with_active_field(|f| f.replace_selection(""));
+                    self.schedule_find_refresh(cx);
+                    cx.notify();
+                }
+                true
+            }
+            ("v", true) => {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    // Fields are single-line; pasted line breaks go away.
+                    let single_line: String =
+                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    self.with_active_field(|f| f.replace_selection(&single_line));
+                    self.schedule_find_refresh(cx);
+                    cx.notify();
+                }
+                true
+            }
             // Field undo history is not kept; swallow instead of falling
-            // through to document clipboard/undo shortcuts.
-            ("z", true) | ("y", true) | ("c", true) | ("x", true) | ("v", true) => true,
+            // through to document undo shortcuts.
+            ("z", true) | ("y", true) => true,
             _ => false,
         }
     }
@@ -2579,6 +2680,7 @@ impl Editor {
         ) {
             self.refresh_input_error();
         }
+        self.schedule_find_refresh(cx);
         cx.notify();
     }
 
@@ -7077,7 +7179,7 @@ impl Render for Editor {
             self.maybe_reparse_group(group_index, cx);
         }
         self.refresh_folds();
-        self.refresh_matches();
+        self.refresh_matches_for_render();
         if self.refocus_editor {
             self.refocus_editor = false;
             window.focus(&self.focus_handle, cx);

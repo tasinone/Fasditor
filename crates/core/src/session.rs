@@ -24,6 +24,9 @@ pub struct SessionGroup {
     pub tabs: Vec<SessionTab>,
     /// Index into `tabs` (persisted tabs only).
     pub active: usize,
+    /// Relative column width (the app's split-divider proportion);
+    /// missing or invalid values restore as equal widths.
+    pub weight: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +71,7 @@ impl Session {
             })),
             "groups": self.groups.iter().map(|group| serde_json::json!({
                 "active": group.active,
+                "weight": group.weight,
                 "tabs": group.tabs.iter().map(tab).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
@@ -132,6 +136,12 @@ impl Session {
                                 .get("active")
                                 .and_then(serde_json::Value::as_u64)
                                 .unwrap_or(0) as usize,
+                            weight: group
+                                .get("weight")
+                                .and_then(serde_json::Value::as_f64)
+                                .map(|n| n as f32)
+                                .filter(|w| w.is_finite() && *w > 0.0)
+                                .unwrap_or(1.0),
                         })
                     })
                     .collect()
@@ -195,6 +205,7 @@ mod tests {
                         },
                     ],
                     active: 1,
+                    weight: 2.5,
                 },
                 SessionGroup {
                     tabs: vec![SessionTab {
@@ -203,6 +214,7 @@ mod tests {
                         caret: 0,
                     }],
                     active: 0,
+                    weight: 1.0,
                 },
             ],
             active_group: 1,
@@ -235,6 +247,20 @@ mod tests {
         let parsed = Session::from_json(r#"{"projectRoot": "", "expanded": ["", "/x"]}"#).unwrap();
         assert_eq!(parsed.project_root, None);
         assert_eq!(parsed.expanded, vec![PathBuf::from("/x")]);
+    }
+
+    #[test]
+    fn invalid_weights_restore_as_equal() {
+        let text = r#"{"groups": [
+            {"active": 0, "weight": 2.0, "tabs": []},
+            {"active": 0, "weight": 0, "tabs": []},
+            {"active": 0, "weight": -3, "tabs": []},
+            {"active": 0, "weight": "wide", "tabs": []},
+            {"active": 0, "tabs": []}
+        ]}"#;
+        let parsed = Session::from_json(text).unwrap();
+        let weights: Vec<f32> = parsed.groups.iter().map(|g| g.weight).collect();
+        assert_eq!(weights, vec![2.0, 1.0, 1.0, 1.0, 1.0]);
     }
 
     #[test]

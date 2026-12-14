@@ -32,9 +32,13 @@ impl Language {
         } else if extension.eq_ignore_ascii_case("js")
             || extension.eq_ignore_ascii_case("mjs")
             || extension.eq_ignore_ascii_case("cjs")
+            || extension.eq_ignore_ascii_case("jsx")
         {
             Language::JavaScript
-        } else if extension.eq_ignore_ascii_case("ts") {
+        } else if extension.eq_ignore_ascii_case("ts")
+            || extension.eq_ignore_ascii_case("mts")
+            || extension.eq_ignore_ascii_case("cts")
+        {
             Language::TypeScript
         } else if extension.eq_ignore_ascii_case("tsx") {
             Language::Tsx
@@ -102,7 +106,7 @@ mod tests {
 
     #[test]
     fn detects_javascript_extensions() {
-        for ext in ["js", "mjs", "cjs", "JS", ".js"] {
+        for ext in ["js", "mjs", "cjs", "jsx", "JS", ".js"] {
             assert_eq!(Language::from_extension(ext), Language::JavaScript, "{ext}");
         }
     }
@@ -110,7 +114,7 @@ mod tests {
     #[test]
     fn detects_added_languages() {
         for (exts, want) in [
-            (vec!["ts", "TS", ".ts"], Language::TypeScript),
+            (vec!["ts", "mts", "cts", "TS", ".ts"], Language::TypeScript),
             (vec!["tsx"], Language::Tsx),
             (vec!["py", "pyi", "pyw"], Language::Python),
             (vec!["xml", "xsl", "xsd", "svg"], Language::Xml),

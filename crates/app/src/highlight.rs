@@ -996,6 +996,19 @@ mod js_tests {
     }
 
     #[test]
+    fn jsx_tags_are_coloured() {
+        // ".jsx" files route here: the JS grammar parses JSX elements and
+        // the bundled query captures the tag names.
+        let text = "const el = <div className=\"x\">hi</div>;";
+        let (_, spans) = parse_javascript(text, None);
+        let tag = spans
+            .iter()
+            .find(|span| &text[span.start..span.end] == "div")
+            .unwrap_or_else(|| panic!("no span for jsx tag: {spans:?}"));
+        assert_ne!(tag.key, SyntaxKey::Invalid);
+    }
+
+    #[test]
     fn js_reparse_reuses_previous_tree() {
         let (tree, _) = parse_javascript("const a = 1;", None);
         assert!(tree.is_some());

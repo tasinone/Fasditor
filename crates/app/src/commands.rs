@@ -98,6 +98,8 @@ pub enum CommandId {
     FocusGroup1,
     FocusGroup2,
     FocusGroup3,
+    Fold,
+    Unfold,
 }
 
 /// A keyboard shortcut: exact key name plus modifier state, matched
@@ -384,6 +386,10 @@ pub static COMMANDS: &[CommandDef] = &[
     key_only(FocusGroup1, "Focus Group 1", ctrl("1"), "Ctrl+1"),
     key_only(FocusGroup2, "Focus Group 2", ctrl("2"), "Ctrl+2"),
     key_only(FocusGroup3, "Focus Group 3", ctrl("3"), "Ctrl+3"),
+    // GPUI on Windows reports the shifted key name ("{" / "}") with the
+    // shift modifier cleared, so these match as plain Ctrl+{ / Ctrl+}.
+    key_only(Fold, "Fold", ctrl("{"), "Ctrl+Shift+["),
+    key_only(Unfold, "Unfold", ctrl("}"), "Ctrl+Shift+]"),
     // Appearance submenu rows are rendered by the View menu itself;
     // they still dispatch through the registry like everything else.
     cmd(

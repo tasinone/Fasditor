@@ -114,7 +114,7 @@ Release build (`target/release/fasditor.exe`, 8,098,304 bytes), typing synthetic
 |---|---|---|
 | Private memory before typing | 24.0 MB | 34.8 MB |
 | Private memory after 1,000 typed chars | 23.9 MB | 35.4 MB |
-| Private memory after undoing all 1,000 | — | 35.4 MB |
+| Private memory after undoing all 1,000 | â€” | 35.4 MB |
 | Idle CPU, focused (60 s) | 1.02 % | 1.20 % |
 | Wall time to deliver 1,000 keystrokes | 12,090 ms (~83 chars/s, input-limited) | 2,698 ms (~370 chars/s) |
 
@@ -132,3 +132,20 @@ Notes:
 - Held-down keys felt smooth in the 10 MB file; no lag was observed while paging or
   typing. Typing cost is per visible line, not per file size: 1,000 edits on a
   153,578-line file took the same path as on a 3,000-line one.
+
+## 2026-12-14: v0.2.0 (all milestones, 9 grammars)
+
+Release build with the full feature set (HTML, CSS, JavaScript, TypeScript/TSX,
+Python, XML, PHP, JSON, Markdown) plus split view, live server, user themes and
+session restore.
+
+| Metric | Value |
+|---|---|
+| `target/release/fasditor.exe` size | 17,485,824 bytes (16.7 MiB) |
+
+Startup time, idle CPU and idle memory at 0.2.0 are **not yet re-measured**;
+the M0 baselines above remain the reference until a fresh measurement run.
+The size growth from 7.7 MiB (M0) is the GPUI app plus eight further grammars
+(DECISIONS 0013). A 10 MB file opens and scrolls without the owner hitting any
+file-size issue, so the 5 MB ask-before-open stays unbuilt (core size logic
+kept; 20/30/50 MB checks planned at project end).

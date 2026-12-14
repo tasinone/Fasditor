@@ -339,6 +339,15 @@ fn count_visible(nodes: &[TreeNode]) -> usize {
         .sum()
 }
 
+/// How many characters fit in a prompt field, estimated from the window
+/// width minus the fixed chrome around it (labels, buttons, counts).
+/// Only drives which slice of long input is shown; the field itself
+/// clips at its real bounds regardless.
+fn prompt_viewport_chars(window: &Window, reserved_px: f32) -> usize {
+    let vw = f32::from(window.viewport_size().width);
+    ((vw - reserved_px) / 6.5).max(8.0) as usize
+}
+
 /// One prompt-bar text field: contents plus caret/selection as char indices
 /// (`anchor` is the fixed end while extending, `caret` the moving end).
 #[derive(Clone, Default)]
@@ -346,6 +355,8 @@ struct FieldState {
     text: String,
     caret: usize,
     anchor: usize,
+    /// First visible char (the field shows a slice around the caret).
+    view_start: usize,
 }
 
 impl FieldState {
@@ -355,11 +366,26 @@ impl FieldState {
             text,
             caret,
             anchor: caret,
+            view_start: 0,
         }
     }
 
     fn sel_range(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    /// Scroll the visible slice so the caret stays comfortably inside it.
+    fn ensure_visible(&mut self, avail_chars: usize) {
+        let avail = avail_chars.max(1);
+        let anchor_at = self.view_start + avail * 3 / 4;
+        if self.caret < self.view_start {
+            self.view_start = self.caret;
+        } else if self.caret > anchor_at {
+            self.view_start = self.caret + 1 - avail * 3 / 4;
+        }
+        if self.view_start > self.caret {
+            self.view_start = self.caret;
+        }
     }
 
     fn chars(&self) -> Vec<char> {
@@ -858,6 +884,9 @@ pub struct Editor {
     drag_anchor: Option<usize>,
     /// The open prompt bar, when any.
     prompt: Option<PromptState>,
+    /// Whether keyboard/IME input currently goes to the prompt bar
+    /// (false after clicking into the editor while it stays open).
+    prompt_active_input: bool,
     /// Focus handle for the prompt bar's input area.
     prompt_handle: FocusHandle,
     /// Last find/replace query + toggles, remembered while the app runs.
@@ -1026,6 +1055,7 @@ impl Editor {
             divider_dragging: false,
             drag_anchor: None,
             prompt: None,
+            prompt_active_input: false,
             prompt_handle: cx.focus_handle(),
             find_memory: FindMemory::default(),
             pending_close: None,
@@ -1093,6 +1123,7 @@ impl Editor {
                 continue;
             }
             group.active = session_group.active.min(group.tabs.len() - 1);
+            group.width_weight = session_group.weight;
             groups.push(group);
         }
         if !groups.is_empty() {
@@ -1135,6 +1166,7 @@ impl Editor {
                 fasditor_core::SessionGroup {
                     tabs,
                     active: saved_active,
+                    weight: group.width_weight,
                 }
             })
             .collect();
@@ -1822,9 +1854,34 @@ impl Editor {
     fn show_prompt(&mut self, state: PromptState, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.prompt = Some(state);
+        self.prompt_active_input = true;
         self.drag_anchor = None;
+        self.ensure_prompt_visible(window);
         window.focus(&self.prompt_handle, cx);
         cx.notify();
+    }
+
+    fn prompt_is_active(&self) -> bool {
+        self.prompt.is_some() && self.prompt_active_input
+    }
+
+    /// Keep every prompt field's caret inside its visible slice.
+    fn ensure_prompt_visible(&mut self, window: &Window) {
+        if let Some(prompt) = &mut self.prompt {
+            match prompt.kind {
+                PromptKind::Input => prompt
+                    .input
+                    .ensure_visible(prompt_viewport_chars(window, 340.0)),
+                PromptKind::Find | PromptKind::Replace => {
+                    prompt
+                        .find
+                        .ensure_visible(prompt_viewport_chars(window, 460.0));
+                    prompt
+                        .replace
+                        .ensure_visible(prompt_viewport_chars(window, 400.0));
+                }
+            }
+        }
     }
 
     fn open_input(
@@ -1901,6 +1958,7 @@ impl Editor {
                 text: name,
                 caret: stem_chars,
                 anchor: 0,
+                view_start: 0,
             },
             window,
             cx,
@@ -1922,7 +1980,7 @@ impl Editor {
 
     fn open_find(&mut self, replace_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
         let memory = self.find_memory.clone();
-        let mut state = PromptState {
+        let state = PromptState {
             kind: if replace_mode {
                 PromptKind::Replace
             } else {
@@ -1942,13 +2000,9 @@ impl Editor {
             search_error: None,
             snapshot: None,
         };
-        // Ctrl+F seeds the field with the current selection.
-        if let Some(document) = self.document()
-            && !document.selection.is_empty()
-        {
-            state.find = FieldState::new(document.buffer.slice(document.selection.range()));
-            state.find.anchor = 0;
-        }
+        // The find field opens with the last query only — never seeded
+        // from the selection (owner ruling, 2026-12-14: a multi-line
+        // selection flooded the field).
         self.show_prompt(state, window, cx);
     }
 
@@ -1965,6 +2019,7 @@ impl Editor {
             };
         }
         self.drag_anchor = None;
+        self.prompt_active_input = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -3470,6 +3525,8 @@ impl Editor {
             FocusGroup1 => self.focus_group_number(0, cx),
             FocusGroup2 => self.focus_group_number(1, cx),
             FocusGroup3 => self.focus_group_number(2, cx),
+            Fold => self.fold_at_caret(cx),
+            Unfold => self.unfold_at_caret(cx),
         }
     }
 
@@ -3640,6 +3697,50 @@ impl Editor {
             }
         }
         cx.notify();
+    }
+
+    /// Fold the innermost unfolded block containing the caret (VS Code's
+    /// Ctrl+Shift+[). Lines inside an already-folded block are hidden, so
+    /// the caret can only sit in an unfolded block or on a fold's start.
+    fn fold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let start = self.document().and_then(|document| {
+            let line = document.buffer.line_of(document.selection.head());
+            document
+                .folds
+                .iter()
+                .filter(|fold| {
+                    fold.start_line <= line
+                        && line <= fold.end_line
+                        && !document.folded.contains(&fold.start_line)
+                })
+                .min_by_key(|fold| fold.end_line - fold.start_line)
+                .map(|fold| fold.start_line)
+        });
+        if let Some(start) = start {
+            self.toggle_fold_at(start, cx);
+        }
+    }
+
+    /// Unfold the innermost folded block containing the caret
+    /// (Ctrl+Shift+]). When the caret is on the start line of nested
+    /// folded blocks, the outermost one opens first.
+    fn unfold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let start = self.document().and_then(|document| {
+            let line = document.buffer.line_of(document.selection.head());
+            document
+                .folds
+                .iter()
+                .filter(|fold| {
+                    fold.start_line <= line
+                        && line <= fold.end_line
+                        && document.folded.contains(&fold.start_line)
+                })
+                .max_by_key(|fold| fold.end_line - fold.start_line)
+                .map(|fold| fold.start_line)
+        });
+        if let Some(start) = start {
+            self.toggle_fold_at(start, cx);
+        }
     }
 
     /// After a logical-line vertical move, walk the head out of any folded
@@ -4181,10 +4282,17 @@ impl Editor {
                 return true;
             }
         }
-        // While the prompt is open it owns the keyboard, even when focus is
-        // on the editor root rather than the prompt bar itself. Unhandled
-        // keys (IME character input) fall through to the platform path.
-        if self.prompt.is_some() && self.prompt_key_down(event, window, cx) {
+        // While the prompt owns input it also owns the keyboard, even
+        // when focus is on the editor root rather than the prompt bar
+        // itself. After clicking into the editor the prompt stays open
+        // but only Esc reaches it (closing it); other keys edit the
+        // document. Unhandled keys (IME input) fall through.
+        if self.prompt.is_some() && !self.prompt_active_input && key == "escape" {
+            self.close_prompt(window, cx);
+            return true;
+        }
+        if self.prompt_is_active() && self.prompt_key_down(event, window, cx) {
+            self.ensure_prompt_visible(window);
             return true;
         }
         // Bound commands come next, resolved from the one registry. They
@@ -4550,7 +4658,12 @@ impl Editor {
     /// (double-click), or select the line (triple-click). Presses on the
     /// sidebar/tab strip never reach here (region guard) and keep their own
     /// handlers.
-    fn mouse_down(&mut self, event: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
+    fn mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.button != gpui::MouseButton::Left {
             return;
         }
@@ -4561,8 +4674,11 @@ impl Editor {
             self.appearance_open = false;
             cx.notify();
         }
-        if self.prompt.is_some() {
-            return;
+        // Clicking in the editor while the prompt is open hands focus to
+        // the editor (the prompt stays open; Esc or Ctrl+F returns to
+        // it). The prompt's own controls stop propagation before here.
+        if self.prompt_active_input {
+            self.prompt_active_input = false;
         }
         // Pressing another column focuses its group before anything else.
         self.focus_group_at(f32::from(event.position.x), f32::from(event.position.y));
@@ -4573,6 +4689,7 @@ impl Editor {
         if rel_x < 0.0 || rel_y < 0.0 || rel_x > self.viewport.0 || rel_y > self.viewport.1 {
             return;
         }
+        window.focus(&self.focus_handle, cx);
         // A press on a fold chevron in the gutter toggles the fold instead
         // of placing the caret.
         let fold_line = self.document().and_then(|document| {
@@ -5218,7 +5335,15 @@ impl Editor {
 
     /// One prompt-bar text field: selection painted with the theme's selected
     /// colour, an empty selection gets a thin line caret on the active field.
-    fn field_view(&self, field: &FieldState, is_active: bool) -> gpui::Div {
+    fn field_view(
+        &self,
+        cx: &mut Context<Self>,
+        field: &FieldState,
+        is_active: bool,
+        avail_chars: usize,
+        which: u8,
+        label_text: &str,
+    ) -> gpui::Div {
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
         let border = crate::theme::to_rgba(self.theme.ui.border);
         let accent = crate::theme::to_rgba(self.theme.ui.accent);
@@ -5238,41 +5363,112 @@ impl Editor {
             div
         };
 
+        // Only the slice around the caret is rendered; the row itself
+        // clips at its flex bounds, so long input can no longer widen
+        // the prompt bar or paint over the buttons beside it.
         let chars = field.chars();
+        let start = field.view_start.min(chars.len());
+        let end = (start + avail_chars).min(chars.len());
+        let slice: Vec<char> = chars[start..end].to_vec();
+        let slice_text: String = slice.iter().collect();
+        let caret_rel = field.caret.saturating_sub(start).min(slice.len());
         let sel = field.sel_range();
+        let sel_start = sel.start.saturating_sub(start).min(slice.len());
+        let sel_end = sel.end.saturating_sub(start).min(slice.len());
+        let sel_rel = sel_start..sel_end;
+        let text_of = |range: Range<usize>| -> String { slice[range].iter().collect() };
+
+        let click_slice = slice_text.clone();
+        let click_label = label_text.to_string();
+        let view_start = start;
         let mut row = gpui::div()
             .flex()
             .items_center()
             .flex_1()
+            .min_w(gpui::px(0.0))
+            .overflow_hidden()
             .h(gpui::px(26.0))
             .px_2()
             .bg(editor_bg)
             .border_1()
-            .border_color(if is_active { accent } else { border });
-        let text_of = |range: Range<usize>| -> String { chars[range].iter().collect() };
-        if sel.is_empty() {
-            row = row.child(span(text_of(0..field.caret), None, text_color));
-            if is_active {
-                // Thin line caret like the editor's, not a block.
-                row = row.child(
-                    gpui::div()
-                        .flex_none()
-                        .w(gpui::px(2.0))
-                        .h(gpui::px(16.0))
-                        .bg(cursor_bg),
-                );
-                row = row.child(span(
-                    text_of(field.caret.min(chars.len())..chars.len()),
-                    None,
-                    text_color,
-                ));
-            } else {
-                row = row.child(span(text_of(field.caret..chars.len()), None, text_color));
-            }
+            .border_color(if is_active { accent } else { border })
+            // Clicking places the caret (hit-tested against a shaped copy
+            // of the visible slice) and makes this field the active one.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.prompt_active_input = true;
+                    window.focus(&this.prompt_handle, cx);
+                    let run_for = |text: &str| gpui::TextRun {
+                        len: text.len(),
+                        font: gpui::font(crate::font::UI_FAMILY),
+                        color: gpui::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let label_width = f32::from(
+                        window
+                            .text_system()
+                            .shape_line(
+                                gpui::SharedString::from(click_label.clone()),
+                                gpui::px(13.0),
+                                &[run_for(&click_label)],
+                                None,
+                            )
+                            .width,
+                    );
+                    // Bar padding 12 + label + gap 8 + border 1 + field px_2 8.
+                    let text_x = 12.0 + label_width + 8.0 + 1.0 + 8.0;
+                    let rel = (f32::from(event.position.x) - text_x).max(0.0);
+                    let line = window.text_system().shape_line(
+                        gpui::SharedString::from(click_slice.clone()),
+                        gpui::px(13.0),
+                        &[run_for(&click_slice)],
+                        None,
+                    );
+                    let byte_idx = line.closest_index_for_x(gpui::px(rel));
+                    let char_idx = view_start + click_slice[..byte_idx].chars().count();
+                    if let Some(prompt) = &mut this.prompt {
+                        let target = match which {
+                            0 => &mut prompt.input,
+                            1 => &mut prompt.find,
+                            _ => &mut prompt.replace,
+                        };
+                        target.caret = char_idx.min(target.text.chars().count());
+                        target.anchor = target.caret;
+                        if which == 1 {
+                            prompt.active = PromptFieldKind::Search;
+                        } else if which == 2 {
+                            prompt.active = PromptFieldKind::Replace;
+                        }
+                    }
+                    this.ensure_prompt_visible(window);
+                    cx.notify();
+                }),
+            );
+        if !sel_rel.is_empty() {
+            row = row.child(span(text_of(0..sel_rel.start), None, text_color));
+            row = row.child(span(
+                text_of(sel_rel.clone()),
+                Some(selected_bg),
+                text_color,
+            ));
+            row = row.child(span(text_of(sel_rel.end..slice.len()), None, text_color));
+        } else if is_active {
+            row = row.child(span(text_of(0..caret_rel), None, text_color));
+            // Thin line caret like the editor's, not a block.
+            row = row.child(
+                gpui::div()
+                    .flex_none()
+                    .w(gpui::px(2.0))
+                    .h(gpui::px(16.0))
+                    .bg(cursor_bg),
+            );
+            row = row.child(span(text_of(caret_rel..slice.len()), None, text_color));
         } else {
-            row = row.child(span(text_of(0..sel.start), None, text_color));
-            row = row.child(span(text_of(sel.clone()), Some(selected_bg), text_color));
-            row = row.child(span(text_of(sel.end..chars.len()), None, text_color));
+            row = row.child(span(text_of(0..slice.len()), None, text_color));
         }
         row
     }
@@ -5305,6 +5501,7 @@ impl Editor {
             .text_color(if is_on { editor_bg } else { muted })
             .on_click(cx.listener(move |this, _event, window, cx| {
                 window.focus(&this.prompt_handle, cx);
+                this.prompt_active_input = true;
                 if let Some(prompt) = &mut this.prompt {
                     match which {
                         0 => prompt.match_case = !prompt.match_case,
@@ -5340,7 +5537,7 @@ impl Editor {
             .child(gpui::SharedString::from(label.to_string()))
     }
 
-    fn prompt_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn prompt_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(prompt) = &self.prompt else {
             return gpui::div().into_any_element();
         };
@@ -5390,7 +5587,14 @@ impl Editor {
                     .gap_2()
                     .w_full()
                     .child(label(caption))
-                    .child(self.field_view(&prompt.input, true));
+                    .child(self.field_view(
+                        cx,
+                        &prompt.input,
+                        self.prompt_active_input,
+                        prompt_viewport_chars(window, 340.0),
+                        0,
+                        caption,
+                    ));
                 if let Some(error) = &prompt.error {
                     row = row.child(
                         gpui::div()
@@ -5442,7 +5646,14 @@ impl Editor {
                     .gap_2()
                     .w_full()
                     .child(label("Find:"))
-                    .child(self.field_view(&prompt.find, prompt.active == PromptFieldKind::Search))
+                    .child(self.field_view(
+                        cx,
+                        &prompt.find,
+                        self.prompt_active_input && prompt.active == PromptFieldKind::Search,
+                        prompt_viewport_chars(window, 460.0),
+                        1,
+                        "Find:",
+                    ))
                     .child(count_text)
                     .child(self.prompt_toggle_button(
                         cx,
@@ -5468,12 +5679,14 @@ impl Editor {
                     .child(
                         self.prompt_icon_button(cx, "prompt-prev", "▲", |this, window, cx| {
                             window.focus(&this.prompt_handle, cx);
+                            this.prompt_active_input = true;
                             this.find_nav(false, cx);
                         }),
                     )
                     .child(
                         self.prompt_icon_button(cx, "prompt-next", "▼", |this, window, cx| {
                             window.focus(&this.prompt_handle, cx);
+                            this.prompt_active_input = true;
                             this.find_nav(true, cx);
                         }),
                     )
@@ -5507,6 +5720,7 @@ impl Editor {
                                 .text_color(text_color)
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     window.focus(&this.prompt_handle, cx);
+                                    this.prompt_active_input = true;
                                     if all {
                                         this.replace_all_matches(cx);
                                     } else {
@@ -5515,19 +5729,22 @@ impl Editor {
                                 }))
                                 .child(gpui::SharedString::from(text.to_string()))
                         };
-                    let replace_row =
-                        gpui::div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .child(label("Replace:"))
-                            .child(self.field_view(
-                                &prompt.replace,
-                                prompt.active == PromptFieldKind::Replace,
-                            ))
-                            .child(button(cx, "prompt-replace-one", "Replace", false))
-                            .child(button(cx, "prompt-replace-all", "Replace All", true));
+                    let replace_row = gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(label("Replace:"))
+                        .child(self.field_view(
+                            cx,
+                            &prompt.replace,
+                            self.prompt_active_input && prompt.active == PromptFieldKind::Replace,
+                            prompt_viewport_chars(window, 400.0),
+                            2,
+                            "Replace:",
+                        ))
+                        .child(button(cx, "prompt-replace-one", "Replace", false))
+                        .child(button(cx, "prompt-replace-all", "Replace All", true));
                     bar = bar.child(replace_row);
                 }
             }
@@ -6965,8 +7182,8 @@ impl Render for Editor {
             }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                    this.mouse_down(event, cx);
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.mouse_down(event, window, cx);
                 }),
             )
             .on_mouse_move(
@@ -6987,11 +7204,15 @@ impl Render for Editor {
                 cx.listener(|this, _event, _window, cx| {
                     let was_dragging = this.divider_dragging || this.drag_anchor.is_some();
                     let was_divider_drag = this.divider_dragging;
+                    let was_group_drag = this.group_drag.is_some();
                     this.divider_dragging = false;
                     this.drag_anchor = None;
                     this.group_drag = None;
                     if was_divider_drag {
                         this.save_settings_now();
+                    }
+                    if was_group_drag {
+                        this.save_session_now();
                     }
                     if was_dragging {
                         cx.notify();
@@ -7000,7 +7221,7 @@ impl Render for Editor {
             )
             .child(self.title_bar_view(window, cx))
             .child(workspace)
-            .children(self.prompt.is_some().then(|| self.prompt_bar(cx)))
+            .children(self.prompt.is_some().then(|| self.prompt_bar(window, cx)))
             .child(self.status_bar_view(cx))
             .children(
                 self.pending_close
@@ -7034,7 +7255,9 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if let Some(prompt) = &self.prompt {
+        if let Some(prompt) = &self.prompt
+            && self.prompt_active_input
+        {
             let field = prompt.field();
             let start = str_utf16_to_char(&field.text, range_utf16.start);
             let end = str_utf16_to_char(&field.text, range_utf16.end).max(start);
@@ -7055,7 +7278,9 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if let Some(prompt) = &self.prompt {
+        if let Some(prompt) = &self.prompt
+            && self.prompt_active_input
+        {
             let field = prompt.field();
             let range = field.sel_range();
             return Some(UTF16Selection {
@@ -7080,14 +7305,14 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.prompt.is_some() {
+        if self.prompt_is_active() {
             return None;
         }
         self.document()?.marked_utf16.clone()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt.is_some() {
+        if self.prompt_is_active() {
             return;
         }
         if let Some(document) = self.document_mut() {
@@ -7100,11 +7325,12 @@ impl EntityInputHandler for Editor {
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prompt.is_some() {
+        if self.prompt_is_active() {
             self.prompt_ime_replace(range_utf16, text, cx);
+            self.ensure_prompt_visible(window);
             return;
         }
         if let Some(range) = range_utf16 {
@@ -7127,13 +7353,14 @@ impl EntityInputHandler for Editor {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         _new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.prompt.is_some() {
+        if self.prompt_is_active() {
             // Composition inside the prompt bar edits the field directly;
             // marked-range tracking is a document-only concern for now.
             self.prompt_ime_replace(range_utf16, new_text, cx);
+            self.ensure_prompt_visible(window);
             return;
         }
         // Range precedence mirrors GPUI's own input example: an explicit range, then the

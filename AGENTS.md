@@ -162,7 +162,7 @@ With no tab open, hide line and column, line ending, indentation and language. T
 One bottom bar, one at a time. Opening a different mode cancels the current one. Enter confirms or goes to the next match, Esc closes it and returns focus to the editor. No overlay.
 
 - **Input mode** (single field): New File (label "File Name:"), New Folder ("Folder Name:"), Rename ("New Name:"), Go to Line ("Go to Line:"). The error message shows on the right, and Enter does nothing while there is an error.
-- **Find mode:** label "Find:", the text field, three toggles (**Aa** match case, **.\*** regular expression, **ab** whole word), a match count (`3 of 12` or `No results`), previous and next buttons, and a close button. All matches are highlighted in the editor while the bar is open, and the current match is stronger. Typing updates the matches immediately. Enter goes to the next match, Shift+Enter to the previous. An invalid regex shows an error and keeps the old highlights. `Ctrl+F` pre-fills the field with the selected text.
+- **Find mode:** label "Find:", the text field, three toggles (**Aa** match case, **.\*** regular expression, **ab** whole word), a match count (`3 of 12` or `No results`), previous and next buttons, and a close button. All matches are highlighted in the editor while the bar is open, and the current match is stronger. Typing updates the matches immediately. Enter goes to the next match, Shift+Enter to the previous. An invalid regex shows an error and keeps the old highlights. `Ctrl+F` opens with the last query from memory, never seeded from the editor selection (owner ruling, 2026-12-14). While the prompt is open, clicking in the editor hands keyboard focus to the editor (the prompt stays open; Esc closes it); clicking a prompt field places the caret by mouse.
 - **Replace mode:** Find mode plus a second row: "Replace:", the replace field, **Replace** and **Replace All** buttons.
 - The last query, toggles and replace text are remembered while the app runs and are shared by all tabs.
 
@@ -242,7 +242,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
 
 **Side effects of rename and delete:**
 - Open tabs under a renamed path get the new path and name, and their language is detected again.
-- Tabs under a deleted path stay open as unsaved untitled-style tabs (no path, marked modified), so no text is lost.
+- Tabs under a deleted path close with the file (owner ruling, 2026-12-14; the delete confirmation warns when unsaved changes would be lost). This is the one deliberate exception to "never lose user data": the owner asked for VS Code/Sublime behaviour here.
 - Remembered "expanded folder" state is remapped when a folder is renamed.
 
 ### Editor behavior

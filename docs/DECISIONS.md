@@ -363,3 +363,34 @@ compatible with the pinned tree-sitter 0.23 runtime exists yet.
 - std-only hand-rolled HTTP was rejected: request parsing, header handling
   and connection edge cases are exactly the code a maintained crate already
   handles, and the safety rules are easier to audit on top of it.
+
+## 0014 — Post-0.2.0 triage: deferrals, license, prompt focus
+
+**Date:** 2026-12-14
+**Status:** Accepted (owner triage of everything left after 0.2.0)
+
+- **License is GPL-3.0-only.** The `LICENSE` file already carried the GPLv3
+  text; the workspace `Cargo.toml` said MIT. Aligned to `GPL-3.0-only`:
+  free to use and modify, and modifications must stay free for others.
+- **Deferred to the next version (owner does not use them now):** regex
+  search, minimap, settings screen. SQL stays skipped (blocked, see 0013).
+- **No 5 MB ask-before-open UI.** A 10 MB file opens fine; the core size
+  logic stays, and 20/30/50 MB files will be tested at project end to see
+  where (if anywhere) problems start.
+- **Prompt bar focus follows the click.** Ctrl+F no longer seeds the field
+  from the editor selection; clicking in the editor while the prompt is
+  open moves keyboard focus to the editor (prompt stays open, Esc closes
+  it); clicking inside a prompt field places the caret by mouse; long
+  input scrolls inside a fixed-width field instead of widening it.
+- **Fold/unfold shortcuts added:** Ctrl+Shift+[ / Ctrl+Shift+]
+  (VS Code parity), acting on the innermost block at the caret.
+- **Split column widths persist** in `session.json` (`SessionGroup.weight`),
+  saved when a divider drag ends and on the usual session saves.
+- **`.jsx` maps to JavaScript, `.mts`/`.cts` to TypeScript.** `.jsx` slipped
+  through earlier detection and opened as plain text.
+- The white-flash-on-open fix waits until after UI polishing (owner order).
+  The gutter-dot idea is not needed now; maybe a future version.
+  Linux packaging (`.desktop`, hicolor icons, title bar, terminal) waits
+  until the editor is actually used on Linux. `assets/icon.ico` is a
+  multi-size file (16/24/32/48/64/256), which covers Windows; Linux will
+  need PNGs generated from `app-logo.png` at packaging time.

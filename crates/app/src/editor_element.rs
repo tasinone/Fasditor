@@ -424,9 +424,13 @@ impl Element for EditorElement {
                     let top = bounds.top() + px(row_index as f32 * line_height);
 
                     if row.is_active {
+                        // Start at the text edge (where column 0 and
+                        // the caret sit), not the gutter edge —
+                        // otherwise the band pokes past the text start
+                        // and overlaps the caret's position.
                         let band = Bounds::new(
-                            point(text_bounds.left(), top),
-                            size(text_bounds.size.width, px(line_height)),
+                            point(text_left, top),
+                            size(text_bounds.size.width - px(TEXT_PADDING), px(line_height)),
                         );
                         window.paint_quad(fill(band, active_line));
                     }

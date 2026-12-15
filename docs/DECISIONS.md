@@ -664,3 +664,8 @@ Consequences, accepted knowingly:
   `clamped_scroll`/`step_visual` walk the editor uses, so wrap and
   folds stay aligned), under the scrollbar thumb. Non-rightmost
   columns are unchanged: their band correctly ends at the divider.
+- Fifth follow-up (owner report): the band started at the gutter
+  edge, so it poked `TEXT_PADDING` px left of the text start and
+  overlapped the caret's column-0 position. It now starts at the
+  text edge (`text_left`), aligned with where text and the caret
+  begin; the right end and the filler continuation are unchanged.

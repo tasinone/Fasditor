@@ -591,13 +591,8 @@ impl Element for EditorElement {
             quad.corner_radii = Corners::all(px(3.0));
             window.paint_quad(quad);
         };
-        // The rightmost column's vertical thumb is drawn by the tab-bar
-        // holder at the window edge (see tab_bar_actions), not here.
-        let holder_thumb =
-            scrollbar_editor.tab_holder_shown() && scrollbar_editor.is_last_group(self.group);
-        if !holder_thumb
-            && (scrollbar_editor.scrollbar_visible(ScrollbarKind::EditorV(self.group))
-                || hover == Some(ScrollbarKind::EditorV(self.group)))
+        if (scrollbar_editor.scrollbar_visible(ScrollbarKind::EditorV(self.group))
+            || hover == Some(ScrollbarKind::EditorV(self.group)))
             && let Some((offset, len)) = geometry.vertical
         {
             paint_thumb(

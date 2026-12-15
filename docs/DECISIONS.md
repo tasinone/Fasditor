@@ -729,6 +729,49 @@ Consequences, accepted knowingly:
   start, folded lines skipped uncounted, active-group and
   empty-selection gates) and covers every visible segment row of
   the caret line, not just the first.
+- Seventh follow-up (owner report): the vertical thumb reached the
+  track bottom while the editor could still scroll further — up to
+  the last line sitting at the top above an empty editor. Root
+  cause: every scroll writer clamped to the last *line*, while the
+  thumb ratio assumes the last *page* fills the viewport. Scroll
+  positions now clamp to one shared `Document::max_scroll_start`
+  (largest first-visible line/segment that still fills the
+  viewport, fold-aware, wrap-aware) at all writers — wheel (both
+  branches), keyboard paging, caret-into-view, scrollbar drag, and
+  after external reloads (revert, sister sync, session restore).
+  Thumb geometry and the clamp now share the paint pass's
+  ceil-based visible-row count, so in the unwrapped case the thumb
+  bottoms out exactly at maximum scroll. The horizontal thumb had
+  the same class of mismatch (its content width included a padding
+  term the scroll clamp did not); geometry, drag, and clamp now
+  share one content definition. Dragging itself was sound and is
+  kept — no slimming needed.
+- Eighth follow-up (owner report): the horizontal scroll still
+  stopped after a few characters. Root cause: the wheel clamp and
+  the caret/resize reclamp measured the longest line over the
+  *visible* lines only (`caret_and_longest` and two inline copies),
+  while the thumb geometry and drag used the whole-file cache — so
+  the wheel hit a much smaller maximum than the thumb promised,
+  and caret movement snapped a dragged scroll back. All three scan
+  sites now read the one revision-gated whole-file cache
+  (`active_longest_chars`); there is a single longest-line source.
+  (A panel-coloured holder filler was tried and reverted the same
+  day: the visible seam read worse than the seamless editor colour,
+  which — with the overscroll gone — no longer looks like an empty
+  reserve.)
+- Ninth follow-up (owner report): the holder column itself was the
+  "empty minimap" area — 88 px of editor colour below the icons,
+  taken from every editor column's width. Amends 0017: the holder
+  is now only a tab-bar-row overlay at the workspace's top-right
+  corner (absolute, over the last group's strip end; that strip's
+  scrollable width reserves it). Editor columns run the full width
+  to the window edge, so the rightmost vertical thumb paints in
+  its own element at the window edge and the active-line band
+  reaches it natively — deleting the filler band walk, the holder
+  thumb div, the holder-edge hit-test special case, and the
+  element-side thumb suppression (~130 lines net removed in this
+  round). Icons, active-group semantics, and the hidden-when-no-
+  tabs rule are unchanged.
 
 ## 0022 — Tree level reloads preserve expanded folders
 

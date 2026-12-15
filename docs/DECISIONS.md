@@ -535,6 +535,21 @@ Consequences, accepted knowingly:
   Sharing a Document between tabs is a larger refactor and stays
   parked unless divergence bites in practice.
 - AGENTS.md section 8 updated.
+- Follow-up (owner ruling): sync-on-save instead of a shared
+  document. After a successful save, every other *unmodified* copy
+  of the same file reloads from the text just written (fresh undo
+  history via `History::reset_clean`, caret/scroll clamped, syntax
+  dropped), so clean copies cannot silently diverge or overwrite
+  the save. A copy with unsaved changes is never touched and the
+  save message says so. Saves that changed during the write do not
+  sync. Live mirroring on every keystroke was rejected: it would
+  corrupt the sister copies' undo histories, and true sharing means
+  splitting `Document` into shared text/undo plus per-view state —
+  a refactor disproportionate to the benefit.
+- The same reload path built **Revert File** properly (it was still
+  a stub message): reload from disk on a background thread, with a
+  confirmation modal when the tab is modified, immediate when
+  clean, refusing to discard typing that raced a direct revert.
 
 ## 0019 — Menu hover pill is state-driven; UI text −1 px in places
 

@@ -139,6 +139,20 @@ impl History {
         self.saved_id = self.last_undo_id();
     }
 
+    /// Forget all undo/redo and treat the current buffer text as the
+    /// clean loaded state, as if it had just been read from disk (file
+    /// revert, or a sister split copy syncing to a just-saved file).
+    /// The revision still advances, so snapshots taken against the old
+    /// text (syntax parses) are told apart from the new one.
+    pub fn reset_clean(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.open_step = None;
+        self.saved_id = 0;
+        self.stored_bytes = 0;
+        self.rev += 1;
+    }
+
     /// Mark the current state as differing from disk even when the undo
     /// position matches the saved one (for example the backing file was
     /// deleted or moved to the recycle bin, so the buffer no longer has a
@@ -408,6 +422,29 @@ mod tests {
         );
         h.mark_saved();
         assert!(!h.is_modified());
+    }
+
+    #[test]
+    fn reset_clean_forgets_history_and_marks_clean() {
+        let mut b = buffer("ab");
+        let mut h = History::new();
+        type_char(&mut b, &mut h, 2, "c");
+        h.mark_modified();
+        assert!(h.is_modified());
+        let revision_before = h.revision();
+        h.reset_clean();
+        assert!(!h.is_modified(), "reloaded text is the clean state");
+        assert!(!h.can_undo() && !h.can_redo(), "old history is gone");
+        assert!(
+            h.revision() > revision_before,
+            "revision advances so stale snapshots miss"
+        );
+        // Editing after the reset starts a fresh history whose undo
+        // lands back on the clean state.
+        type_char(&mut b, &mut h, 3, "d");
+        assert!(h.is_modified());
+        h.undo(&mut b);
+        assert!(!h.is_modified(), "undo to the reloaded text is clean");
     }
 
     #[test]

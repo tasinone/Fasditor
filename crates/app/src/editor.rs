@@ -198,6 +198,38 @@ impl Document {
         }
     }
 
+    /// Replace the buffer with freshly loaded text (file revert, or a
+    /// sister split copy syncing to text another copy just saved):
+    /// undo history resets to clean, indentation is re-detected, folds
+    /// and syntax state are dropped so the new text re-parses, and the
+    /// caret/scroll are kept but clamped into the new text.
+    fn reload_from_text(&mut self, text: String, has_bom: bool) {
+        self.indent = detect_indent(&text);
+        self.buffer = TextBuffer::from_string(text);
+        self.has_bom = has_bom;
+        self.history.reset_clean();
+        let len = self.buffer.len_chars();
+        self.selection = Selection::new(
+            self.selection.anchor().min(len),
+            self.selection.head().min(len),
+        );
+        let last_line = self.buffer.line_count().saturating_sub(1);
+        if self.scroll_line > last_line {
+            self.scroll_line = last_line;
+            self.scroll_seg = 0;
+        }
+        self.folds.clear();
+        self.folded.clear();
+        self.folds_revision = None;
+        self.syntax_tree = None;
+        self.pending_tree_edits.clear();
+        self.parsed_revision = None;
+        self.spans_revision = None;
+        self.highlight_spans = Arc::new(Vec::new());
+        self.longest_cache = None;
+        self.marked_utf16 = None;
+    }
+
     /// Whether `line` is currently hidden inside a folded block.
     pub fn is_hidden_line(&self, line: usize) -> bool {
         self.folded.iter().any(|&start| {
@@ -791,6 +823,12 @@ struct PendingDelete {
     error: Option<String>,
 }
 
+/// A modified tab awaiting revert confirmation in the modal.
+struct PendingRevert {
+    tab_id: u64,
+    error: Option<String>,
+}
+
 /// One transient status-bar message. `seq` identifies the latest message
 /// so an older expiry timer cannot clear a newer one.
 struct StatusMessage {
@@ -1131,6 +1169,8 @@ pub struct Editor {
     context_menu: Option<ContextMenuState>,
     /// File/folder whose delete awaits confirmation in the modal.
     pending_delete: Option<PendingDelete>,
+    /// Modified tab whose revert awaits confirmation in the modal.
+    pending_revert: Option<PendingRevert>,
     /// Latest status-bar message, when any (auto-expires via a timer task).
     status_message: Option<StatusMessage>,
     status_seq: u64,
@@ -1313,6 +1353,7 @@ impl Editor {
             hovered_tree_path: None,
             context_menu: None,
             pending_delete: None,
+            pending_revert: None,
             status_message: None,
             status_seq: 0,
             live_server: None,
@@ -3705,6 +3746,11 @@ impl Editor {
         };
         match outcome {
             Outcome::Saved => {
+                // Split copies of the same file are independent buffers
+                // (DECISIONS 0018); bring clean ones up to date with
+                // what was just written so they cannot silently diverge
+                // or overwrite this save later.
+                let sister_skipped = self.sync_sister_tabs(tab_id, &saved_text);
                 if let Some(server) = &self.live_server {
                     server.bump();
                 }
@@ -3736,7 +3782,14 @@ impl Editor {
                         self.resume_close_all = true;
                     }
                 } else if let Some(title) = self.tab_document(tab_id).map(|d| d.title.clone()) {
-                    self.set_status_message(format!("Saved {title}"), false, cx);
+                    let message = if sister_skipped {
+                        format!(
+                            "Saved {title}; a sister copy has unsaved changes and was not updated"
+                        )
+                    } else {
+                        format!("Saved {title}")
+                    };
+                    self.set_status_message(message, false, cx);
                 }
             }
             Outcome::ChangedDuringSave => {}
@@ -3753,6 +3806,176 @@ impl Editor {
             }
         }
         cx.notify();
+    }
+
+    /// Revert File: reload the active tab from disk. A modified tab
+    /// confirms first (the reload discards its unsaved changes); a
+    /// clean tab reverts immediately. Untitled tabs have no file to
+    /// revert to (the menu item is disabled for them).
+    fn revert_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        let Some(document) = self.tab_document(tab_id) else {
+            return;
+        };
+        if document.path.is_none() {
+            return;
+        }
+        if document.save_in_flight {
+            self.set_status_message("Wait for the save to finish, then revert", false, cx);
+            return;
+        }
+        if document.history.is_modified() {
+            self.pending_revert = Some(PendingRevert {
+                tab_id,
+                error: None,
+            });
+            window.focus(&self.modal_handle, cx);
+            cx.notify();
+        } else {
+            self.start_revert(tab_id, cx);
+        }
+    }
+
+    fn confirm_revert(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending_revert else {
+            return;
+        };
+        let tab_id = pending.tab_id;
+        self.start_revert(tab_id, cx);
+    }
+
+    fn cancel_revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_revert = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Read the tab's file in the background. The buffer text at read
+    /// start is captured so a direct (unconfirmed) revert can refuse
+    /// to discard typing that raced the read; a confirmed revert holds
+    /// the modal, which blocks editor input until the read lands.
+    fn start_revert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(document) = self.tab_document(tab_id) else {
+            return;
+        };
+        let Some(path) = document.path.clone() else {
+            return;
+        };
+        let before = document.buffer.to_string();
+        cx.spawn(async move |this, cx| {
+            let read_path = path.clone();
+            let result = cx
+                .background_spawn(async move { read_text_file(&read_path) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.apply_revert_result(tab_id, before, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fold a finished revert read back into its tab. On failure the
+    /// confirmation modal (when open) stays up with the error; a
+    /// direct revert reports in the status bar instead.
+    fn apply_revert_result(
+        &mut self,
+        tab_id: u64,
+        before: String,
+        result: Result<LoadedText, FileError>,
+        cx: &mut Context<Self>,
+    ) {
+        let modal_covers = self
+            .pending_revert
+            .as_ref()
+            .map(|pending| pending.tab_id == tab_id)
+            .unwrap_or(false);
+        match result {
+            Ok(loaded) => {
+                let Some(document) = self.tab_by_id_mut(tab_id) else {
+                    if modal_covers {
+                        self.pending_revert = None;
+                    }
+                    return; // Tab closed while reading; drop the result.
+                };
+                if !modal_covers && document.buffer.to_string() != before {
+                    self.set_status_message(
+                        "Revert cancelled: the tab changed while reading the file",
+                        true,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                document.reload_from_text(loaded.text, loaded.has_bom);
+                let title = document.title.clone();
+                if modal_covers {
+                    self.pending_revert = None;
+                    self.refocus_editor = true;
+                }
+                self.title_cache = None;
+                self.set_status_message(format!("Reverted {title}"), false, cx);
+            }
+            Err(error) => {
+                eprintln!("Fasditor: could not revert: {error}");
+                let message = format!("Could not read the file. ({error})");
+                if modal_covers && let Some(pending) = &mut self.pending_revert {
+                    pending.error = Some(message);
+                } else {
+                    self.set_status_message(message, true, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// After a successful save, reload every other clean copy of the
+    /// same file (split copies in other groups) from the text just
+    /// written. A copy with unsaved changes is never touched — it
+    /// would lose work — and is reported so the caller can say so.
+    /// Returns true when a modified sister was skipped.
+    fn sync_sister_tabs(&mut self, saved_tab_id: u64, saved_text: &str) -> bool {
+        let Some(path) = self.tab_document(saved_tab_id).and_then(|d| d.path.clone()) else {
+            return false;
+        };
+        let sister_ids: Vec<u64> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .filter_map(|tab| {
+                if tab.id != saved_tab_id
+                    && matches!(&tab.path, Some(p) if p == &path)
+                    && matches!(tab.state, TabState::Ready(_))
+                {
+                    Some(tab.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut skipped_modified = false;
+        let mut synced_any = false;
+        for id in sister_ids {
+            let Some(document) = self.tab_by_id_mut(id) else {
+                continue;
+            };
+            if document.history.is_modified() {
+                skipped_modified = true;
+                continue;
+            }
+            if document.save_in_flight {
+                continue;
+            }
+            let has_bom = document.has_bom;
+            document.reload_from_text(saved_text.to_string(), has_bom);
+            synced_any = true;
+        }
+        if synced_any {
+            self.title_cache = None;
+        }
+        skipped_modified
     }
 
     /// Give a tab a path (Save As for untitled tabs) and fresh detection.
@@ -3883,7 +4106,7 @@ impl Editor {
                     self.close_tab(group_index, active, window, cx);
                 }
             }
-            RevertFile => self.set_status_message("Revert File arrives in a later step", false, cx),
+            RevertFile => self.revert_file(window, cx),
             CloseAllFiles => self.close_all_files(window, cx),
             Undo => {
                 self.undo(cx);
@@ -8170,6 +8393,126 @@ impl Editor {
             .into_any_element()
     }
 
+    /// Revert confirmation modal: same shape as the delete modal.
+    /// Enter reverts, Esc cancels.
+    fn revert_modal_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pending) = &self.pending_revert else {
+            return gpui::div().into_any_element();
+        };
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
+        let border = crate::theme::to_rgba(self.theme.ui.border);
+        let text_color = crate::theme::to_rgba(self.theme.ui.text);
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let error_color = crate::theme::to_rgba(self.theme.ui.error);
+
+        let name = self
+            .tab_document(pending.tab_id)
+            .map(|document| document.title.clone())
+            .unwrap_or_else(|| "The file".to_string());
+        let message =
+            format!("\"{name}\" will be reloaded from disk. Unsaved changes will be lost.");
+
+        let button = |cx: &mut Context<Self>, id: &'static str, label: &str, confirm: bool| {
+            let mut div = gpui::div()
+                .id(id)
+                .flex_none()
+                .h(gpui::px(28.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .text_size(gpui::px(13.0))
+                .child(gpui::SharedString::from(label.to_string()));
+            div = if confirm {
+                div.bg(error_color).text_color(editor_bg)
+            } else {
+                div.bg(panel).text_color(text_color)
+            };
+            div.on_click(cx.listener(move |this, _event, window, cx| {
+                if confirm {
+                    this.confirm_revert(cx);
+                } else {
+                    this.cancel_revert(window, cx);
+                }
+            }))
+        };
+
+        let mut card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(gpui::px(380.0))
+            .p_4()
+            .bg(panel)
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(14.0))
+                    .text_color(text_color)
+                    .child(gpui::SharedString::from("Revert File?")),
+            )
+            .child(
+                gpui::div()
+                    .text_size(gpui::px(13.0))
+                    .text_color(muted)
+                    .child(gpui::SharedString::from(message)),
+            );
+        if let Some(error) = &pending.error {
+            card = card.child(
+                gpui::div()
+                    .text_size(gpui::px(12.0))
+                    .text_color(error_color)
+                    .child(gpui::SharedString::from(error.clone())),
+            );
+        }
+        card = card.child(
+            gpui::div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(button(cx, "revert-cancel", "Cancel", false))
+                .child(button(cx, "revert-confirm", "Revert", true)),
+        );
+
+        gpui::div()
+            .id("revert-modal")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .track_focus(&self.modal_handle)
+            .bg(gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => this.cancel_revert(window, cx),
+                    "enter" => this.confirm_revert(cx),
+                    _ => {}
+                }
+                cx.stop_propagation();
+            }))
+            .child(card)
+            .into_any_element()
+    }
+
     /// The unsaved-changes confirmation modal: a scrim over the whole window
     /// with a centered card. Enter saves, Esc cancels; every other key is
     /// swallowed so the document behind cannot be edited while it is up.
@@ -8512,6 +8855,11 @@ impl Render for Editor {
                 self.pending_delete
                     .is_some()
                     .then(|| self.delete_modal_view(cx)),
+            )
+            .children(
+                self.pending_revert
+                    .is_some()
+                    .then(|| self.revert_modal_view(cx)),
             )
             .children(
                 self.context_menu

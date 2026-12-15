@@ -1,6 +1,6 @@
 # Third-party licenses
 
-Fasditor itself is MIT licensed (see `LICENSE`). The third-party components below
+Fasditor itself is GPL-3.0-only licensed (see `LICENSE`). The third-party components below
 are used under their own licenses. Full license texts live beside the assets or in
 the crate sources.
 
@@ -25,6 +25,16 @@ the crate sources.
 - License: SIL Open Font License, Version 1.1. Full text in
   `assets/fonts/Inter-OFL.txt`. The fonts are embedded in the binary and used
   for the interface text; the editor surface keeps JetBrains Mono.
+
+## Icons
+
+### Lucide
+
+- Files: `assets/icons/*.svg` (`chevron-right`, `chevron-down`,
+  `collapse-all`, `file-plus`, `folder-plus`, `maximize`, `minus`,
+  `panel-left`, `play`, `restore`, `split`, `stop`, `terminal`, `x`)
+- From Lucide (https://lucide.dev)
+- License: ISC. Lucide icons are embedded in the binary as SVG assets.
 
 ## Libraries
 

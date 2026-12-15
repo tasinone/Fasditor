@@ -6163,11 +6163,6 @@ impl Editor {
         let mut list = gpui::div().flex().flex_col().flex_1().min_w(gpui::px(0.0));
         for (index, (node, depth)) in rows.into_iter().enumerate().skip(offset).take(visible) {
             let is_selected = self.selected_path.as_deref() == Some(node.path.as_path());
-            let arrow = match (node.is_dir, node.expanded) {
-                (true, true) => "▾",
-                (true, false) => "▸",
-                (false, _) => " ",
-            };
             let path = node.path.clone();
             let menu_path = path.clone();
             let is_dir = node.is_dir;
@@ -6204,10 +6199,27 @@ impl Editor {
                 }))
                 .child(
                     gpui::div()
+                        .flex()
                         .flex_none()
                         .w(gpui::px(14.0))
-                        .text_color(muted)
-                        .child(gpui::SharedString::from(arrow)),
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .child(if is_dir {
+                            gpui::svg()
+                                .data(if node.expanded {
+                                    include_bytes!("../../../assets/icons/chevron-down.svg")
+                                        as &[u8]
+                                } else {
+                                    include_bytes!("../../../assets/icons/chevron-right.svg")
+                                        as &[u8]
+                                })
+                                .size(gpui::px(14.0))
+                                .text_color(muted)
+                                .into_any_element()
+                        } else {
+                            gpui::div().into_any_element()
+                        }),
                 )
                 // The name gets the row's remaining width and clips at
                 // the edge instead of painting over the editor: GPUI

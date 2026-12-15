@@ -889,6 +889,9 @@ struct Group {
     /// Flex weight for the column width (1.0 = equal share); adjusted by
     /// dragging the divider to the group's left.
     width_weight: f32,
+    /// Painted total width of this group's tab items, recorded by the
+    /// strip row's prepaint listener so scroll clamping is exact.
+    strip_width: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl Group {
@@ -899,6 +902,7 @@ impl Group {
             tab_scroll_x: 0.0,
             viewport: (0.0, 0.0),
             width_weight: 1.0,
+            strip_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
         }
     }
 
@@ -5606,10 +5610,16 @@ impl Editor {
         }
     }
 
-    /// Estimated total tab-strip width (13 px UI text ≈ 7 px/char plus
-    /// padding, gap and the close slot). Used only for scroll clamping
-    /// and arrow grey-out, never for layout of the tabs themselves.
+    /// Total tab-strip width for scroll clamping: the painted sum of
+    /// item widths recorded by the strip row's prepaint listener.
+    /// The `chars × 7 px` estimate is only a fallback before the
+    /// first frame paints (it overestimates, which let tabs scroll
+    /// past the content end leaving a gap before the icon holder).
     fn tab_strip_total_width(&self, group_index: usize) -> f32 {
+        let measured = self.groups[group_index].strip_width.get();
+        if measured > 0.0 {
+            return measured;
+        }
         self.groups[group_index]
             .tabs
             .iter()
@@ -5650,7 +5660,11 @@ impl Editor {
         let scroll = group
             .tab_scroll_x
             .min(self.tab_strip_max_scroll(group_index));
+        let strip_width = group.strip_width.clone();
         let mut row = gpui::div()
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                strip_width.set(bounds.iter().map(|bound| f32::from(bound.size.width)).sum());
+            })
             .flex()
             .flex_none()
             .h_full()

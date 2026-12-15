@@ -629,3 +629,12 @@ Consequences, accepted knowingly:
   is in-flow (present whenever the tree overflows), so geometry is
   exact by construction. The status bar layout was never wrong —
   it is its own 24 px div below the flex_1 workspace.
+- Third follow-up (owner report, same class of bug): tab-strip
+  wheel scrolling clamped against an estimated total width
+  (`chars × 7 px` per tab), which overestimates — tabs could scroll
+  past the content end, leaving empty strip between the last tab
+  and the icon holder. The strip row now records its painted total
+  width via `on_children_prepainted` (per-group cell, same pattern
+  as `menu_title_xs`); the estimate remains only as a
+  pre-first-frame fallback. At max scroll the last tab now ends
+  flush at the holder's left edge.

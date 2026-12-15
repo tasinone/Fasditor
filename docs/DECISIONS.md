@@ -586,6 +586,13 @@ Consequences, accepted knowingly:
   fallback. Also per owner: the active tab's label weight returns
   to **Normal** (accent colour kept); menu titles stay SemiBold.
   AGENTS.md section 8 fonts line updated.
+- Follow-up (owner request): VS Code-style hover boxes on the
+  tab-bar holder icons and the sidebar header icons — a small
+  22 px rounded highlight (`ui.hover`) hugging the glyph, icon
+  brightening to `ui.text` on hover, driven by shared
+  `hovered_toolbar_button` state (the `.hover()` style alone does
+  not fire reliably on these divs). Glyphs unified at 16 px in both
+  places, matching VS Code's codicons (tab-bar glyphs were 14 px).
 
 ## 0021 — Thin auto-hide scrollbars (sidebar, editor V+H)
 

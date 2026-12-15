@@ -1047,6 +1047,10 @@ pub struct Editor {
     refocus_editor: bool,
     /// Tab whose modified-dot is being hovered (hover swaps dot for ×).
     hovered_close_tab: Option<u64>,
+    /// Tab-bar holder / sidebar header icon button under the mouse
+    /// (drives the VS Code-style hover box; `.hover()` styles alone
+    /// do not fire reliably on these divs, same as the menu pills).
+    hovered_toolbar_button: Option<&'static str>,
     /// The open sidebar context menu, when any.
     context_menu: Option<ContextMenuState>,
     /// File/folder whose delete awaits confirmation in the modal.
@@ -1227,6 +1231,7 @@ impl Editor {
             modal_handle: cx.focus_handle(),
             refocus_editor: false,
             hovered_close_tab: None,
+            hovered_toolbar_button: None,
             context_menu: None,
             pending_delete: None,
             status_message: None,
@@ -5767,10 +5772,12 @@ impl Editor {
         } else {
             include_bytes!("../../../assets/icons/play.svg")
         };
+        let hovered_button = self.hovered_toolbar_button;
         let button = |id: &'static str,
                       icon: &'static [u8],
                       cx: &mut Context<Self>,
                       on_click: fn(&mut Editor, &mut Context<Self>)| {
+            let is_hovered = hovered_button == Some(id);
             gpui::div()
                 .id(id)
                 .flex()
@@ -5780,15 +5787,40 @@ impl Editor {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|style| style.bg(hover_bg))
+                .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                    let next = if *hovered {
+                        Some(id)
+                    } else if this.hovered_toolbar_button == Some(id) {
+                        None
+                    } else {
+                        this.hovered_toolbar_button
+                    };
+                    if next != this.hovered_toolbar_button {
+                        this.hovered_toolbar_button = next;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     on_click(this, cx);
                 }))
                 .child(
-                    gpui::svg()
-                        .data(icon)
-                        .size(gpui::px(14.0))
-                        .text_color(muted),
+                    // The VS Code-style hover box hugs the glyph
+                    // (22 px rounded), inside the larger hit area.
+                    gpui::div()
+                        .flex()
+                        .flex_none()
+                        .w(gpui::px(22.0))
+                        .h(gpui::px(22.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(gpui::px(4.0))
+                        .bg(if is_hovered { hover_bg } else { panel })
+                        .child(
+                            gpui::svg()
+                                .data(icon)
+                                .size(gpui::px(16.0))
+                                .text_color(if is_hovered { text } else { muted }),
+                        ),
                 )
         };
         let mut actions = gpui::div()
@@ -5808,6 +5840,7 @@ impl Editor {
             ));
         // Split Right: disabled (greyed, with tooltip) at 3 groups.
         let split_enabled = self.groups.len() < 3;
+        let split_hovered = split_enabled && self.hovered_toolbar_button == Some("tab-split");
         let mut split = gpui::div()
             .id("tab-split")
             .flex()
@@ -5819,7 +5852,19 @@ impl Editor {
         if split_enabled {
             split = split
                 .cursor_pointer()
-                .hover(|style| style.bg(hover_bg))
+                .on_hover(cx.listener(|this, hovered, _window, cx| {
+                    let next = if *hovered {
+                        Some("tab-split")
+                    } else if this.hovered_toolbar_button == Some("tab-split") {
+                        None
+                    } else {
+                        this.hovered_toolbar_button
+                    };
+                    if next != this.hovered_toolbar_button {
+                        this.hovered_toolbar_button = next;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.split_right(cx);
                 }));
@@ -5837,10 +5882,27 @@ impl Editor {
         }
         actions = actions.child(
             split.child(
-                gpui::svg()
-                    .data(include_bytes!("../../../assets/icons/split.svg"))
-                    .size(gpui::px(14.0))
-                    .text_color(if split_enabled { muted } else { dim }),
+                gpui::div()
+                    .flex()
+                    .flex_none()
+                    .w(gpui::px(22.0))
+                    .h(gpui::px(22.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(gpui::px(4.0))
+                    .bg(if split_hovered { hover_bg } else { panel })
+                    .child(
+                        gpui::svg()
+                            .data(include_bytes!("../../../assets/icons/split.svg"))
+                            .size(gpui::px(16.0))
+                            .text_color(if split_hovered {
+                                text
+                            } else if split_enabled {
+                                muted
+                            } else {
+                                dim
+                            }),
+                    ),
             ),
         );
         // Fixed holder beside the groups area: the icon segment sits
@@ -5921,6 +5983,7 @@ impl Editor {
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let selected_bg = crate::theme::to_rgba(self.theme.ui.selected);
+        let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
 
         let header_title = self
             .project_root
@@ -5956,74 +6019,73 @@ impl Editor {
                     .child({
                         let mut buttons = gpui::div().flex().items_center().gap_1().flex_none();
                         if self.project_root.is_some() {
+                            // Same VS Code-style hover box as the tab-bar
+                            // holder buttons (shared hover state).
+                            let icon_button = |id: &'static str,
+                                               icon: &'static [u8],
+                                               cx: &mut Context<Self>,
+                                               on_click: fn(
+                                &mut Editor,
+                                &mut Window,
+                                &mut Context<Self>,
+                            )| {
+                                let is_hovered = self.hovered_toolbar_button == Some(id);
+                                gpui::div()
+                                    .id(id)
+                                    .flex()
+                                    .flex_none()
+                                    .w(gpui::px(22.0))
+                                    .h(gpui::px(22.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .rounded(gpui::px(4.0))
+                                    .bg(if is_hovered { hover_bg } else { panel })
+                                    .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                                        let next = if *hovered {
+                                            Some(id)
+                                        } else if this.hovered_toolbar_button == Some(id) {
+                                            None
+                                        } else {
+                                            this.hovered_toolbar_button
+                                        };
+                                        if next != this.hovered_toolbar_button {
+                                            this.hovered_toolbar_button = next;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, _event, window, cx| {
+                                        on_click(this, window, cx);
+                                    }))
+                                    .child(
+                                        gpui::svg()
+                                            .data(icon)
+                                            .size(gpui::px(16.0))
+                                            .text_color(if is_hovered { text } else { muted }),
+                                    )
+                            };
                             buttons = buttons
-                                .child(
-                                    gpui::div()
-                                        .id("sidebar-new-file")
-                                        .flex()
-                                        .flex_none()
-                                        .w(gpui::px(22.0))
-                                        .h(gpui::px(22.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, window, cx| {
-                                            this.open_new_file(window, cx);
-                                        }))
-                                        .child(
-                                            gpui::svg()
-                                                .data(include_bytes!(
-                                                    "../../../assets/icons/file-plus.svg"
-                                                ))
-                                                .size(gpui::px(16.0))
-                                                .text_color(muted),
-                                        ),
-                                )
-                                .child(
-                                    gpui::div()
-                                        .id("sidebar-new-folder")
-                                        .flex()
-                                        .flex_none()
-                                        .w(gpui::px(22.0))
-                                        .h(gpui::px(22.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, window, cx| {
-                                            this.open_new_folder(window, cx);
-                                        }))
-                                        .child(
-                                            gpui::svg()
-                                                .data(include_bytes!(
-                                                    "../../../assets/icons/folder-plus.svg"
-                                                ))
-                                                .size(gpui::px(16.0))
-                                                .text_color(muted),
-                                        ),
-                                )
-                                .child(
-                                    gpui::div()
-                                        .id("collapse-all")
-                                        .flex()
-                                        .flex_none()
-                                        .w(gpui::px(22.0))
-                                        .h(gpui::px(22.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, window, cx| {
-                                            window.focus(&this.focus_handle, cx);
-                                            this.collapse_all_folders(cx);
-                                        }))
-                                        .child(
-                                            gpui::svg()
-                                                .data(include_bytes!(
-                                                    "../../../assets/icons/collapse-all.svg"
-                                                ))
-                                                .size(gpui::px(16.0))
-                                                .text_color(muted),
-                                        ),
-                                );
+                                .child(icon_button(
+                                    "sidebar-new-file",
+                                    include_bytes!("../../../assets/icons/file-plus.svg"),
+                                    cx,
+                                    |this, window, cx| this.open_new_file(window, cx),
+                                ))
+                                .child(icon_button(
+                                    "sidebar-new-folder",
+                                    include_bytes!("../../../assets/icons/folder-plus.svg"),
+                                    cx,
+                                    |this, window, cx| this.open_new_folder(window, cx),
+                                ))
+                                .child(icon_button(
+                                    "collapse-all",
+                                    include_bytes!("../../../assets/icons/collapse-all.svg"),
+                                    cx,
+                                    |this, window, cx| {
+                                        window.focus(&this.focus_handle, cx);
+                                        this.collapse_all_folders(cx);
+                                    },
+                                ));
                         }
                         buttons
                     }),

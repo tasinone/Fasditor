@@ -631,6 +631,13 @@ Consequences, accepted knowingly:
   row), so the left side cannot affect either field: widths and
   left edges match by construction. Budget chrome total is
   unchanged (same fixed elements, regrouped).
+- Follow-up (owner request): Input-mode validation errors (empty
+  name, invalid characters, already exists, bad line number) no
+  longer render beside the prompt field; they show in the status
+  bar message area as errors (6 s), updated only when the message
+  changes and cleared when the input turns valid or the prompt
+  closes. `prompt.error` remains the internal Enter gate. Find's
+  inline regex error is unchanged (it sits in the count slot).
 
 ## 0021 — Thin auto-hide scrollbars (sidebar, editor V+H)
 

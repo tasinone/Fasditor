@@ -2206,11 +2206,7 @@ impl Editor {
             + ui_text_width(window, input_caption(prompt.action.as_ref()), 13.0)
             + 18.0
             + 16.0
-            + 28.0
-            + prompt
-                .error
-                .as_ref()
-                .map_or(0.0, |e| ui_text_width(window, e, 12.0) + 8.0);
+            + 28.0;
         // Find row fixed chrome (the Replace row needs less, so this
         // budget governs both fields and they stay equal): bar
         // padding 24 + toggles 3×28 + row gaps 8×8 + count + label
@@ -2278,7 +2274,7 @@ impl Editor {
             window,
             cx,
         );
-        self.refresh_input_error();
+        self.refresh_input_error(cx);
     }
 
     fn open_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2374,6 +2370,7 @@ impl Editor {
     }
 
     fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown_error = self.prompt.as_ref().and_then(|p| p.error.clone());
         if let Some(state) = self.prompt.take()
             && state.kind != PromptKind::Input
         {
@@ -2387,52 +2384,84 @@ impl Editor {
         }
         self.drag_anchor = None;
         self.prompt_active_input = false;
+        // A validation error shown in the status bar must not
+        // outlive the prompt that caused it.
+        if let Some(error) = shown_error
+            && self
+                .status_message
+                .as_ref()
+                .is_some_and(|m| m.text == error)
+        {
+            self.status_message = None;
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    fn refresh_input_error(&mut self) {
-        let Some(prompt) = &mut self.prompt else {
-            return;
+    fn refresh_input_error(&mut self, cx: &mut Context<Self>) {
+        let (old_error, new_error) = {
+            let Some(prompt) = &mut self.prompt else {
+                return;
+            };
+            if prompt.kind != PromptKind::Input {
+                return;
+            }
+            let Some(action) = prompt.action.clone() else {
+                return;
+            };
+            let text = prompt.input.text.clone();
+            let new_error = match &action {
+                PromptAction::NewFile(dir) | PromptAction::NewFolder(dir) => {
+                    input_error_for_new(dir, &text)
+                }
+                PromptAction::Rename(old) => {
+                    let old_name = old
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    if text == old_name {
+                        None
+                    } else {
+                        let parent = old.parent().unwrap_or_else(|| Path::new(""));
+                        input_error_for_new(parent, &text)
+                    }
+                }
+                PromptAction::GoToLine => {
+                    if parse_line_col(&text).is_none() {
+                        Some("Enter a line number, optionally line:column.".to_string())
+                    } else {
+                        None
+                    }
+                }
+            };
+            let old_error = std::mem::replace(&mut prompt.error, new_error.clone());
+            (old_error, new_error)
         };
-        if prompt.kind != PromptKind::Input {
-            return;
+        // Validation messages live in the status bar (owner rule):
+        // show on change, clear as soon as the input becomes valid.
+        // `prompt.error` itself stays as the Enter gate.
+        match (&old_error, &new_error) {
+            (_, Some(message)) if new_error != old_error => {
+                self.set_status_message(message.clone(), true, cx)
+            }
+            (Some(old), None)
+                if self
+                    .status_message
+                    .as_ref()
+                    .is_some_and(|m| &m.text == old) =>
+            {
+                self.status_message = None;
+                cx.notify();
+            }
+            _ => {}
         }
-        let Some(action) = prompt.action.clone() else {
-            return;
-        };
-        let text = prompt.input.text.clone();
-        prompt.error = match &action {
-            PromptAction::NewFile(dir) | PromptAction::NewFolder(dir) => {
-                input_error_for_new(dir, &text)
-            }
-            PromptAction::Rename(old) => {
-                let old_name = old
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                if text == old_name {
-                    None
-                } else {
-                    let parent = old.parent().unwrap_or_else(|| Path::new(""));
-                    input_error_for_new(parent, &text)
-                }
-            }
-            PromptAction::GoToLine => {
-                if parse_line_col(&text).is_none() {
-                    Some("Enter a line number, optionally line:column.".to_string())
-                } else {
-                    None
-                }
-            }
-        };
     }
 
     fn set_prompt_error(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(prompt) = &mut self.prompt {
-            prompt.error = Some(message);
+            prompt.error = Some(message.clone());
         }
-        cx.notify();
+        self.set_status_message(message, true, cx);
     }
 
     fn confirm_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2825,7 +2854,7 @@ impl Editor {
         Some(field.chars()[range].iter().collect())
     }
 
-    fn with_active_field(&mut self, edit: impl FnOnce(&mut FieldState)) {
+    fn with_active_field(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut FieldState)) {
         if let Some(prompt) = &mut self.prompt {
             edit(prompt.field_mut());
         }
@@ -2833,7 +2862,7 @@ impl Editor {
             self.prompt.as_ref().map(|p| p.kind),
             Some(PromptKind::Input)
         ) {
-            self.refresh_input_error();
+            self.refresh_input_error(cx);
         }
     }
 
@@ -2885,9 +2914,9 @@ impl Editor {
             && !event.prefer_character_input
             && let Some(chars) = event.keystroke.key_char.clone()
         {
-            self.with_active_field(|field| field.replace_selection(&chars));
+            self.with_active_field(cx, |field| field.replace_selection(&chars));
             if kind == PromptKind::Input {
-                self.refresh_input_error();
+                self.refresh_input_error(cx);
             }
             self.schedule_find_refresh(cx);
             cx.notify();
@@ -2923,13 +2952,13 @@ impl Editor {
                 true
             }
             ("backspace", false) => {
-                self.with_active_field(|f| f.backspace());
+                self.with_active_field(cx, |f| f.backspace());
                 self.schedule_find_refresh(cx);
                 cx.notify();
                 true
             }
             ("backspace", true) => {
-                self.with_active_field(|f| {
+                self.with_active_field(cx, |f| {
                     f.anchor = word_left_index(&f.chars(), f.caret);
                     f.backspace();
                 });
@@ -2938,13 +2967,13 @@ impl Editor {
                 true
             }
             ("delete", false) => {
-                self.with_active_field(|f| f.delete_forward());
+                self.with_active_field(cx, |f| f.delete_forward());
                 self.schedule_find_refresh(cx);
                 cx.notify();
                 true
             }
             ("delete", true) => {
-                self.with_active_field(|f| {
+                self.with_active_field(cx, |f| {
                     f.anchor = word_right_index(&f.chars(), f.caret);
                     f.delete_forward();
                 });
@@ -2953,22 +2982,22 @@ impl Editor {
                 true
             }
             ("left", c) => {
-                self.with_active_field(|f| f.move_left(c, shift));
+                self.with_active_field(cx, |f| f.move_left(c, shift));
                 cx.notify();
                 true
             }
             ("right", c) => {
-                self.with_active_field(|f| f.move_right(c, shift));
+                self.with_active_field(cx, |f| f.move_right(c, shift));
                 cx.notify();
                 true
             }
             ("home", _) => {
-                self.with_active_field(|f| f.move_home(shift));
+                self.with_active_field(cx, |f| f.move_home(shift));
                 cx.notify();
                 true
             }
             ("end", _) => {
-                self.with_active_field(|f| f.move_end(shift));
+                self.with_active_field(cx, |f| f.move_end(shift));
                 cx.notify();
                 true
             }
@@ -2976,7 +3005,7 @@ impl Editor {
             // behind the prompt does not move.
             ("up", _) | ("down", _) => true,
             ("a", true) => {
-                self.with_active_field(|f| f.select_all());
+                self.with_active_field(cx, |f| f.select_all());
                 cx.notify();
                 true
             }
@@ -2992,7 +3021,7 @@ impl Editor {
             ("x", true) => {
                 if let Some(text) = self.active_field_selection_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.with_active_field(|f| f.replace_selection(""));
+                    self.with_active_field(cx, |f| f.replace_selection(""));
                     self.schedule_find_refresh(cx);
                     cx.notify();
                 }
@@ -3005,7 +3034,7 @@ impl Editor {
                     // Fields are single-line; pasted line breaks go away.
                     let single_line: String =
                         text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-                    self.with_active_field(|f| f.replace_selection(&single_line));
+                    self.with_active_field(cx, |f| f.replace_selection(&single_line));
                     self.schedule_find_refresh(cx);
                     cx.notify();
                 }
@@ -3040,7 +3069,7 @@ impl Editor {
             self.prompt.as_ref().map(|p| p.kind),
             Some(PromptKind::Input)
         ) {
-            self.refresh_input_error();
+            self.refresh_input_error(cx);
         }
         self.schedule_find_refresh(cx);
         cx.notify();
@@ -6787,15 +6816,6 @@ impl Editor {
                         0,
                         caption,
                     ));
-                if let Some(error) = &prompt.error {
-                    row = row.child(
-                        gpui::div()
-                            .flex_none()
-                            .text_size(gpui::px(12.0))
-                            .text_color(error_color)
-                            .child(gpui::SharedString::from(error.clone())),
-                    );
-                }
                 row = row.child(
                     self.prompt_icon_button(
                         cx,

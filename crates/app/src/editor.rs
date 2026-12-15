@@ -6052,7 +6052,7 @@ impl Editor {
         let total_rows = rows.len();
         let visible_rows = visible;
         let row_offset = offset;
-        let mut list = gpui::div().flex().flex_col().flex_none();
+        let mut list = gpui::div().flex().flex_col().flex_1().min_w(gpui::px(0.0));
         for (index, (node, depth)) in rows.into_iter().enumerate().skip(offset).take(visible) {
             let is_selected = self.selected_path.as_deref() == Some(node.path.as_path());
             let arrow = match (node.is_dir, node.expanded) {
@@ -6113,32 +6113,55 @@ impl Editor {
                 );
             list = list.child(row);
         }
-        let mut sidebar = sidebar.child(list);
-        // Thin auto-hide scrollbar thumb at the right edge (below the
-        // header), shown while scrolling or hovered — same visibility
-        // model and drag as the editor bars.
-        if self.sidebar_scrollbar_visible && total_rows > visible_rows {
-            let track_h = (self.viewport.1 - 30.0).max(0.0);
-            let thumb_len =
-                (track_h * visible_rows as f32 / total_rows as f32).clamp(24.0, track_h);
-            let max_offset = (total_rows - visible_rows) as f32;
-            let thumb_off =
-                (track_h - thumb_len) * (row_offset as f32 / max_offset).clamp(0.0, 1.0);
-            let alpha = if self.scrollbar_hover == Some(ScrollbarKind::Sidebar) {
-                0.7
-            } else {
-                0.45
-            };
-            sidebar = sidebar.child(
+        // Body row: the row list plus, only when the tree overflows,
+        // the 12 px scrollbar strip. The thumb is painted by a canvas
+        // from its own exact bounds — never from estimated heights —
+        // so it cannot spill below the sidebar into the status bar.
+        let mut body = gpui::div().flex().flex_1().min_h(gpui::px(0.0)).child(list);
+        if total_rows > visible_rows {
+            let hovered = self.scrollbar_hover == Some(ScrollbarKind::Sidebar);
+            let show = self.sidebar_scrollbar_visible || hovered;
+            let alpha = if hovered { 0.7 } else { 0.45 };
+            let color = muted.alpha(alpha);
+            let thumb_canvas = gpui::canvas(
+                move |_bounds, _window, _cx| {},
+                move |bounds, _state, window, _cx| {
+                    if !show {
+                        return;
+                    }
+                    let track_h = f32::from(bounds.size.height);
+                    if track_h <= 0.0 {
+                        return;
+                    }
+                    let thumb_len = (track_h * visible_rows as f32 / total_rows as f32)
+                        .clamp(SCROLLBAR_MIN_THUMB, track_h);
+                    let max_offset = (total_rows - visible_rows) as f32;
+                    let off =
+                        (track_h - thumb_len) * (row_offset as f32 / max_offset).clamp(0.0, 1.0);
+                    let thumb = gpui::Bounds::new(
+                        gpui::point(
+                            bounds.left() + gpui::px((SCROLLBAR_HIT - SCROLLBAR_THICKNESS) / 2.0),
+                            bounds.top() + gpui::px(off),
+                        ),
+                        gpui::size(gpui::px(SCROLLBAR_THICKNESS), gpui::px(thumb_len)),
+                    );
+                    let mut quad = gpui::fill(thumb, color);
+                    quad.corner_radii = gpui::Corners::all(gpui::px(3.0));
+                    window.paint_quad(quad);
+                },
+            )
+            .absolute()
+            .left(gpui::px(0.0))
+            .top(gpui::px(0.0))
+            .w(gpui::px(SCROLLBAR_HIT))
+            .h_full();
+            body = body.child(
                 gpui::div()
                     .id("sidebar-scrollbar")
-                    .absolute()
-                    .top(gpui::px(30.0 + thumb_off))
-                    .right(gpui::px(2.0))
-                    .w(gpui::px(SCROLLBAR_THICKNESS))
-                    .h(gpui::px(thumb_len))
-                    .rounded(gpui::px(3.0))
-                    .bg(muted.alpha(alpha))
+                    .flex_none()
+                    .w(gpui::px(SCROLLBAR_HIT))
+                    .h_full()
+                    .relative()
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -6148,10 +6171,11 @@ impl Editor {
                     )
                     .on_click(cx.listener(|_this, _event, _window, cx| {
                         cx.stop_propagation();
-                    })),
+                    }))
+                    .child(thumb_canvas),
             );
         }
-        sidebar
+        sidebar.child(body)
     }
 
     /// The 5 px drag handle at the sidebar's right edge (takes no layout

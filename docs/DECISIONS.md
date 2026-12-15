@@ -619,3 +619,13 @@ Consequences, accepted knowingly:
   the holder filler at the true window edge (hit-strip included);
   other columns keep theirs at their own edge. (The holder column
   itself is the owner's DECISIONS 0017 design and stays.)
+- Second follow-up (owner report): the sidebar thumb could paint
+  below the sidebar into the status bar. Root cause: its track
+  height was derived from `self.viewport.1` (active editor height,
+  refreshed in prepaint — one frame behind render and short by the
+  tab strip), so estimated offsets could overrun the real sidebar
+  box. The thumb now paints from a GPUI canvas in a 12 px strip
+  beside the row list, using its own exact layout bounds; the strip
+  is in-flow (present whenever the tree overflows), so geometry is
+  exact by construction. The status bar layout was never wrong —
+  it is its own 24 px div below the flex_1 workspace.

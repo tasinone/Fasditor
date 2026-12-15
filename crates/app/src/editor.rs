@@ -1051,6 +1051,9 @@ pub struct Editor {
     /// (drives the VS Code-style hover box; `.hover()` styles alone
     /// do not fire reliably on these divs, same as the menu pills).
     hovered_toolbar_button: Option<&'static str>,
+    /// Sidebar tree row under the mouse (drives the row hover
+    /// highlight; path-keyed so scrolling cannot stale it).
+    hovered_tree_path: Option<PathBuf>,
     /// The open sidebar context menu, when any.
     context_menu: Option<ContextMenuState>,
     /// File/folder whose delete awaits confirmation in the modal.
@@ -1232,6 +1235,7 @@ impl Editor {
             refocus_editor: false,
             hovered_close_tab: None,
             hovered_toolbar_button: None,
+            hovered_tree_path: None,
             context_menu: None,
             pending_delete: None,
             status_message: None,
@@ -6165,7 +6169,9 @@ impl Editor {
             let is_selected = self.selected_path.as_deref() == Some(node.path.as_path());
             let path = node.path.clone();
             let menu_path = path.clone();
+            let hover_path = path.clone();
             let is_dir = node.is_dir;
+            let is_hovered = self.hovered_tree_path.as_deref() == Some(node.path.as_path());
             let row = gpui::div()
                 .id(("tree-row", index))
                 .flex()
@@ -6177,9 +6183,28 @@ impl Editor {
                 .pl(gpui::px(6.0 + depth as f32 * 14.0))
                 .pr_2()
                 .cursor_pointer()
-                .bg(if is_selected { selected_bg } else { panel })
+                .bg(if is_selected {
+                    selected_bg
+                } else if is_hovered {
+                    hover_bg
+                } else {
+                    panel
+                })
                 .text_size(gpui::px(12.0))
                 .text_color(text)
+                .on_hover(cx.listener(move |this, hovered, _window, cx| {
+                    let next = if *hovered {
+                        Some(hover_path.clone())
+                    } else if this.hovered_tree_path.as_ref() == Some(&hover_path) {
+                        None
+                    } else {
+                        this.hovered_tree_path.clone()
+                    };
+                    if next != this.hovered_tree_path {
+                        this.hovered_tree_path = next;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {

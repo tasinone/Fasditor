@@ -593,6 +593,9 @@ Consequences, accepted knowingly:
   `hovered_toolbar_button` state (the `.hover()` style alone does
   not fire reliably on these divs). Glyphs unified at 16 px in both
   places, matching VS Code's codicons (tab-bar glyphs were 14 px).
+  Sidebar tree rows got the matching row hover (`ui.hover` under
+  the mouse, `ui.selected` still wins for the selected row),
+  path-keyed state like the other hovers.
 
 ## 0021 — Thin auto-hide scrollbars (sidebar, editor V+H)
 

@@ -332,21 +332,21 @@ pub static COMMANDS: &[CommandDef] = &[
     cmd(
         ToggleMatchCase,
         MenuKind::Find,
-        "Toggle Match Case",
+        "Match Case",
         Some(alt("c")),
         "Alt+C",
     ),
     cmd(
         ToggleRegex,
         MenuKind::Find,
-        "Toggle Regular Expression",
+        "Regular Expression",
         Some(alt("r")),
         "Alt+R",
     ),
     cmd(
         ToggleWholeWord,
         MenuKind::Find,
-        "Toggle Whole Word",
+        "Whole Word",
         Some(alt("w")),
         "Alt+W",
     ),
@@ -359,7 +359,7 @@ pub static COMMANDS: &[CommandDef] = &[
         "Ctrl+G",
     ),
     // View
-    cmd(Appearance, View, "Theme", None, ""),
+    cmd(Appearance, View, "Appearance", None, ""),
     sep(View),
     cmd(WordWrap, View, "Word Wrap", Some(alt("z")), "Alt+Z"),
     sep(View),

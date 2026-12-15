@@ -1133,6 +1133,8 @@ struct MenuItemRow<'a> {
     checked: bool,
     enabled: bool,
     in_flyout: bool,
+    /// Row hosts a submenu (shows the › arrow instead of a shortcut).
+    submenu: bool,
 }
 
 /// Startup data loaded once in main: preferences plus the last session.
@@ -7087,19 +7089,19 @@ impl Editor {
         row: MenuItemRow<'_>,
         index: usize,
     ) -> impl IntoElement {
-        let (id, label, shortcut_label, checked, enabled, in_flyout) = (
+        let (id, label, shortcut_label, checked, enabled, in_flyout, submenu) = (
             row.id,
             row.label,
             row.shortcut_label,
             row.checked,
             row.enabled,
             row.in_flyout,
+            row.submenu,
         );
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let dim = crate::theme::to_rgba(self.theme.ui.line_number);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
-        let accent = crate::theme::to_rgba(self.theme.ui.accent);
         let mut item = gpui::div()
             .id(("menu-item", index))
             .flex()
@@ -7107,6 +7109,7 @@ impl Editor {
             .items_center()
             .h(gpui::px(28.0))
             .px_2()
+            .rounded(gpui::px(4.0))
             .text_size(gpui::px(12.0))
             .text_color(if enabled { text } else { dim })
             .on_hover(cx.listener(move |this, hovered, _window, cx| {
@@ -7138,9 +7141,9 @@ impl Editor {
                 gpui::div()
                     .flex_none()
                     .w(gpui::px(16.0))
-                    .text_size(gpui::px(10.0))
-                    .text_color(accent)
-                    .child(gpui::SharedString::from(if checked { "●" } else { "" })),
+                    .text_size(gpui::px(12.0))
+                    .text_color(if enabled { text } else { dim })
+                    .child(gpui::SharedString::from(if checked { "✓" } else { "" })),
             )
             .child(gpui::div().flex_1().child(gpui::SharedString::from(label)))
             .child(
@@ -7148,7 +7151,11 @@ impl Editor {
                     .flex_none()
                     .text_size(gpui::px(12.0))
                     .text_color(muted)
-                    .child(gpui::SharedString::from(shortcut_label)),
+                    .child(gpui::SharedString::from(if submenu {
+                        "›"
+                    } else {
+                        shortcut_label
+                    })),
             );
         if enabled {
             item = item.cursor_pointer().hover(|style| style.bg(hover_bg));
@@ -7197,6 +7204,7 @@ impl Editor {
             .bg(panel)
             .border_1()
             .border_color(border)
+            .rounded(gpui::px(6.0))
             // Presses inside the dropdown must not reach the root handler
             // (which closes the menu on any outside press) before the
             // item's click lands.
@@ -7229,6 +7237,7 @@ impl Editor {
                     checked,
                     enabled,
                     in_flyout: false,
+                    submenu: def.id == Some(CommandId::Appearance),
                 },
                 index,
             ));
@@ -7259,6 +7268,7 @@ impl Editor {
                 .bg(panel)
                 .border_1()
                 .border_color(border)
+                .rounded(gpui::px(6.0))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|_this, _event, _window, cx| {
@@ -7286,6 +7296,7 @@ impl Editor {
                             checked: fchecked,
                             enabled: true,
                             in_flyout: true,
+                            submenu: false,
                         },
                         fly_index,
                     ));
@@ -7306,6 +7317,7 @@ impl Editor {
                         checked,
                         enabled: true,
                         in_flyout: true,
+                        submenu: false,
                     },
                     fly_index,
                 ));
@@ -7325,6 +7337,7 @@ impl Editor {
                         checked: false,
                         enabled: true,
                         in_flyout: true,
+                        submenu: false,
                     },
                     fly_index,
                 ));

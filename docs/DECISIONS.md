@@ -596,6 +596,14 @@ Consequences, accepted knowingly:
   Sidebar tree rows got the matching row hover (`ui.hover` under
   the mouse, `ui.selected` still wins for the selected row),
   path-keyed state like the other hovers.
+- Follow-up (owner request): dropdowns match the pill rounding —
+  6 px rounded card and flyout, 4 px rounded item hover; the
+  checked marker is now a ✓ checkmark in `ui.text` (was an accent
+  dot); submenu rows (Appearance) show a › arrow in the shortcut
+  slot. Find menu labels dropped "Toggle" ("Match Case", "Regular
+  Expression", "Whole Word"). Also fixed: the Appearance row's
+  registry label said "Theme", contradicting the spec — now
+  "Appearance". Context menus (sidebar right-click) unchanged.
 
 ## 0021 — Thin auto-hide scrollbars (sidebar, editor V+H)
 

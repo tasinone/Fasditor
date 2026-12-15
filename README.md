@@ -102,9 +102,9 @@ Use the release build for real work and for any speed/memory measurement — deb
 | Replace | `Ctrl+H` |
 | Replace Next | `Ctrl+Shift+1` |
 | Replace All | `Ctrl+Alt+Enter` |
-| Toggle Match Case | `Alt+C` |
-| Toggle Regular Expression | `Alt+R` |
-| Toggle Whole Word | `Alt+W` |
+| Match Case | `Alt+C` |
+| Regular Expression | `Alt+R` |
+| Whole Word | `Alt+W` |
 | Go to Line… | `Ctrl+G` |
 
 ### View

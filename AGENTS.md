@@ -194,7 +194,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
 - **Find Next** (`F3`), **Find Previous** (`Shift+F3`)
 - **Replace** (`Ctrl+H`): opens Replace mode with the replace field focused
 - **Replace Next** (`Ctrl+Shift+1`), **Replace All** (`Ctrl+Alt+Enter`)
-- **Toggle Match Case** (`Alt+C`), **Toggle Regular Expression** (`Alt+R`), **Toggle Whole Word** (`Alt+W`)
+- **Match Case** (`Alt+C`), **Regular Expression** (`Alt+R`), **Whole Word** (`Alt+W`)
 - **Go to Line…** (`Ctrl+G`): prompt bar input mode; accepts `line` or `line:column`
 
 **View**

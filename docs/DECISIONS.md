@@ -669,3 +669,20 @@ Consequences, accepted knowingly:
   overlapped the caret's column-0 position. It now starts at the
   text edge (`text_left`), aligned with where text and the caret
   begin; the right end and the filler continuation are unchanged.
+
+## 0022 — Tree level reloads preserve expanded folders
+
+**Date:** 2026-12-15
+**Status:** Accepted (owner bug report)
+
+- Root-level rename/delete/create (and Save As into the root)
+  collapsed every expanded folder: reloading the root level
+  replaced `tree_roots` with fresh nodes (`expanded: false`), while
+  subfolder reloads only replaced that folder's children and so
+  appeared to work. Root cause was in `apply_tree_entries`, not in
+  the operations. Reloads now carry expansion (and already-loaded
+  children) over for surviving paths (`carry_expansion`, both the
+  root and per-folder branches — the latter also preserves expanded
+  grandchild folders). Expanded folders whose children were never
+  loaded are queued for a load. Intentional resets (Open/Close
+  Folder, Collapse All) are unchanged.

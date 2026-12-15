@@ -299,6 +299,79 @@ fn find_node_mut<'a>(nodes: &'a mut [TreeNode], path: &Path) -> Option<&'a mut T
     None
 }
 
+/// Carry expanded state (and already-loaded children) from old nodes
+/// into fresh nodes with matching paths, so reloading one tree level
+/// (root rename/delete/create, or a folder's reload) never collapses
+/// folders the user opened. Expanded folders whose children were
+/// never loaded are queued in `to_load` so their level still loads.
+fn carry_expansion(old: &mut [TreeNode], nodes: &mut [TreeNode], to_load: &mut Vec<PathBuf>) {
+    for node in nodes {
+        let Some(position) = old.iter().position(|old| old.path == node.path) else {
+            continue;
+        };
+        let old = &mut old[position];
+        if old.expanded {
+            node.expanded = true;
+            node.children = old.children.take();
+            if node.children.is_none() && !to_load.contains(&node.path) {
+                to_load.push(node.path.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod carry_expansion_tests {
+    use super::*;
+
+    fn node(path: &str, expanded: bool, children: Option<Vec<TreeNode>>) -> TreeNode {
+        TreeNode {
+            path: PathBuf::from(path),
+            name: path.to_string(),
+            is_dir: true,
+            expanded,
+            children,
+        }
+    }
+
+    #[test]
+    fn expanded_folder_keeps_state_and_loaded_children() {
+        let mut old = vec![node("a", true, Some(vec![node("a/child", false, None)]))];
+        let mut fresh = vec![node("a", false, None), node("b", false, None)];
+        let mut to_load = Vec::new();
+        carry_expansion(&mut old, &mut fresh, &mut to_load);
+        assert!(fresh[0].expanded);
+        assert_eq!(
+            fresh[0].children.as_ref().map(|children| children.len()),
+            Some(1)
+        );
+        assert!(!fresh[1].expanded);
+        assert!(to_load.is_empty());
+    }
+
+    #[test]
+    fn expanded_without_children_is_queued_for_load() {
+        let mut old = vec![node("a", true, None)];
+        let mut fresh = vec![node("a", false, None)];
+        let mut to_load = vec![PathBuf::from("a")];
+        carry_expansion(&mut old, &mut fresh, &mut to_load);
+        assert!(fresh[0].expanded);
+        // Already queued (e.g. by session restore): not duplicated.
+        assert_eq!(to_load, vec![PathBuf::from("a")]);
+    }
+
+    #[test]
+    fn collapsed_and_missing_paths_are_untouched() {
+        let mut old = vec![node("a", false, Some(vec![node("a/x", true, None)]))];
+        let mut fresh = vec![node("a", false, None), node("new", false, None)];
+        let mut to_load = Vec::new();
+        carry_expansion(&mut old, &mut fresh, &mut to_load);
+        assert!(!fresh[0].expanded);
+        assert!(fresh[0].children.is_none());
+        assert!(to_load.is_empty());
+    }
+}
+
 fn collect_expanded(nodes: &[TreeNode], out: &mut Vec<PathBuf>) {
     for node in nodes {
         if node.is_dir && node.expanded {
@@ -1756,11 +1829,16 @@ impl Editor {
         self.pending_expand.retain(|path| !to_load.contains(path));
         match parent {
             None => {
+                let mut old_roots = std::mem::take(&mut self.tree_roots);
+                carry_expansion(&mut old_roots, &mut nodes, &mut to_load);
                 self.tree_roots = nodes;
                 self.tree_loaded = true;
             }
             Some(parent) => {
                 if let Some(node) = find_node_mut(&mut self.tree_roots, &parent) {
+                    if let Some(mut old_children) = node.children.take() {
+                        carry_expansion(&mut old_children, &mut nodes, &mut to_load);
+                    }
                     node.children = Some(nodes);
                 }
             }

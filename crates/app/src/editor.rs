@@ -2444,12 +2444,7 @@ impl Editor {
             (_, Some(message)) if new_error != old_error => {
                 self.set_status_message(message.clone(), true, cx)
             }
-            (Some(old), None)
-                if self
-                    .status_message
-                    .as_ref()
-                    .is_some_and(|m| &m.text == old) =>
-            {
+            (Some(old), None) if self.status_message.as_ref().is_some_and(|m| &m.text == old) => {
                 self.status_message = None;
                 cx.notify();
             }
@@ -6056,30 +6051,69 @@ impl Editor {
                 // The active-line band over the filler: the editor's
                 // own band ends at the column edge, so continue it to
                 // the window edge (under the scrollbar thumb below).
+                // The row walk mirrors the paint pass exactly — same
+                // per-group wrap width, same raw scroll start, folded
+                // lines skipped uncounted — and only runs for the
+                // active group, like the band itself. The previous
+                // walk went through clamped_scroll/step_visual, which
+                // wrap at the ACTIVE group's width, so in a split view
+                // the segment counts drifted and the continuation
+                // floated rows away from the real band.
                 if let Some(last_index) = self.groups.len().checked_sub(1)
+                    && last_index == self.active_group
                     && let Some(document) = self.groups[last_index].document()
+                    && document.selection.is_empty()
                 {
-                    let vh = self.groups[last_index].viewport.1;
+                    let wrap = self.settings.word_wrap;
+                    let line_count = document.buffer.line_count();
+                    let last_line = line_count.saturating_sub(1);
+                    let max_chars = if wrap {
+                        self.wrap_max_chars_at(
+                            last_index,
+                            line_count,
+                            self.groups[last_index].viewport.0,
+                        )
+                    } else {
+                        0
+                    };
                     let line_height = self.line_height();
-                    let visible_rows = (vh / line_height) as usize;
+                    let visible_rows =
+                        ((self.groups[last_index].viewport.1 / line_height).ceil() as usize).max(1);
                     let caret_line = document.buffer.line_of(document.selection.head());
-                    let (mut line, mut seg) = self.clamped_scroll(document);
-                    let mut active_row = None;
-                    for row in 0..visible_rows {
+                    let mut line = document.scroll_line.min(last_line);
+                    let mut seg = document.scroll_seg;
+                    let mut row = 0usize;
+                    let mut active: Option<(usize, usize)> = None;
+                    while row < visible_rows && line <= last_line {
+                        if document.is_hidden_line(line) {
+                            line += 1;
+                            seg = 0;
+                            continue;
+                        }
+                        let segments = segments_of(document, line, wrap, max_chars);
+                        if segments.is_empty() {
+                            line += 1;
+                            seg = 0;
+                            continue;
+                        }
+                        let first_seg = seg.min(segments.len() - 1);
                         if line == caret_line {
-                            active_row = Some(row);
+                            active = Some((row, segments.len() - first_seg));
                             break;
                         }
-                        (line, seg) = self.step_visual(document, line, seg, 1);
+                        row += segments.len() - first_seg;
+                        line += 1;
+                        seg = 0;
                     }
-                    if let Some(row) = active_row {
+                    if let Some((first_row, seg_count)) = active {
+                        let height_rows = seg_count.min(visible_rows - first_row);
                         filler = filler.child(
                             gpui::div()
                                 .absolute()
                                 .left(gpui::px(0.0))
-                                .top(gpui::px(row as f32 * line_height))
+                                .top(gpui::px(first_row as f32 * line_height))
                                 .w_full()
-                                .h(gpui::px(line_height))
+                                .h(gpui::px(height_rows as f32 * line_height))
                                 .bg(active_line),
                         );
                     }

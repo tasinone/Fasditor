@@ -703,6 +703,17 @@ Consequences, accepted knowingly:
   overlapped the caret's column-0 position. It now starts at the
   text edge (`text_left`), aligned with where text and the caret
   begin; the right end and the filler continuation are unchanged.
+- Sixth follow-up (owner report): the filler continuation floated a
+  few rows above the real band. Its row walk used
+  `clamped_scroll`/`step_visual`, which wrap at the active group's
+  width, while the paint pass wraps each column at its own width —
+  in a split view the segment counts between scroll-top and caret
+  drifted apart. It also painted for the rightmost group even when
+  inactive, where the editor draws no band at all. The walk now
+  mirrors the paint pass exactly (per-group wrap width, raw scroll
+  start, folded lines skipped uncounted, active-group and
+  empty-selection gates) and covers every visible segment row of
+  the caret line, not just the first.
 
 ## 0022 — Tree level reloads preserve expanded folders
 

@@ -252,6 +252,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
 - Line numbers have a fixed minimum width (two digits) so the gutter does not jump at 10 lines, and the active line number is highlighted.
 - Code folding, with arrows that appear only on gutter hover.
 - Zoom changes only the code area.
+- Thin (6 px) auto-hide scrollbars: vertical on the sidebar and editor, horizontal on the editor (wrap off). They appear while scrolling or hovered, hide about a second after, and the thumbs can be dragged (DECISIONS 0021).
 
 ### Files
 

@@ -61,6 +61,8 @@ pub const TEXT_PADDING: f32 = 8.0;
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;
 /// Tab strip height.
 pub const TAB_STRIP_HEIGHT: f32 = 30.0;
+/// Width of the fixed tab-bar icon holder at the workspace's right edge.
+pub const TAB_HOLDER_WIDTH: f32 = 88.0;
 
 /// Hash of a line's text, font size and highlight runs, used as the cache key.
 /// Runs are `(byte length, syntax kind)` segments covering the line; `None`
@@ -162,6 +164,9 @@ pub struct Document {
     /// Tree edits made while a parse is running (the tree is checked out
     /// then); applied to the returned tree before the next parse.
     pending_tree_edits: Vec<tree_sitter::InputEdit>,
+    /// `(history revision, longest line chars)` for the horizontal
+    /// scrollbar, refreshed lazily in prepaint when the revision moved.
+    longest_cache: Option<(u64, usize)>,
 }
 
 impl Document {
@@ -189,6 +194,7 @@ impl Document {
             spans_revision: None,
             parse_in_flight: false,
             pending_tree_edits: Vec::new(),
+            longest_cache: None,
         }
     }
 
@@ -908,6 +914,49 @@ impl Group {
     }
 }
 
+/// Which auto-hide scrollbar a kind refers to: the sidebar tree, or an
+/// editor column's vertical / horizontal bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollbarKind {
+    Sidebar,
+    EditorV(usize),
+    EditorH(usize),
+}
+
+impl ScrollbarKind {
+    fn slot(self) -> usize {
+        match self {
+            ScrollbarKind::Sidebar => 0,
+            ScrollbarKind::EditorV(_) => 1,
+            ScrollbarKind::EditorH(_) => 2,
+        }
+    }
+}
+
+/// An in-progress scrollbar drag: mouse position and scroll value at
+/// grab time; moves map the delta through the track ratio.
+#[derive(Clone, Copy)]
+struct ScrollbarDrag {
+    kind: ScrollbarKind,
+    start_pos: f32,
+    start_scroll: f32,
+}
+
+/// Thumb (offset, length) in px along each track; `None` when the
+/// content fits the viewport and no bar is needed.
+pub(crate) struct EditorScrollbarGeometry {
+    pub vertical: Option<(f32, f32)>,
+    pub horizontal: Option<(f32, f32)>,
+}
+
+/// Visual thumb width/height; the hit strip is wider.
+pub(crate) const SCROLLBAR_THICKNESS: f32 = 6.0;
+const SCROLLBAR_HIT: f32 = 12.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+/// How long a scrollbar stays after the last scroll/hover before hiding
+/// (one finite timer per wake, the DECISIONS 0005 pattern).
+const SCROLLBAR_HIDE_MS: u64 = 1200;
+
 /// Plain-text tooltip view (title-bar split icon at the group limit).
 struct TextTooltip {
     text: gpui::SharedString,
@@ -1018,6 +1067,17 @@ pub struct Editor {
     /// coordinates), refreshed every frame by the title bar's
     /// prepaint listener; the dropdown anchors to these.
     menu_title_xs: std::rc::Rc<[std::cell::Cell<f32>; 5]>,
+    /// Auto-hide scrollbar visibility (sidebar / editor vertical /
+    /// editor horizontal), woken by scrolling or hover.
+    sidebar_scrollbar_visible: bool,
+    editor_scrollbar_v_visible: bool,
+    editor_scrollbar_h_visible: bool,
+    /// Per-kind wake generations; a hide timer only fires for its own.
+    scrollbar_seqs: [u64; 3],
+    /// Scrollbar currently under the mouse, if any.
+    scrollbar_hover: Option<ScrollbarKind>,
+    /// Scrollbar being dragged, if any.
+    scrollbar_drag: Option<ScrollbarDrag>,
     /// Whether the Appearance flyout is shown (while View is open).
     appearance_open: bool,
     /// Whether the About modal is up.
@@ -1180,6 +1240,12 @@ impl Editor {
                 std::cell::Cell::new(0.0),
                 std::cell::Cell::new(0.0),
             ]),
+            sidebar_scrollbar_visible: false,
+            editor_scrollbar_v_visible: false,
+            editor_scrollbar_h_visible: false,
+            scrollbar_seqs: [0, 0, 0],
+            scrollbar_hover: None,
+            scrollbar_drag: None,
             appearance_open: false,
             about_open: false,
             close_window_pending: false,
@@ -4743,6 +4809,7 @@ impl Editor {
             let max = count_visible(&self.tree_roots).saturating_sub(1);
             let next = (self.tree_scroll_line as f32 - dy).clamp(0.0, max as f32) as usize;
             self.tree_scroll_line = next;
+            self.wake_scrollbar(ScrollbarKind::Sidebar, cx);
             cx.notify();
             return;
         }
@@ -4763,6 +4830,7 @@ impl Editor {
                 if let Some(document) = self.document_mut() {
                     Self::scroll_visual_by(document, max_chars, steps);
                 }
+                self.wake_scrollbar(ScrollbarKind::EditorV(self.active_group), cx);
             }
             cx.notify();
             return;
@@ -4808,6 +4876,333 @@ impl Editor {
                 raw
             };
         }
+        if horizontal != 0.0 {
+            self.wake_scrollbar(ScrollbarKind::EditorH(self.active_group), cx);
+        }
+        if vertical != 0.0 {
+            self.wake_scrollbar(ScrollbarKind::EditorV(self.active_group), cx);
+        }
+        cx.notify();
+    }
+
+    fn group_document_mut(&mut self, group_index: usize) -> Option<&mut Document> {
+        let group = self.groups.get_mut(group_index)?;
+        match group.tabs.get_mut(group.active).map(|tab| &mut tab.state) {
+            Some(TabState::Ready(document)) => Some(document),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scrollbar_hover_kind(&self) -> Option<ScrollbarKind> {
+        self.scrollbar_hover
+    }
+
+    /// Whether the tab-bar icon holder is drawn (any group has tabs).
+    pub(crate) fn tab_holder_shown(&self) -> bool {
+        self.groups.iter().any(|group| !group.tabs.is_empty())
+    }
+
+    pub(crate) fn is_last_group(&self, group_index: usize) -> bool {
+        group_index + 1 == self.groups.len()
+    }
+
+    pub(crate) fn scrollbar_visible(&self, kind: ScrollbarKind) -> bool {
+        match kind {
+            ScrollbarKind::Sidebar => self.sidebar_scrollbar_visible,
+            ScrollbarKind::EditorV(_) => self.editor_scrollbar_v_visible,
+            ScrollbarKind::EditorH(_) => self.editor_scrollbar_h_visible,
+        }
+    }
+
+    fn set_scrollbar_visible(&mut self, kind: ScrollbarKind, visible: bool) {
+        match kind {
+            ScrollbarKind::Sidebar => self.sidebar_scrollbar_visible = visible,
+            ScrollbarKind::EditorV(_) => self.editor_scrollbar_v_visible = visible,
+            ScrollbarKind::EditorH(_) => self.editor_scrollbar_h_visible = visible,
+        }
+    }
+
+    /// Show a scrollbar and (re)start its hide countdown. The countdown
+    /// is one finite timer task per wake (DECISIONS 0005 pattern); while
+    /// the mouse hovers the bar the timer leaves it shown, and leaving
+    /// wakes it again so the fade-out restarts then.
+    fn wake_scrollbar(&mut self, kind: ScrollbarKind, cx: &mut Context<Self>) {
+        let slot = kind.slot();
+        self.scrollbar_seqs[slot] += 1;
+        let seq = self.scrollbar_seqs[slot];
+        if !self.scrollbar_visible(kind) {
+            self.set_scrollbar_visible(kind, true);
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(SCROLLBAR_HIDE_MS))
+                .await;
+            this.update(cx, |view, cx| {
+                if view.scrollbar_seqs[slot] == seq && view.scrollbar_hover != Some(kind) {
+                    view.set_scrollbar_visible(kind, false);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Refresh a group's longest-line cache when its buffer revision
+    /// moved (called from the element prepaint, so scrolling frames
+    /// reuse the cached value).
+    pub(crate) fn refresh_scrollbar_longest(&mut self, group_index: usize) {
+        if self.settings.word_wrap {
+            return;
+        }
+        let Some(document) = self.group_document_mut(group_index) else {
+            return;
+        };
+        let revision = document.history.revision();
+        if document
+            .longest_cache
+            .is_some_and(|(cached, _)| cached == revision)
+        {
+            return;
+        }
+        let last = document.buffer.line_count().saturating_sub(1);
+        let mut longest = 0usize;
+        for line in 0..=last {
+            let bounds = document.buffer.line_content_bounds(line);
+            longest = longest.max(bounds.end - bounds.start);
+        }
+        document.longest_cache = Some((revision, longest));
+    }
+
+    /// Thumb offset/length along each track for one editor column.
+    /// Vertical uses logical lines (an approximation under wrap/folds,
+    /// where the bar is indicative rather than exact).
+    pub(crate) fn editor_scrollbar_geometry(&self, group_index: usize) -> EditorScrollbarGeometry {
+        let empty = EditorScrollbarGeometry {
+            vertical: None,
+            horizontal: None,
+        };
+        let Some(group) = self.groups.get(group_index) else {
+            return empty;
+        };
+        let Some(document) = group.document() else {
+            return empty;
+        };
+        let (vw, vh) = group.viewport;
+        if vw <= 0.0 || vh <= 0.0 {
+            return empty;
+        }
+        let total = document.buffer.line_count();
+        let visible_rows = ((vh / self.line_height()).max(1.0)) as usize;
+        let vertical = (total > visible_rows).then(|| {
+            let thumb = (vh * visible_rows as f32 / total as f32).clamp(SCROLLBAR_MIN_THUMB, vh);
+            let ratio =
+                (document.scroll_line as f32 / (total - visible_rows) as f32).clamp(0.0, 1.0);
+            ((vh - thumb) * ratio, thumb)
+        });
+        let horizontal = if self.settings.word_wrap {
+            None
+        } else {
+            let text_x0 = self.gutter_width_for(group_index, total) + TEXT_PADDING;
+            let view_px = vw - text_x0;
+            match document.longest_cache {
+                Some((_, longest)) if view_px > 0.0 => {
+                    let content_px = TEXT_PADDING + longest as f32 * self.advance();
+                    (content_px > view_px).then(|| {
+                        let thumb =
+                            (view_px * view_px / content_px).clamp(SCROLLBAR_MIN_THUMB, view_px);
+                        let ratio = (document.scroll_x / (content_px - view_px)).clamp(0.0, 1.0);
+                        ((view_px - thumb) * ratio, thumb)
+                    })
+                }
+                _ => None,
+            }
+        };
+        EditorScrollbarGeometry {
+            vertical,
+            horizontal,
+        }
+    }
+
+    /// Which scrollbar (if any) sits under a window-space point: the
+    /// 12 px strips at the sidebar's and each editor column's far
+    /// edges, but only where the content actually overflows.
+    fn scrollbar_hover_at(&self, position: gpui::Point<gpui::Pixels>) -> Option<ScrollbarKind> {
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        if self.sidebar_visible
+            && x >= self.sidebar_width - SCROLLBAR_HIT
+            && x < self.sidebar_width
+            && y >= TITLE_BAR_HEIGHT + 30.0
+            && y < TITLE_BAR_HEIGHT + self.viewport.1
+            && count_visible(&self.tree_roots)
+                > (((self.viewport.1 - 30.0) / 24.0).max(1.0) as usize)
+        {
+            return Some(ScrollbarKind::Sidebar);
+        }
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width + 5.0
+        } else {
+            0.0
+        };
+        let mut col_x = sidebar_w;
+        // Window right edge when the icon holder is drawn: the last
+        // column's vertical strip lives there (over the holder's
+        // filler), not at its own right edge.
+        let holder_edge = self.tab_holder_shown().then(|| {
+            sidebar_w
+                + self
+                    .groups
+                    .iter()
+                    .map(|group| group.viewport.0)
+                    .sum::<f32>()
+                + TAB_HOLDER_WIDTH
+        });
+        for (index, group) in self.groups.iter().enumerate() {
+            let origin_y = TITLE_BAR_HEIGHT
+                + if self.strip_shown(index) {
+                    TAB_STRIP_HEIGHT
+                } else {
+                    0.0
+                };
+            let (vw, vh) = group.viewport;
+            if self.is_last_group(index)
+                && let Some(edge) = holder_edge
+                && vw > 0.0
+                && x >= edge - SCROLLBAR_HIT
+                && x < edge
+                && y >= origin_y
+                && y < origin_y + vh
+                && self.editor_scrollbar_geometry(index).vertical.is_some()
+            {
+                return Some(ScrollbarKind::EditorV(index));
+            }
+            if vw > 0.0 && x >= col_x && x < col_x + vw && y >= origin_y && y < origin_y + vh {
+                let geometry = self.editor_scrollbar_geometry(index);
+                let line_count = group.document().map_or(1, |d| d.buffer.line_count());
+                let gutter = self.gutter_width_for(index, line_count);
+                if y >= origin_y + vh - SCROLLBAR_HIT
+                    && x >= col_x + gutter
+                    && geometry.horizontal.is_some()
+                {
+                    return Some(ScrollbarKind::EditorH(index));
+                }
+                if x >= col_x + vw - SCROLLBAR_HIT
+                    && geometry.vertical.is_some()
+                    && !(self.is_last_group(index) && holder_edge.is_some())
+                {
+                    return Some(ScrollbarKind::EditorV(index));
+                }
+            }
+            col_x += vw;
+        }
+        None
+    }
+
+    fn begin_scrollbar_drag(
+        &mut self,
+        kind: ScrollbarKind,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let group_document = |editor: &Self, group: usize| {
+            editor
+                .groups
+                .get(group)
+                .and_then(|group| group.document())
+                .map(|document| (document.scroll_line as f32, document.scroll_x))
+        };
+        let (start_pos, start_scroll) = match kind {
+            ScrollbarKind::Sidebar => (f32::from(position.y), self.tree_scroll_line as f32),
+            ScrollbarKind::EditorV(group) => (
+                f32::from(position.y),
+                group_document(self, group).map_or(0.0, |(line, _)| line),
+            ),
+            ScrollbarKind::EditorH(group) => (
+                f32::from(position.x),
+                group_document(self, group).map_or(0.0, |(_, scroll_x)| scroll_x),
+            ),
+        };
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            kind,
+            start_pos,
+            start_scroll,
+        });
+        self.scrollbar_hover = Some(kind);
+        self.wake_scrollbar(kind, cx);
+    }
+
+    fn scrollbar_drag_move(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        let pos = match drag.kind {
+            ScrollbarKind::EditorH(_) => f32::from(position.x),
+            _ => f32::from(position.y),
+        };
+        let delta = pos - drag.start_pos;
+        match drag.kind {
+            ScrollbarKind::Sidebar => {
+                let track = self.viewport.1 - 30.0;
+                let total = count_visible(&self.tree_roots) as f32;
+                if track > 0.0 && total > 0.0 {
+                    let visible = ((self.viewport.1 - 30.0) / 24.0).max(1.0);
+                    let max_line = (total - visible).max(0.0);
+                    self.tree_scroll_line =
+                        (drag.start_scroll + delta * total / track).clamp(0.0, max_line) as usize;
+                }
+            }
+            ScrollbarKind::EditorV(group_index) => {
+                let vh = self
+                    .groups
+                    .get(group_index)
+                    .map_or(0.0, |group| group.viewport.1);
+                if vh > 0.0
+                    && let Some(document) = self.group_document_mut(group_index)
+                {
+                    let total = document.buffer.line_count();
+                    if total > 0 {
+                        let last = total - 1;
+                        let raw = (drag.start_scroll + delta * total as f32 / vh)
+                            .clamp(0.0, last as f32) as usize;
+                        let current = document.scroll_line;
+                        document.scroll_line = if raw < current {
+                            document.visible_line_backward(raw)
+                        } else if raw > current {
+                            document.visible_line_forward(raw)
+                        } else {
+                            raw
+                        };
+                        document.scroll_seg = 0;
+                    }
+                }
+            }
+            ScrollbarKind::EditorH(group_index) => {
+                let info = self.groups.get(group_index).and_then(|group| {
+                    group.document().map(|document| {
+                        (
+                            group.viewport.0,
+                            self.gutter_width_for(group_index, document.buffer.line_count()),
+                            document.longest_cache.map(|(_, longest)| longest),
+                        )
+                    })
+                });
+                if let Some((vw, gutter, Some(longest))) = info {
+                    let text_x0 = gutter + TEXT_PADDING;
+                    let view_px = vw - text_x0;
+                    let content_px = TEXT_PADDING + longest as f32 * self.advance();
+                    if view_px > 0.0 && content_px > view_px {
+                        let longest_px = text_x0 + longest as f32 * self.advance();
+                        if let Some(document) = self.group_document_mut(group_index) {
+                            let next = drag.start_scroll + delta * content_px / view_px;
+                            document.scroll_x = fasditor_core::clamp_scroll_x(next, longest_px, vw);
+                        }
+                    }
+                }
+            }
+        }
+        self.wake_scrollbar(drag.kind, cx);
         cx.notify();
     }
 
@@ -5013,6 +5408,13 @@ impl Editor {
         }
         // Pressing another column focuses its group before anything else.
         self.focus_group_at(f32::from(event.position.x), f32::from(event.position.y));
+        // A press on a scrollbar strip starts a thumb drag instead of
+        // placing the caret (the sidebar thumb stops propagation
+        // itself; this covers the painted editor bars).
+        if let Some(kind) = self.scrollbar_hover_at(event.position) {
+            self.begin_scrollbar_drag(kind, event.position, cx);
+            return;
+        }
         let (origin_x, origin_y) = self.editor_origin();
         let rel_x = f32::from(event.position.x) - origin_x;
         let rel_y = f32::from(event.position.y) - origin_y;
@@ -5435,7 +5837,7 @@ impl Editor {
             .flex()
             .flex_col()
             .flex_none()
-            .w(gpui::px(88.0))
+            .w(gpui::px(TAB_HOLDER_WIDTH))
             .h_full()
             .child(
                 gpui::div()
@@ -5450,7 +5852,50 @@ impl Editor {
                     .border_color(border)
                     .child(actions),
             )
-            .child(gpui::div().flex_1().w_full().bg(editor_bg))
+            .child({
+                let mut filler = gpui::div().flex_1().w_full().bg(editor_bg).relative();
+                // The rightmost column's vertical thumb lives here, at
+                // the true window edge over the filler — painting it at
+                // that column's own right edge left an 88 px editor-
+                // coloured gap that read as a minimap reserve.
+                if let Some(last_index) = self.groups.len().checked_sub(1) {
+                    let geometry = self.editor_scrollbar_geometry(last_index);
+                    let hovered = self.scrollbar_hover == Some(ScrollbarKind::EditorV(last_index));
+                    if (self.editor_scrollbar_v_visible || hovered)
+                        && let Some((offset, len)) = geometry.vertical
+                    {
+                        let alpha = if hovered { 0.7 } else { 0.45 };
+                        filler = filler.child(
+                            gpui::div()
+                                .id("editor-scrollbar-v")
+                                .absolute()
+                                .top(gpui::px(offset))
+                                .right(gpui::px(1.0))
+                                .w(gpui::px(SCROLLBAR_THICKNESS))
+                                .h(gpui::px(len))
+                                .rounded(gpui::px(3.0))
+                                .bg(dim.alpha(alpha))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(
+                                        move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_scrollbar_drag(
+                                                ScrollbarKind::EditorV(last_index),
+                                                event.position,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .on_click(cx.listener(|_this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                })),
+                        );
+                    }
+                }
+                filler
+            })
     }
 
     /// The sidebar: header (project name, collapse-all button) over the lazy
@@ -5478,6 +5923,7 @@ impl Editor {
             .w(gpui::px(self.sidebar_width))
             .h_full()
             .overflow_hidden()
+            .relative()
             .bg(panel)
             .child(
                 gpui::div()
@@ -5603,6 +6049,9 @@ impl Editor {
         let offset = self
             .tree_scroll_line
             .min(rows.len().saturating_sub(visible));
+        let total_rows = rows.len();
+        let visible_rows = visible;
+        let row_offset = offset;
         let mut list = gpui::div().flex().flex_col().flex_none();
         for (index, (node, depth)) in rows.into_iter().enumerate().skip(offset).take(visible) {
             let is_selected = self.selected_path.as_deref() == Some(node.path.as_path());
@@ -5664,7 +6113,45 @@ impl Editor {
                 );
             list = list.child(row);
         }
-        sidebar.child(list)
+        let mut sidebar = sidebar.child(list);
+        // Thin auto-hide scrollbar thumb at the right edge (below the
+        // header), shown while scrolling or hovered — same visibility
+        // model and drag as the editor bars.
+        if self.sidebar_scrollbar_visible && total_rows > visible_rows {
+            let track_h = (self.viewport.1 - 30.0).max(0.0);
+            let thumb_len =
+                (track_h * visible_rows as f32 / total_rows as f32).clamp(24.0, track_h);
+            let max_offset = (total_rows - visible_rows) as f32;
+            let thumb_off =
+                (track_h - thumb_len) * (row_offset as f32 / max_offset).clamp(0.0, 1.0);
+            let alpha = if self.scrollbar_hover == Some(ScrollbarKind::Sidebar) {
+                0.7
+            } else {
+                0.45
+            };
+            sidebar = sidebar.child(
+                gpui::div()
+                    .id("sidebar-scrollbar")
+                    .absolute()
+                    .top(gpui::px(30.0 + thumb_off))
+                    .right(gpui::px(2.0))
+                    .w(gpui::px(SCROLLBAR_THICKNESS))
+                    .h(gpui::px(thumb_len))
+                    .rounded(gpui::px(3.0))
+                    .bg(muted.alpha(alpha))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.begin_scrollbar_drag(ScrollbarKind::Sidebar, event.position, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(|_this, _event, _window, cx| {
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        sidebar
     }
 
     /// The 5 px drag handle at the sidebar's right edge (takes no layout
@@ -7570,6 +8057,18 @@ impl Render for Editor {
                         this.gutter_hover = hovered;
                         cx.notify();
                     }
+                    let scrollbar_hover = this.scrollbar_hover_at(event.position);
+                    if scrollbar_hover != this.scrollbar_hover {
+                        let previous = this.scrollbar_hover;
+                        this.scrollbar_hover = scrollbar_hover;
+                        if let Some(kind) = scrollbar_hover {
+                            this.wake_scrollbar(kind, cx);
+                        } else if let Some(kind) = previous {
+                            this.wake_scrollbar(kind, cx);
+                        }
+                        cx.notify();
+                    }
+                    this.scrollbar_drag_move(event.position, cx);
                     this.group_drag_move(x, cx);
                     this.divider_move(x, cx);
                     this.mouse_drag(event.position, cx);
@@ -7578,12 +8077,15 @@ impl Render for Editor {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
-                    let was_dragging = this.divider_dragging || this.drag_anchor.is_some();
+                    let was_dragging = this.divider_dragging
+                        || this.drag_anchor.is_some()
+                        || this.scrollbar_drag.is_some();
                     let was_divider_drag = this.divider_dragging;
                     let was_group_drag = this.group_drag.is_some();
                     this.divider_dragging = false;
                     this.drag_anchor = None;
                     this.group_drag = None;
+                    this.scrollbar_drag = None;
                     if was_divider_drag {
                         this.save_settings_now();
                     }

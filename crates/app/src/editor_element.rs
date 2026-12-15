@@ -10,13 +10,14 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    InspectorElementId, LayoutId, PathBuilder, Pixels, SharedString, Style, TextAlign, TextRun,
-    Window, fill, point, px, relative, size,
+    App, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler, Entity,
+    GlobalElementId, InspectorElementId, LayoutId, PathBuilder, Pixels, SharedString, Style,
+    TextAlign, TextRun, Window, fill, point, px, relative, size,
 };
 
 use crate::editor::{
-    CARET_WIDTH, Editor, EditorStateView, TEXT_PADDING, line_height_for, line_key,
+    CARET_WIDTH, Editor, EditorStateView, SCROLLBAR_THICKNESS, ScrollbarKind, TEXT_PADDING,
+    line_height_for, line_key,
 };
 
 pub struct EditorElement {
@@ -96,6 +97,7 @@ impl Element for EditorElement {
         let group = self.group;
         self.editor.update(cx, |editor, _cx| {
             editor.on_resize(width, height, group);
+            editor.refresh_scrollbar_longest(group);
         });
     }
 
@@ -571,6 +573,56 @@ impl Element for EditorElement {
                     cx,
                 )
                 .ok();
+        }
+
+        // Pass 3: auto-hide scrollbar thumbs, painted last so nothing
+        // shows through them. A bar draws while it is woken (scrolling)
+        // or hovered, and only where the content overflows.
+        let scrollbar_editor = self.editor.read(cx);
+        let geometry = scrollbar_editor.editor_scrollbar_geometry(self.group);
+        let hover = scrollbar_editor.scrollbar_hover_kind();
+        let paint_thumb = |window: &mut Window, thumb_bounds: Bounds<Pixels>, hovered: bool| {
+            let alpha = if hovered { 0.7 } else { 0.45 };
+            let mut quad = fill(thumb_bounds, line_number.alpha(alpha));
+            quad.corner_radii = Corners::all(px(3.0));
+            window.paint_quad(quad);
+        };
+        // The rightmost column's vertical thumb is drawn by the tab-bar
+        // holder at the window edge (see tab_bar_actions), not here.
+        let holder_thumb =
+            scrollbar_editor.tab_holder_shown() && scrollbar_editor.is_last_group(self.group);
+        if !holder_thumb
+            && (scrollbar_editor.scrollbar_visible(ScrollbarKind::EditorV(self.group))
+                || hover == Some(ScrollbarKind::EditorV(self.group)))
+            && let Some((offset, len)) = geometry.vertical
+        {
+            paint_thumb(
+                window,
+                Bounds::new(
+                    point(
+                        bounds.right() - px(SCROLLBAR_THICKNESS) - px(1.0),
+                        bounds.top() + px(offset),
+                    ),
+                    size(px(SCROLLBAR_THICKNESS), px(len)),
+                ),
+                hover == Some(ScrollbarKind::EditorV(self.group)),
+            );
+        }
+        if (scrollbar_editor.scrollbar_visible(ScrollbarKind::EditorH(self.group))
+            || hover == Some(ScrollbarKind::EditorH(self.group)))
+            && let Some((offset, len)) = geometry.horizontal
+        {
+            paint_thumb(
+                window,
+                Bounds::new(
+                    point(
+                        bounds.left() + gutter + px(TEXT_PADDING) + px(offset),
+                        bounds.bottom() - px(SCROLLBAR_THICKNESS) - px(1.0),
+                    ),
+                    size(px(len), px(SCROLLBAR_THICKNESS)),
+                ),
+                hover == Some(ScrollbarKind::EditorH(self.group)),
+            );
         }
     }
 }

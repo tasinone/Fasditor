@@ -586,3 +586,36 @@ Consequences, accepted knowingly:
   fallback. Also per owner: the active tab's label weight returns
   to **Normal** (accent colour kept); menu titles stay SemiBold.
   AGENTS.md section 8 fonts line updated.
+
+## 0021 — Thin auto-hide scrollbars (sidebar, editor V+H)
+
+**Date:** 2026-12-15
+**Status:** Accepted (owner request)
+
+- The sidebar tree and each editor column get a **6 px** scrollbar
+  thumb (12 px hit strip), shown only while scrolling or while the
+  mouse hovers it, hiding 1.2 s after the last activity. Visibility
+  is woken from the existing wheel handlers and the root mouse-move
+  hover hit-test; the hide is one finite timer per wake (DECISIONS
+  0005 pattern, per-kind generation counters) — no idle timers, no
+  polling. Thumbs are draggable (mouse down in the strip, root
+  mouse-move/up drive the drag, same pattern as the sidebar divider).
+- Editor bars are painted quads in the element pass (last, so text
+  never shows through); the sidebar thumb is an absolute div so it
+  can stop propagation on its own press. Colour derives from the
+  theme's `lineNumber` / `textMuted` keys at 45% alpha (70% hovered)
+  — no new theme keys, no hard-coded palette.
+- Geometry: vertical uses logical lines (exact without wrap/folds,
+  indicative with them); horizontal (wrap off only) uses a
+  per-document longest-line cache keyed by history revision,
+  refreshed in prepaint so scroll frames never rescan the file.
+- Keyboard-driven scrolling (typing past the viewport, Page Up/Down)
+  does not wake the bars yet — wheel, hover and drag only. Noted as
+  a possible follow-up, not a bug.
+- Follow-up (owner report): the rightmost column's thumb painted at
+  that column's own right edge floated 88 px in from the window edge,
+  over the icon holder's editor-coloured filler — reading as a
+  minimap reserve. The last column's vertical thumb now paints in
+  the holder filler at the true window edge (hit-strip included);
+  other columns keep theirs at their own edge. (The holder column
+  itself is the owner's DECISIONS 0017 design and stays.)

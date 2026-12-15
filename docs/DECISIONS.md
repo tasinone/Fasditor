@@ -645,3 +645,11 @@ Consequences, accepted knowingly:
   as `menu_title_xs`); the estimate remains only as a
   pre-first-frame fallback. At max scroll the last tab now ends
   flush at the holder's left edge.
+- Fourth follow-up (owner report): with the thumb fixed at the
+  window edge, the active-line highlight still stopped at the
+  editor column's edge (the holder filler), reading as not filling
+  to the edge. The holder filler now also paints the rightmost
+  column's active-line band continuation (row found by the same
+  `clamped_scroll`/`step_visual` walk the editor uses, so wrap and
+  folds stay aligned), under the scrollbar thumb. Non-rightmost
+  columns are unchanged: their band correctly ends at the divider.

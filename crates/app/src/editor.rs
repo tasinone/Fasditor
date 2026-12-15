@@ -5767,6 +5767,7 @@ impl Editor {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let border = crate::theme::to_rgba(self.theme.ui.border);
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+        let active_line = crate::theme::to_rgba(self.theme.ui.active_line);
         let live_icon: &[u8] = if self.live_server.is_some() {
             include_bytes!("../../../assets/icons/stop.svg")
         } else {
@@ -5930,6 +5931,37 @@ impl Editor {
             )
             .child({
                 let mut filler = gpui::div().flex_1().w_full().bg(editor_bg).relative();
+                // The active-line band over the filler: the editor's
+                // own band ends at the column edge, so continue it to
+                // the window edge (under the scrollbar thumb below).
+                if let Some(last_index) = self.groups.len().checked_sub(1)
+                    && let Some(document) = self.groups[last_index].document()
+                {
+                    let vh = self.groups[last_index].viewport.1;
+                    let line_height = self.line_height();
+                    let visible_rows = (vh / line_height) as usize;
+                    let caret_line = document.buffer.line_of(document.selection.head());
+                    let (mut line, mut seg) = self.clamped_scroll(document);
+                    let mut active_row = None;
+                    for row in 0..visible_rows {
+                        if line == caret_line {
+                            active_row = Some(row);
+                            break;
+                        }
+                        (line, seg) = self.step_visual(document, line, seg, 1);
+                    }
+                    if let Some(row) = active_row {
+                        filler = filler.child(
+                            gpui::div()
+                                .absolute()
+                                .left(gpui::px(0.0))
+                                .top(gpui::px(row as f32 * line_height))
+                                .w_full()
+                                .h(gpui::px(line_height))
+                                .bg(active_line),
+                        );
+                    }
+                }
                 // The rightmost column's vertical thumb lives here, at
                 // the true window edge over the filler — painting it at
                 // that column's own right edge left an 88 px editor-

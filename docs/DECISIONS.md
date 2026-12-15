@@ -604,6 +604,33 @@ Consequences, accepted knowingly:
   Expression", "Whole Word"). Also fixed: the Appearance row's
   registry label said "Theme", contradicting the spec — now
   "Appearance". Context menus (sidebar right-click) unchanged.
+- Follow-up (owner request): Find/Replace prompt bar restructured
+  VS Code-style — toggles + match count on the left, and a
+  right-aligned block holding label + fixed-width (320 px) field +
+  buttons. Both fields share the width and start at the same x
+  (68 px right-justified label slots; a 68 px spacer before the
+  Find row's close button compensates for the wider Replace
+  buttons, 84 px fixed each; prev/next stay 28 px icon buttons).
+  Field char budgets now derive from the fixed width, not the
+  window width (the window-minus-chrome estimate is gone for these
+  two fields; Input mode unchanged). Prev/Next are 84 px text
+  buttons like Replace/Replace All (were ▲▼ icon buttons); the ×
+  close keeps its own separated column at the right edge (the
+  Replace row leaves that column empty, keeping fields aligned).
+  Follow-up (owner request): both fields now stretch (`flex_1`)
+  to fill the block rather than a fixed 320 px — equal widths
+  because trailing button groups total the same in both rows; the
+  big gap before × is gone (standard 8 px gap; the compensating
+  spacer moved to the Replace row's trailing column). Char budgets
+  are window-derived again (measured chrome), as before the fixed
+  width. Correction (owner report): with stretched fields, the
+  Find row's left block (toggles + count) made its field shorter
+  than the Replace field — trailing-width spacers equalize only
+  the right side. Both rows now live in ONE shared right block
+  (the horizontal structure is label + field + buttons in each
+  row), so the left side cannot affect either field: widths and
+  left edges match by construction. Budget chrome total is
+  unchanged (same fixed elements, regrouped).
 
 ## 0021 — Thin auto-hide scrollbars (sidebar, editor V+H)
 

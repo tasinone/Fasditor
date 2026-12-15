@@ -2199,7 +2199,7 @@ impl Editor {
         let advance = (ui_text_width(window, "x", 13.0) * 1.08).max(1.0);
         let budget = |chrome: f32| -> usize { (((vw - chrome) / advance) as usize).clamp(8, 400) };
         let Some(prompt) = &self.prompt else {
-            return (budget(220.0), budget(380.0), budget(380.0));
+            return (budget(220.0), budget(514.0), budget(514.0));
         };
         // Bar padding 2×12 + field border/padding 18 belong to every row.
         let input_chrome = 24.0
@@ -2211,6 +2211,11 @@ impl Editor {
                 .error
                 .as_ref()
                 .map_or(0.0, |e| ui_text_width(window, e, 12.0) + 8.0);
+        // Find row fixed chrome (the Replace row needs less, so this
+        // budget governs both fields and they stay equal): bar
+        // padding 24 + toggles 3×28 + row gaps 8×8 + count + label
+        // slot 68 + Prev/Next 2×84 + close 28 + field border/padding
+        // 18. Both fields stretch to fill what is left.
         let count_w = match &prompt.search_error {
             Some(error) => ui_text_width(window, error, 12.0),
             None => ui_text_width(
@@ -2223,20 +2228,11 @@ impl Editor {
                 12.0,
             ),
         };
-        let find_chrome =
-            24.0 + ui_text_width(window, "Find:", 13.0) + count_w + 84.0 + 84.0 + 64.0 + 18.0;
-        let replace_chrome = 24.0
-            + ui_text_width(window, "Replace:", 13.0)
-            + ui_text_width(window, "Replace", 12.0)
-            + 18.0
-            + ui_text_width(window, "Replace All", 12.0)
-            + 18.0
-            + 24.0
-            + 18.0;
+        let find_chrome = 24.0 + 84.0 + 64.0 + count_w + 68.0 + 84.0 + 84.0 + 28.0 + 18.0;
         (
             budget(input_chrome),
             budget(find_chrome),
-            budget(replace_chrome),
+            budget(find_chrome),
         )
     }
 
@@ -5804,7 +5800,15 @@ impl Editor {
                             cx.stop_propagation();
                             this.close_tab(group_index, index, window, cx);
                         }))
-                        .child(gpui::SharedString::from(if hovered { "×" } else { "•" })),
+                        .child(if hovered {
+                            gpui::svg()
+                                .data(include_bytes!("../../../assets/icons/x.svg"))
+                                .size(gpui::px(12.0))
+                                .text_color(muted)
+                                .into_any_element()
+                        } else {
+                            gpui::SharedString::from("•").into_any_element()
+                        }),
                 );
             } else {
                 item = item.child(
@@ -5821,7 +5825,12 @@ impl Editor {
                             cx.stop_propagation();
                             this.close_tab(group_index, index, window, cx);
                         }))
-                        .child(gpui::SharedString::from("×")),
+                        .child(
+                            gpui::svg()
+                                .data(include_bytes!("../../../assets/icons/x.svg"))
+                                .size(gpui::px(12.0))
+                                .text_color(muted),
+                        ),
                 );
             }
             row = row.child(item);
@@ -6705,7 +6714,7 @@ impl Editor {
         &self,
         cx: &mut Context<Self>,
         id: &'static str,
-        label: &str,
+        content: impl IntoElement,
         on_click: impl Fn(&mut Editor, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
@@ -6721,7 +6730,7 @@ impl Editor {
             .text_size(gpui::px(12.0))
             .text_color(muted)
             .on_click(cx.listener(move |this, _event, window, cx| on_click(this, window, cx)))
-            .child(gpui::SharedString::from(label.to_string()))
+            .child(content)
     }
 
     fn prompt_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6787,18 +6796,59 @@ impl Editor {
                             .child(gpui::SharedString::from(error.clone())),
                     );
                 }
-                row = row.child(self.prompt_icon_button(
-                    cx,
-                    "prompt-close",
-                    "×",
-                    |this, window, cx| {
-                        this.close_prompt(window, cx);
-                    },
-                ));
+                row = row.child(
+                    self.prompt_icon_button(
+                        cx,
+                        "prompt-close",
+                        gpui::svg()
+                            .data(include_bytes!("../../../assets/icons/x.svg"))
+                            .size(gpui::px(14.0))
+                            .text_color(muted),
+                        |this, window, cx| {
+                            this.close_prompt(window, cx);
+                        },
+                    ),
+                );
                 bar = bar.child(row);
             }
             PromptKind::Find | PromptKind::Replace => {
-                // Find row: field, count/error, toggles Aa .* ab, prev/next, close.
+                // Find/Replace layout: toggles + count/error on the
+                // left, and ONE shared right block holding both rows
+                // (label + stretching field + buttons per row), so
+                // the fields always have the same width and left
+                // edge whatever the left side contains. All four
+                // action buttons share one 84 px text-button style;
+                // the Replace row's trailing spacer sits under the
+                // Find row's × column.
+                let text_button = |cx: &mut Context<Self>,
+                                   id: &'static str,
+                                   text: &str,
+                                   on_click: fn(
+                    &mut Editor,
+                    &mut Window,
+                    &mut Context<Self>,
+                )| {
+                    let border = crate::theme::to_rgba(self.theme.ui.border);
+                    let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
+                    gpui::div()
+                        .id(id)
+                        .flex_none()
+                        .h(gpui::px(24.0))
+                        .w(gpui::px(84.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(border)
+                        .bg(editor_bg)
+                        .cursor_pointer()
+                        .text_size(gpui::px(12.0))
+                        .text_color(text_color)
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            on_click(this, window, cx);
+                        }))
+                        .child(gpui::SharedString::from(text.to_string()))
+                };
                 let count_text = match &prompt.search_error {
                     Some(error) => gpui::div()
                         .flex_none()
@@ -6823,21 +6873,127 @@ impl Editor {
                         )))
                         .into_any_element(),
                 };
+                let find_row =
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_none()
+                                .w(gpui::px(68.0))
+                                .justify_end()
+                                .child(label("Find:")),
+                        )
+                        .child(gpui::div().flex().flex_1().min_w(gpui::px(0.0)).child(
+                            self.field_view(
+                                cx,
+                                &prompt.find,
+                                self.prompt_active_input
+                                    && prompt.active == PromptFieldKind::Search,
+                                find_avail,
+                                1,
+                                "Find:",
+                            ),
+                        ))
+                        .child(text_button(
+                            cx,
+                            "prompt-prev",
+                            "Prev",
+                            |this, window, cx| {
+                                window.focus(&this.prompt_handle, cx);
+                                this.prompt_active_input = true;
+                                this.find_nav(false, cx);
+                            },
+                        ))
+                        .child(text_button(
+                            cx,
+                            "prompt-next",
+                            "Next",
+                            |this, window, cx| {
+                                window.focus(&this.prompt_handle, cx);
+                                this.prompt_active_input = true;
+                                this.find_nav(true, cx);
+                            },
+                        ))
+                        .child(
+                            self.prompt_icon_button(
+                                cx,
+                                "prompt-close",
+                                gpui::svg()
+                                    .data(include_bytes!("../../../assets/icons/x.svg"))
+                                    .size(gpui::px(14.0))
+                                    .text_color(muted),
+                                |this, window, cx| {
+                                    this.close_prompt(window, cx);
+                                },
+                            ),
+                        );
+                let mut right_block = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_w(gpui::px(0.0))
+                    .child(find_row);
+
+                if prompt.kind == PromptKind::Replace {
+                    let replace_row = gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_none()
+                                .w(gpui::px(68.0))
+                                .justify_end()
+                                .child(label("Replace:")),
+                        )
+                        .child(gpui::div().flex().flex_1().min_w(gpui::px(0.0)).child(
+                            self.field_view(
+                                cx,
+                                &prompt.replace,
+                                self.prompt_active_input
+                                    && prompt.active == PromptFieldKind::Replace,
+                                replace_avail,
+                                2,
+                                "Replace:",
+                            ),
+                        ))
+                        .child(text_button(
+                            cx,
+                            "prompt-replace-one",
+                            "Replace",
+                            |this, window, cx| {
+                                window.focus(&this.prompt_handle, cx);
+                                this.prompt_active_input = true;
+                                this.replace_current(cx);
+                            },
+                        ))
+                        .child(text_button(
+                            cx,
+                            "prompt-replace-all",
+                            "Replace All",
+                            |this, window, cx| {
+                                window.focus(&this.prompt_handle, cx);
+                                this.prompt_active_input = true;
+                                this.replace_all_matches(cx);
+                            },
+                        ))
+                        // Empty counterpart of the Find row's × column,
+                        // keeping both fields' left edges aligned.
+                        .child(gpui::div().flex_none().w(gpui::px(28.0)));
+                    right_block = right_block.child(replace_row);
+                }
                 let row = gpui::div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_2()
                     .w_full()
-                    .child(label("Find:"))
-                    .child(self.field_view(
-                        cx,
-                        &prompt.find,
-                        self.prompt_active_input && prompt.active == PromptFieldKind::Search,
-                        find_avail,
-                        1,
-                        "Find:",
-                    ))
-                    .child(count_text)
                     .child(self.prompt_toggle_button(
                         cx,
                         "prompt-toggle-case",
@@ -6859,77 +7015,9 @@ impl Editor {
                         prompt.whole_word,
                         2,
                     ))
-                    .child(
-                        self.prompt_icon_button(cx, "prompt-prev", "▲", |this, window, cx| {
-                            window.focus(&this.prompt_handle, cx);
-                            this.prompt_active_input = true;
-                            this.find_nav(false, cx);
-                        }),
-                    )
-                    .child(
-                        self.prompt_icon_button(cx, "prompt-next", "▼", |this, window, cx| {
-                            window.focus(&this.prompt_handle, cx);
-                            this.prompt_active_input = true;
-                            this.find_nav(true, cx);
-                        }),
-                    )
-                    .child(self.prompt_icon_button(
-                        cx,
-                        "prompt-close",
-                        "×",
-                        |this, window, cx| {
-                            this.close_prompt(window, cx);
-                        },
-                    ));
+                    .child(gpui::div().mt(gpui::px(4.0)).child(count_text))
+                    .child(right_block);
                 bar = bar.child(row);
-
-                if prompt.kind == PromptKind::Replace {
-                    let button =
-                        |cx: &mut Context<Self>, id: &'static str, text: &str, all: bool| {
-                            let border = crate::theme::to_rgba(self.theme.ui.border);
-                            let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
-                            gpui::div()
-                                .id(id)
-                                .flex_none()
-                                .h(gpui::px(24.0))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .border_1()
-                                .border_color(border)
-                                .bg(editor_bg)
-                                .cursor_pointer()
-                                .text_size(gpui::px(12.0))
-                                .text_color(text_color)
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    window.focus(&this.prompt_handle, cx);
-                                    this.prompt_active_input = true;
-                                    if all {
-                                        this.replace_all_matches(cx);
-                                    } else {
-                                        this.replace_current(cx);
-                                    }
-                                }))
-                                .child(gpui::SharedString::from(text.to_string()))
-                        };
-                    let replace_row = gpui::div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .w_full()
-                        .child(label("Replace:"))
-                        .child(self.field_view(
-                            cx,
-                            &prompt.replace,
-                            self.prompt_active_input && prompt.active == PromptFieldKind::Replace,
-                            replace_avail,
-                            2,
-                            "Replace:",
-                        ))
-                        .child(button(cx, "prompt-replace-one", "Replace", false))
-                        .child(button(cx, "prompt-replace-all", "Replace All", true));
-                    bar = bar.child(replace_row);
-                }
             }
         }
         bar.into_any_element()

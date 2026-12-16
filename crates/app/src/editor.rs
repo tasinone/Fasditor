@@ -1443,6 +1443,11 @@ impl Editor {
             group_drag: None,
         };
         editor.restore_session(session, cx);
+        // Sidebar starts closed and opens with a folder: visible only
+        // when a project folder was restored (opening one later also
+        // shows it, in open_folder). The toggle still works anytime.
+        editor.sidebar_visible = editor.project_root.is_some();
+        editor.settings.sidebar_visible = editor.sidebar_visible;
         if let Some(path) = path {
             editor.open_path(path, cx);
         }
@@ -8716,6 +8721,44 @@ impl Editor {
     }
 
     /// Centered muted one-liner for the empty / loading / error states.
+    /// Empty-editor welcome list (VS Code style): the three ways to
+    /// get a file in, centred, labels left and shortcuts right.
+    fn welcome_view(&self) -> gpui::Div {
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let dim = crate::theme::to_rgba(self.theme.ui.line_number);
+        let mut list = gpui::div().flex().flex_col().gap_3().w(gpui::px(300.0));
+        for (label, shortcut) in [
+            ("New File", "Ctrl + N"),
+            ("Open File", "Ctrl + O"),
+            ("Open Folder", "Ctrl + Shift + O"),
+        ] {
+            list = list.child(
+                gpui::div()
+                    .flex()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        gpui::div()
+                            .text_size(gpui::px(FONT_SIZE))
+                            .text_color(muted)
+                            .child(gpui::SharedString::from(label)),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(gpui::px(FONT_SIZE))
+                            .text_color(dim)
+                            .child(gpui::SharedString::from(shortcut)),
+                    ),
+            );
+        }
+        gpui::div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(list)
+    }
+
     fn message_view(&self, text: &str) -> gpui::Div {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         gpui::div()
@@ -8819,9 +8862,7 @@ impl Render for Editor {
                 EditorStateView::Ready(_, _) => {
                     column.child(body.child(EditorElement::new(entity.clone(), group_index)))
                 }
-                EditorStateView::Hint => column.child(body.child(self.message_view(
-                    "No file open. Ctrl+O opens a file, Ctrl+N a new tab, Ctrl+Shift+O a folder.",
-                ))),
+                EditorStateView::Hint => column.child(body.child(self.welcome_view())),
                 EditorStateView::Loading => column.child(body.child(self.message_view("Loading…"))),
                 EditorStateView::Error { path, error } => {
                     let message = match error {

@@ -57,7 +57,7 @@ impl gpui::AssetSource for EmbeddedAssets {
 /// must not strand the window off-screen), else a centered default.
 fn restored_bounds(cx: &App, saved: Option<&fasditor_core::SessionWindow>) -> WindowBounds {
     let Some(saved) = saved else {
-        return WindowBounds::Windowed(Bounds::centered(None, size(px(900.0), px(600.0)), cx));
+        return WindowBounds::Windowed(Bounds::centered(None, size(px(1250.0), px(780.0)), cx));
     };
     let size = size(px(saved.width.max(760.0)), px(saved.height.max(420.0)));
     let centre = (saved.x + saved.width / 2.0, saved.y + saved.height / 2.0);

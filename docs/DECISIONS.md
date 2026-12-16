@@ -66,6 +66,13 @@ no GPUI) and `crates/app` (GPUI binary named `fasditor`).
 
 `fasditor-app` depends on `fasditor-core` for the shared editing and file types.
 
+- Follow-up (owner request): first-window defaults are now
+  1250×780 (was 900×600), the sidebar starts closed and opens
+  automatically when a folder is open/restored (manual toggle
+  still anytime), and the empty editor shows a centred VS
+  Code-style shortcut list (New File / Open File / Open Folder
+  with their shortcuts).
+
 ## 0004 — Undo history cap: 16 MB of stored text
 
 **Date:** 2026-12-10

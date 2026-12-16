@@ -202,8 +202,89 @@ pub fn is_enabled(language: Language) -> bool {
 /// calls it from a background task.
 pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
     let (tree, mut spans) = parse_language(language, text, old_tree);
+    if is_enabled(language)
+        && let Some(root) = tree.as_ref().map(|tree| tree.root_node())
+    {
+        let mut errors = Vec::new();
+        collect_error_ranges(root, &mut errors);
+        if !errors.is_empty() {
+            fallback_error_lines(language, text, &errors, &mut spans);
+        }
+    }
     resolve_overlaps(&mut spans);
     (tree, spans)
+}
+
+/// Byte ranges of the outermost ERROR nodes (pruning branches with no error,
+/// so valid files cost one `has_error` call at the root).
+fn collect_error_ranges(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize)>) {
+    if !node.has_error() {
+        return;
+    }
+    if node.is_error() {
+        if node.end_byte() > node.start_byte() {
+            out.push((node.start_byte(), node.end_byte()));
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_error_ranges(child, out);
+    }
+}
+
+/// Re-highlight lines intersecting an ERROR node as standalone lines and
+/// append those spans after the whole-file ones (which keep priority).
+/// Incomplete code on one line (`<div class=`, `const x =`) makes
+/// tree-sitter's error recovery swallow following lines into a structure
+/// whose tokens the query no longer captures, so their colours changed while
+/// typing; parsed on their own those lines highlight normally.
+fn fallback_error_lines(
+    language: Language,
+    text: &str,
+    errors: &[(usize, usize)],
+    out: &mut Vec<Span>,
+) {
+    const MAX_FALLBACK_LINES: usize = 100;
+    let bytes = text.as_bytes();
+    let mut extra = Vec::new();
+    let mut error_index = 0usize;
+    let mut done = 0usize;
+    let mut line_start = 0usize;
+    loop {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |offset| line_start + offset);
+        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        while error_index < errors.len() && errors[error_index].1 <= line_start {
+            error_index += 1;
+        }
+        let intersects = error_index < errors.len()
+            && errors[error_index].0 < content_end
+            && errors[error_index].1 > line_start;
+        if intersects && content_end > line_start && done < MAX_FALLBACK_LINES {
+            let line_text = &text[line_start..content_end];
+            let (_, local) = parse_language(language, line_text, None);
+            for mut span in local {
+                span.start += line_start;
+                span.end += line_start;
+                extra.push(span);
+            }
+            done += 1;
+        }
+        if line_end >= text.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    if !extra.is_empty() {
+        out.extend(extra);
+        out.sort_by_key(|span| span.start);
+    }
 }
 
 /// Dispatch to the language's parser, returning raw spans in query-priority
@@ -346,16 +427,90 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
     feature = "lang-json",
     feature = "lang-markdown"
 ))]
+type QueryCache = std::collections::HashMap<&'static str, std::sync::Arc<Vec<tree_sitter::Query>>>;
+
+#[cfg(any(
+    feature = "lang-html",
+    feature = "lang-css",
+    feature = "lang-javascript",
+    feature = "lang-typescript",
+    feature = "lang-python",
+    feature = "lang-xml",
+    feature = "lang-php",
+    feature = "lang-json",
+    feature = "lang-markdown"
+))]
+static QUERY_CACHE: std::sync::OnceLock<std::sync::Mutex<QueryCache>> = std::sync::OnceLock::new();
+
+/// Compiled queries per grammar/query set, built once per process: `Query::new`
+/// is expensive and used to run on every parse (and every error-line fallback
+/// parse), so caching it removes that cost from the background thread.
+#[cfg(any(
+    feature = "lang-html",
+    feature = "lang-css",
+    feature = "lang-javascript",
+    feature = "lang-typescript",
+    feature = "lang-python",
+    feature = "lang-xml",
+    feature = "lang-php",
+    feature = "lang-json",
+    feature = "lang-markdown"
+))]
+fn queries_for(
+    cache_key: &'static str,
+    grammar_name: &str,
+    language: &tree_sitter::Language,
+    sources: &[&str],
+) -> std::sync::Arc<Vec<tree_sitter::Query>> {
+    let cache = QUERY_CACHE.get_or_init(|| std::sync::Mutex::new(QueryCache::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(queries) = guard.get(cache_key)
+    {
+        return queries.clone();
+    }
+    let mut compiled = Vec::new();
+    for source in sources {
+        match tree_sitter::Query::new(language, source) {
+            Ok(query) => compiled.push(query),
+            Err(error) => {
+                eprintln!("Fasditor: {grammar_name} highlight query is invalid: {error}")
+            }
+        }
+    }
+    let compiled = std::sync::Arc::new(compiled);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, compiled.clone());
+    }
+    compiled
+}
+
+/// Parse with one grammar and its bundled highlight query, optionally followed
+/// by override queries (later sources win). An override span suppresses a
+/// lower-priority span over the exact same byte range — the common case for
+/// re-colouring one token kind — and the stable sort by start then puts the
+/// winning span first for the painter's first-span-wins segmentation.
+#[cfg(any(
+    feature = "lang-html",
+    feature = "lang-css",
+    feature = "lang-javascript",
+    feature = "lang-typescript",
+    feature = "lang-python",
+    feature = "lang-xml",
+    feature = "lang-php",
+    feature = "lang-json",
+    feature = "lang-markdown"
+))]
 fn parse_with_query(
     language: &tree_sitter::Language,
     grammar_name: &str,
     query_sources: &[&str],
     text: &str,
     old_tree: Option<Tree>,
+    cache_key: &'static str,
 ) -> (Option<Tree>, Vec<Span>) {
     // Safety valve: never collect more spans than this per parse.
     const MAX_SPANS: usize = 2_000_000;
-    use tree_sitter::{Parser, Query, QueryCursor};
+    use tree_sitter::{Parser, QueryCursor};
 
     let mut parser = Parser::new();
     if parser.set_language(language).is_err() {
@@ -367,22 +522,16 @@ fn parse_with_query(
     };
     let root = tree.root_node();
     let mut spans: Vec<Span> = Vec::new();
+    let queries = queries_for(cache_key, grammar_name, language, query_sources);
     // Highest priority (last source) first, so its spans claim their ranges.
-    for query_source in query_sources.iter().rev() {
-        let query = match Query::new(language, query_source) {
-            Ok(query) => query,
-            Err(error) => {
-                eprintln!("Fasditor: {grammar_name} highlight query is invalid: {error}");
-                continue;
-            }
-        };
+    for query in queries.iter().rev() {
         let capture_keys: Vec<Option<SyntaxKey>> = query
             .capture_names()
             .iter()
             .map(|name| key_for_capture(name))
             .collect();
         let mut cursor = QueryCursor::new();
-        for query_match in cursor.matches(&query, root, text.as_bytes()) {
+        for query_match in cursor.matches(query, root, text.as_bytes()) {
             for capture in query_match.captures {
                 if let Some(key) = capture_keys[capture.index as usize] {
                     let span = Span {
@@ -444,6 +593,7 @@ fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         &[tree_sitter_html::HIGHLIGHTS_QUERY],
         text,
         old_tree,
+        "html",
     )
 }
 
@@ -466,6 +616,7 @@ fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         &[tree_sitter_css::HIGHLIGHTS_QUERY, OVERRIDE],
         text,
         old_tree,
+        "css",
     )
 }
 
@@ -500,6 +651,7 @@ fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Sp
         ],
         text,
         old_tree,
+        "js",
     )
 }
 
@@ -531,7 +683,7 @@ fn parse_typescript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Sp
     #[cfg(feature = "lang-javascript")]
     sources.insert(0, tree_sitter_javascript::HIGHLIGHT_QUERY);
     sources.push(TS_OVERRIDE);
-    parse_with_query(&language, "TypeScript", &sources, text, old_tree)
+    parse_with_query(&language, "TypeScript", &sources, text, old_tree, "ts")
 }
 
 #[cfg(feature = "lang-typescript")]
@@ -544,7 +696,7 @@ fn parse_tsx(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         sources.insert(0, tree_sitter_javascript::HIGHLIGHT_QUERY);
     }
     sources.push(TS_OVERRIDE);
-    parse_with_query(&language, "TSX", &sources, text, old_tree)
+    parse_with_query(&language, "TSX", &sources, text, old_tree, "tsx")
 }
 
 #[cfg(feature = "lang-python")]
@@ -591,6 +743,7 @@ fn parse_python(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>)
         ],
         text,
         old_tree,
+        "python",
     )
 }
 
@@ -614,7 +767,7 @@ fn parse_xml(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         (PI (PITarget) @keyword)
     "#;
     let language = tree_sitter::Language::new(tree_sitter_xml::LANGUAGE_XML);
-    parse_with_query(&language, "XML", &[QUERY], text, old_tree)
+    parse_with_query(&language, "XML", &[QUERY], text, old_tree, "xml")
 }
 
 #[cfg(feature = "lang-php")]
@@ -626,6 +779,7 @@ fn parse_php(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         &[tree_sitter_php::HIGHLIGHTS_QUERY],
         text,
         old_tree,
+        "php",
     )
 }
 
@@ -644,6 +798,7 @@ fn parse_json(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         &[tree_sitter_json::HIGHLIGHTS_QUERY, OVERRIDE],
         text,
         old_tree,
+        "json",
     )
 }
 
@@ -663,6 +818,7 @@ fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span
         &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
         text,
         old_tree,
+        "md-block",
     );
     if let Some(tree) = &tree {
         let inline_language = tree_sitter::Language::new(tree_sitter_md::INLINE_LANGUAGE);
@@ -678,6 +834,7 @@ fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span
                 &[tree_sitter_md::HIGHLIGHT_QUERY_INLINE],
                 slice,
                 None,
+                "md-inline",
             );
             for span in &mut inline_spans {
                 span.start += start;
@@ -723,6 +880,39 @@ mod tests {
         assert!(has(12, 13, SyntaxKey::String), "attribute value");
         assert!(has(17, 27, SyntaxKey::Comment), "comment");
         assert!(has(29, 32, SyntaxKey::Tag), "closing tag name");
+    }
+
+    #[test]
+    fn html_incomplete_tag_keeps_next_lines_coloured() {
+        // Repro: typing `<div class=` on its own line made tree-sitter-html
+        // swallow the next line into the open attribute as an ERROR, so its
+        // `div` and `class` painted plain. The error fallback recovers them.
+        let text = "      <div class=\n      <div class=\"header-center\">\n        <div class=\"status-pill\">\n";
+        let (_, spans) = parse(Language::Html, text, None);
+        let line1_start = text.find("      <div class=\"").expect("line 1");
+        let line1 = "      <div class=\"header-center\">";
+        let runs = line_runs(&spans, line1, line1_start);
+        assert_eq!(
+            runs,
+            vec![
+                (6, None),
+                (1, Some(SyntaxKey::Punctuation)),
+                (3, Some(SyntaxKey::Tag)),
+                (1, None),
+                (5, Some(SyntaxKey::Attribute)),
+                (2, None),
+                (13, Some(SyntaxKey::String)),
+                (1, None),
+                (1, Some(SyntaxKey::Punctuation)),
+            ],
+            "{runs:?}"
+        );
+        // The following intact tag keeps its normal colours too.
+        let line2 = "        <div class=\"status-pill\">";
+        let line2_start = text.find(line2).expect("line 2");
+        let runs2 = line_runs(&spans, line2, line2_start);
+        assert!(runs2.contains(&(3, Some(SyntaxKey::Tag))));
+        assert!(runs2.contains(&(5, Some(SyntaxKey::Attribute))));
     }
 
     #[test]
@@ -1229,6 +1419,24 @@ mod js_tests {
             }
             line_start += line.len() + 1;
         }
+    }
+
+    #[test]
+    fn js_incomplete_line_keeps_following_line_coloured() {
+        // Typing an unfinished `const x =` line made tree-sitter's error
+        // recovery fold the next declaration into its assignment, so the
+        // following line's `const` keyword lost its colour.
+        let text = "const a = 1;\nconst x = \nconst b = 2;\n";
+        let (_, spans) = parse(Language::JavaScript, text, None);
+        let line_start = text.find("const b = 2;").expect("line 2");
+        let runs = line_runs(&spans, "const b = 2;", line_start);
+        assert_eq!(
+            runs.first(),
+            Some(&(5, Some(SyntaxKey::Keyword))),
+            "{runs:?}"
+        );
+        assert!(runs.contains(&(1, Some(SyntaxKey::Operator))), "{runs:?}");
+        assert!(runs.contains(&(1, Some(SyntaxKey::Number))), "{runs:?}");
     }
 
     #[test]

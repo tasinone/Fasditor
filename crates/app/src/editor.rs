@@ -1226,8 +1226,9 @@ pub struct Editor {
     tab_restore: std::collections::HashMap<u64, (usize, usize)>,
     /// Last seen window rectangle (refreshed every render), for session saves.
     window_bounds: Option<fasditor_core::SessionWindow>,
-    /// False in `--new-window` instances: they start blank and must
-    /// not persist `session.json` (see StartupData::fresh_window).
+    /// False in `--new-window` instances: they start blank and do
+    /// not persist `session.json` during their life (see
+    /// StartupData::fresh_window); they write once on close.
     persist_session: bool,
     /// The open title-bar menu, when any.
     open_menu: Option<MenuKind>,
@@ -1303,8 +1304,9 @@ pub struct StartupData {
     pub session: fasditor_core::Session,
     /// True for instances started via File > New Window
     /// (`--new-window`): start blank (no session restore — the
-    /// session passed is empty) and never write `session.json`, so
-    /// the new window cannot clobber the main window's saved state.
+    /// session passed is empty) and stay silent in `session.json`
+    /// during their life, writing it once on close so the last
+    /// window closed wins (see save_session_on_close).
     pub fresh_window: bool,
 }
 
@@ -1553,6 +1555,16 @@ impl Editor {
         if !self.persist_session {
             return;
         }
+        crate::settings::save_session(&self.current_session());
+    }
+
+    /// Session write as the window actually closes. Normal instances
+    /// have been saving on every change and simply write once more
+    /// with fresh bounds; fresh (`--new-window`) instances stay
+    /// silent during their life and write exactly this once, so
+    /// the last window closed is the session the next launch
+    /// restores (owner ruling).
+    fn save_session_on_close(&mut self) {
         crate::settings::save_session(&self.current_session());
     }
 
@@ -4177,7 +4189,7 @@ impl Editor {
             CloseWindow | Exit => {
                 if self.begin_window_close(window, cx) {
                     self.cache_window_bounds(window);
-                    self.save_session_now();
+                    self.save_session_on_close();
                     if let Some(server) = self.live_server.take() {
                         server.stop();
                     }
@@ -4617,6 +4629,13 @@ impl Editor {
             }
             None => {
                 self.close_window_pending = false;
+                // The OS-close path (Alt+F4/taskbar) closes the window
+                // right after this returns true, with no other code
+                // running — persist here so last-closed wins for
+                // fresh windows too. The command path saves again
+                // after this (same content, harmless).
+                self.cache_window_bounds(window);
+                self.save_session_on_close();
                 true
             }
         }
@@ -4642,7 +4661,7 @@ impl Editor {
             None => {
                 self.close_window_pending = false;
                 self.cache_window_bounds(window);
-                self.save_session_now();
+                self.save_session_on_close();
                 if let Some(server) = self.live_server.take() {
                     server.stop();
                 }

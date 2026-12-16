@@ -347,11 +347,17 @@ carry the pid so simultaneous saves cannot corrupt each other.
 - Follow-up (owner report): File > New Window opened a clone of
   the current window (same folder, tabs, splits) because the
   spawned instance ran the normal startup restore. It now spawns
-  with `--new-window`: blank session (settings still apply), and
-  the instance never writes `session.json` (`persist_session`
-  gate in `save_session_now`), so it also cannot clobber the main
-  window's saved state on exit. Window bounds use the default
-  size/position in fresh windows.
+  with `--new-window`: blank session (settings still apply).
+  Window bounds use the default size/position in fresh windows.
+- Second follow-up (owner report): fresh windows never wrote the
+  session at all, so closing the main window first and the new
+  window second still restored the *main* window's older state.
+  Owner rule: the last window closed wins, whatever its kind.
+  Fresh instances therefore stay silent during their life
+  (`persist_session` gate in `save_session_now`) and write their
+  session exactly once on close (`save_session_on_close`, all
+  close paths: command, post-modal continue, and the OS
+  should-close path in `begin_window_close`).
 
 ## 0013 — Remaining grammars added; markdown block-level only
 

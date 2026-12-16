@@ -783,6 +783,16 @@ Consequences, accepted knowingly:
   when the group's size actually changed; genuine resizes still
   drop dead space, and tab-switch caret-into-view (its own call
   site) is unchanged.
+- Eleventh follow-up (owner report): the horizontal thumb reached
+  the right edge while the last characters were still clipped.
+  Root cause: horizontal content width is `chars * advance`, but
+  syntax runs requested theme bold/italic faces that are not
+  bundled; GPUI silently substituted a wider proportional system
+  fallback for those spans, so the shaped line was wider than the
+  scroll maximum. Editor runs now stay on the bundled JetBrains
+  Mono Regular face and use only the theme's syntax colour,
+  keeping every glyph on the measured monospace grid (also removes
+  the silent font fallback).
 
 ## 0022 — Tree level reloads preserve expanded folders
 

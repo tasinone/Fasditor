@@ -831,3 +831,29 @@ Consequences, accepted knowingly:
   grandchild folders). Expanded folders whose children were never
   loaded are queued for a load. Intentional resets (Open/Close
   Folder, Collapse All) are unchanged.
+
+## 0023 — Git integration deferred to the next version
+
+**Date:** 2026-12-16
+**Status:** Accepted (owner request, deferred like 0014's items)
+
+- Git support is wanted in the next version (the AGENTS.md
+  section 9 out-of-scope line is lifted for this, on that
+  schedule): it uses the system-installed `git` via
+  `std::process::Command` args — no bundled git, no new
+  dependency, no binary growth, no idle cost (status refreshes
+  only on events: folder open, save, file ops, commit; never
+  polled or watched). No `.git` folder or no git binary means
+  the feature stays invisible.
+- Planned pieces, in build order: (1) sidebar decorations —
+  modified/untracked markers in theme `warning`/`success`
+  colours, folder dots for dirty descendants, from
+  `git status --porcelain -z` parsed in core; (2) a commit box
+  (message field + Commit button, commit-all semantics for v1)
+  in the same panel area; (3) a linear commit timeline
+  (`git log`) with revert-to-commit.
+- Open owner decisions when built: panel placement (sidebar tab
+  vs bottom panel), revert semantics (`reset --hard` behind a
+  dirty-tree refusal + confirmation, vs safe `git revert`
+  creating a new commit), and staging scope (commit-all vs
+  per-file staging UI).

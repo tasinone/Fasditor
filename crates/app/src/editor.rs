@@ -3883,7 +3883,7 @@ impl Editor {
         };
         let before = document.selection;
         let change = match (word, forward) {
-            (false, false) => edit::backspace(&mut document.buffer, before),
+            (false, false) => edit::backspace(&mut document.buffer, before, document.indent),
             (false, true) => edit::delete(&mut document.buffer, before),
             (true, false) => edit::delete_word_left(&mut document.buffer, before),
             (true, true) => edit::delete_word_right(&mut document.buffer, before),

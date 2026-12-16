@@ -56,18 +56,67 @@ pub fn insert_newline(buffer: &mut TextBuffer, selection: Selection) -> Change {
     replace(buffer, selection.range(), ending)
 }
 
-/// Delete the selection, or one unit left of the caret.
-pub fn backspace(buffer: &mut TextBuffer, selection: Selection) -> Option<Change> {
+/// Delete the selection, or one unit left of the caret. Inside a line's
+/// leading whitespace, an empty caret steps back one indentation level instead
+/// of one character.
+pub fn backspace(buffer: &mut TextBuffer, selection: Selection, indent: Indent) -> Option<Change> {
     let range = if selection.is_empty() {
         let head = selection.head();
         if head == 0 {
             return None;
         }
-        crate::movement::prev_position(buffer, head)..head
+        match indentation_start(buffer, head, indent) {
+            Some(start) => start..head,
+            None => crate::movement::prev_position(buffer, head)..head,
+        }
     } else {
         selection.range()
     };
     Some(replace(buffer, range, ""))
+}
+
+/// Start of the indentation unit to remove before `head`, when the text from
+/// the line start to `head` is all spaces/tabs. Tabs remove one tab; spaces
+/// snap back to the previous indent-width column.
+fn indentation_start(buffer: &TextBuffer, head: usize, indent: Indent) -> Option<usize> {
+    let line = buffer.line_of(head);
+    let line_start = buffer.line_content_bounds(line).start;
+    if head <= line_start {
+        return None;
+    }
+    let prefix = buffer.slice(line_start..head);
+    if !prefix.chars().all(|ch| ch == ' ' || ch == '\t') {
+        return None;
+    }
+    match indent {
+        Indent::Tabs => prefix.ends_with('\t').then_some(head - 1),
+        Indent::Spaces(width) => {
+            let width = usize::from(width).max(1);
+            let mut columns = 0usize;
+            let mut offsets = Vec::with_capacity(prefix.len() + 1);
+            offsets.push((0usize, 0usize));
+            let mut chars = 0usize;
+            for ch in prefix.chars() {
+                columns = if ch == '\t' {
+                    (columns / width + 1) * width
+                } else {
+                    columns + 1
+                };
+                chars += 1;
+                offsets.push((columns, chars));
+            }
+            if columns == 0 {
+                return None;
+            }
+            let target = ((columns - 1) / width) * width;
+            let offset = offsets
+                .iter()
+                .find(|(column, _)| *column >= target)
+                .map(|(_, offset)| *offset)?;
+            let start = line_start + offset;
+            (start < head).then_some(start)
+        }
+    }
 }
 
 /// Delete the selection, or one unit right of the caret.
@@ -275,7 +324,7 @@ mod tests {
     #[test]
     fn backspace_at_start_is_none() {
         let mut b = buffer("abc");
-        assert!(backspace(&mut b, Selection::caret(0)).is_none());
+        assert!(backspace(&mut b, Selection::caret(0), Indent::Spaces(4)).is_none());
         assert_eq!(b.to_string(), "abc");
     }
 
@@ -283,14 +332,14 @@ mod tests {
     fn backspace_removes_whole_crlf() {
         let mut b = buffer("a\r\nb");
         // Caret at 'b' (index 3) deletes the whole CRLF in one press.
-        backspace(&mut b, Selection::caret(3));
+        backspace(&mut b, Selection::caret(3), Indent::Spaces(4));
         assert_eq!(b.to_string(), "ab");
     }
 
     #[test]
     fn backspace_with_selection_deletes_selection() {
         let mut b = buffer("abcdef");
-        backspace(&mut b, Selection::new(1, 4));
+        backspace(&mut b, Selection::new(1, 4), Indent::Spaces(4));
         assert_eq!(b.to_string(), "aef");
     }
 
@@ -330,7 +379,7 @@ mod tests {
     #[test]
     fn empty_buffer_deletes_are_noops() {
         let mut b = buffer("");
-        assert!(backspace(&mut b, Selection::caret(0)).is_none());
+        assert!(backspace(&mut b, Selection::caret(0), Indent::Spaces(4)).is_none());
         assert!(delete(&mut b, Selection::caret(0)).is_none());
         assert!(delete_word_left(&mut b, Selection::caret(0)).is_none());
         assert!(delete_word_right(&mut b, Selection::caret(0)).is_none());
@@ -399,6 +448,56 @@ mod tests {
         let (_, after) = unindent(&mut b, Selection::caret(2), Indent::Spaces(4)).expect("removes");
         assert_eq!(b.to_string(), "ab");
         assert_eq!(after, Selection::caret(0));
+    }
+
+    #[test]
+    fn backspace_steps_through_spaces_by_indent_width() {
+        let mut b = buffer("        code");
+        let change = backspace(&mut b, Selection::caret(8), Indent::Spaces(4)).expect("spaces");
+        assert_eq!(b.to_string(), "    code");
+        assert_eq!(change.range, 4..8);
+        let change = backspace(&mut b, Selection::caret(4), Indent::Spaces(4)).expect("spaces");
+        assert_eq!(b.to_string(), "code");
+        assert_eq!(change.range, 0..4);
+
+        // Mid-indent snaps back to the previous tab stop (only spaces before
+        // the caret are removed; spaces after it stay).
+        let mut b = buffer("        code");
+        backspace(&mut b, Selection::caret(6), Indent::Spaces(4));
+        assert_eq!(b.to_string(), "      code");
+
+        // Fewer spaces than one level remove just those spaces.
+        let mut b = buffer("   code");
+        backspace(&mut b, Selection::caret(3), Indent::Spaces(4));
+        assert_eq!(b.to_string(), "code");
+
+        // Indent width 2 steps 4 spaces as two levels.
+        let mut b = buffer("    code");
+        backspace(&mut b, Selection::caret(4), Indent::Spaces(2));
+        assert_eq!(b.to_string(), "  code");
+        backspace(&mut b, Selection::caret(2), Indent::Spaces(2));
+        assert_eq!(b.to_string(), "code");
+    }
+
+    #[test]
+    fn backspace_removes_one_tab_in_tab_indentation() {
+        let mut b = buffer("\t\tcode");
+        backspace(&mut b, Selection::caret(2), Indent::Tabs);
+        assert_eq!(b.to_string(), "\tcode");
+        backspace(&mut b, Selection::caret(1), Indent::Tabs);
+        assert_eq!(b.to_string(), "code");
+    }
+
+    #[test]
+    fn backspace_after_code_still_deletes_one_char() {
+        let mut b = buffer("    code");
+        backspace(&mut b, Selection::caret(5), Indent::Spaces(4));
+        assert_eq!(b.to_string(), "    ode");
+
+        // At the start of a line it joins with the previous line as before.
+        let mut b = buffer("ab\ncd");
+        backspace(&mut b, Selection::caret(3), Indent::Spaces(4));
+        assert_eq!(b.to_string(), "abcd");
     }
 
     #[test]

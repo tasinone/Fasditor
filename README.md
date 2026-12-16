@@ -127,6 +127,7 @@ Use the release build for real work and for any speed/memory measurement — deb
 ### While editing
 
 - `Tab` / `Shift+Tab` indent and unindent the selection.
+- `Backspace` inside leading indentation removes one indent level: spaces snap back to the previous indent-width column and tabs delete one tab.
 - Arrow keys, `Home`/`End`, `PageUp`/`PageDown` move by line and screenful (visual rows when wrapped).
 - `Ctrl` + mouse wheel over the code zooms; `Shift` + wheel scrolls horizontally.
 - `Esc` closes the prompt bar, menus and dialogs.

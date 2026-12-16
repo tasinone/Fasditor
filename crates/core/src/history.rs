@@ -347,7 +347,8 @@ mod tests {
         for _ in 0..3 {
             let sel = Selection::caret(b.len_chars());
             let before = sel;
-            let change = edit::backspace(&mut b, sel).expect("text");
+            let change =
+                edit::backspace(&mut b, sel, crate::text::Indent::Spaces(4)).expect("text");
             let after = Selection::caret(change.range.start);
             h.record(change, EditKind::Backspace, before, after);
         }
@@ -498,7 +499,7 @@ mod tests {
         let mut h = History::new();
         // Caret at the start of line 2 (index 3) joins the two lines.
         let sel = Selection::caret(3);
-        let change = edit::backspace(&mut b, sel).expect("newline");
+        let change = edit::backspace(&mut b, sel, crate::text::Indent::Spaces(4)).expect("newline");
         assert_eq!(b.to_string(), "abcd");
         let after = Selection::caret(change.range.start);
         h.record(change, EditKind::Backspace, sel, after);

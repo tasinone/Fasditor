@@ -978,3 +978,18 @@ Consequences, accepted knowingly:
   non-blank rows above/below, so vertical lines never break at blank lines.
   No state, parsing or idle work is added: guides are computed per visible row
   while rows are built each frame.
+
+## 0027 — Smart Backspace in indentation
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- `edit::backspace` now takes the document's `Indent`. When the caret is at
+  the end of a line's leading whitespace (spaces/tabs only from line start to
+  the caret), it removes one indentation step: spaces snap back to the
+  previous indent-width column (e.g. 4 spaces at width 4, or 2 spaces to step
+  from column 6 to 4) and tab indentation removes one tab. Mid-indentation
+  only the spaces before the caret go; after code, at line start (joining
+  lines) and with a selection, Backspace behaves as before.
+- The app passes `document.indent` on the Backspace path; undo coalescing still
+  works because consecutive removals touch adjacent ranges.

@@ -5124,10 +5124,17 @@ impl Editor {
         if let Some(group) = self.groups.get_mut(group_index) {
             group.viewport = (width, height);
         }
-        if !changed || group_index != self.active_group {
+        if group_index != self.active_group {
             return;
         }
+        // The mirror must refresh even when the size is unchanged: render
+        // resets it to the window size, and key handlers measure the caret
+        // against it. Leaving the window size here made horizontal scroll
+        // start only after the caret passed the whole window's right edge.
         self.viewport = (width, height);
+        if !changed {
+            return;
+        }
         if let Some(caret_line) = self
             .document()
             .map(|document| document.buffer.line_of(document.selection.head()))
@@ -5537,7 +5544,7 @@ impl Editor {
             && x >= self.sidebar_width - SCROLLBAR_HIT
             && x < self.sidebar_width
             && y >= TITLE_BAR_HEIGHT + 30.0
-            && y < TITLE_BAR_HEIGHT + self.viewport.1
+            && y < TITLE_BAR_HEIGHT + 30.0 + self.sidebar_track_height()
             && count_visible(&self.tree_roots) > self.sidebar_visible_rows()
         {
             return Some(ScrollbarKind::Sidebar);
@@ -5619,14 +5626,9 @@ impl Editor {
         let delta = pos - drag.start_pos;
         match drag.kind {
             ScrollbarKind::Sidebar => {
-                // Measured list height (fallback: viewport estimate
+                // Measured list height (fallback: window estimate
                 // before first paint), same basis as the thumb canvas.
-                let measured = self.sidebar_list_height.get();
-                let track = if measured > 0.0 {
-                    measured
-                } else {
-                    self.viewport.1 - 30.0
-                };
+                let track = self.sidebar_track_height();
                 let total = count_visible(&self.tree_roots) as f32;
                 if track > 0.0 && total > 0.0 {
                     let visible = self.sidebar_visible_rows() as f32;
@@ -6449,11 +6451,18 @@ impl Editor {
     /// cannot disagree by a row — the old `(viewport.1 − 30) / 24`
     /// estimate bottomed the thumb with rows still clipped below.
     fn sidebar_visible_rows(&self) -> usize {
-        let height = self.sidebar_list_height.get();
-        if height > 0.0 {
-            ((height / 24.0) as usize).max(1)
+        ((self.sidebar_track_height() / 24.0) as usize).max(1)
+    }
+
+    /// Height of the sidebar list in px: the height its prepaint pass
+    /// recorded, falling back to the editor viewport estimate before the
+    /// first paint. The list sits under the 30 px header.
+    fn sidebar_track_height(&self) -> f32 {
+        let measured = self.sidebar_list_height.get();
+        if measured > 0.0 {
+            measured
         } else {
-            (((self.viewport.1 - 30.0) / 24.0) as usize).max(1)
+            (self.window_size.1 - TITLE_BAR_HEIGHT - 30.0).max(0.0)
         }
     }
 
@@ -8298,8 +8307,10 @@ impl Editor {
         }
         // 28 px per item, ~9 px for the separator, 8 px of card padding.
         let menu_height = item_count * 28.0 + if menu.is_dir { 9.0 } else { 0.0 } + 8.0;
-        let x = menu.x.min((self.viewport.0 - 224.0).max(0.0));
-        let y = menu.y.min((self.viewport.1 - menu_height - 4.0).max(0.0));
+        let x = menu.x.min((self.window_size.0 - 224.0).max(0.0));
+        let y = menu
+            .y
+            .min((self.window_size.1 - menu_height - 4.0).max(0.0));
         let card = card
             .absolute()
             .top(gpui::px(y))
@@ -8794,12 +8805,22 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The window size is authoritative. The editor element also reports
-        // it when painted, but with no tab open that element never paints
-        // and the viewport would stay (0, 0) — breaking menu clamping.
+        // The window size is authoritative for window-level geometry (menus,
+        // sidebar). The editor mirrors its own column's viewport into
+        // `viewport` at paint; keep it there so key handlers measure the
+        // caret against the real text area. Only fall back to the window size
+        // before the first paint (no tab open).
         let size = window.viewport_size();
-        self.viewport = (f32::from(size.width), f32::from(size.height));
-        self.window_size = self.viewport;
+        self.window_size = (f32::from(size.width), f32::from(size.height));
+        let group_viewport = self
+            .groups
+            .get(self.active_group)
+            .map_or((0.0, 0.0), |group| group.viewport);
+        self.viewport = if group_viewport.0 > 0.0 && group_viewport.1 > 0.0 {
+            group_viewport
+        } else {
+            self.window_size
+        };
         self.cache_window_bounds(window);
         for group_index in 0..self.groups.len() {
             self.maybe_reparse_group(group_index, cx);

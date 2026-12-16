@@ -57,6 +57,8 @@ struct Row {
     /// Fold chevron for this row when the gutter is hovered: `Some(true)`
     /// expanded (down), `Some(false)` folded (right), `None` no chevron.
     fold_arrow: Option<bool>,
+    /// Char columns where indentation guide lines are drawn.
+    indent_guides: Vec<usize>,
 }
 
 impl Element for EditorElement {
@@ -134,6 +136,7 @@ impl Element for EditorElement {
         let cursor_color = crate::theme::to_rgba(ui.cursor);
         let line_number = crate::theme::to_rgba(ui.line_number);
         let line_number_active = crate::theme::to_rgba(ui.line_number_active);
+        let indent_guide = line_number.alpha(0.4);
 
         window.paint_quad(fill(bounds, editor_bg));
 
@@ -220,6 +223,7 @@ impl Element for EditorElement {
                 0
             };
             let mut rows = Vec::with_capacity(rows_visible);
+            let mut indents: Vec<IndentState> = Vec::with_capacity(rows_visible);
             let mut line = state.scroll_line.min(last_line);
             let mut seg = state.scroll_seg;
             while rows.len() < rows_visible && line <= last_line {
@@ -242,6 +246,11 @@ impl Element for EditorElement {
                     fasditor_core::wrap_line_ranges(&text, max_chars)
                 } else {
                     std::iter::once(0..text.len()).collect()
+                };
+                let continuation_columns = if wrap {
+                    indentation(&text, document.indent).columns
+                } else {
+                    0
                 };
                 let last_seg = segments.len() - 1;
                 let first_seg = seg.min(last_seg);
@@ -311,6 +320,15 @@ impl Element for EditorElement {
                     } else {
                         None
                     };
+                    indents.push(if seg_idx == 0 {
+                        indentation(&seg_text, document.indent)
+                    } else {
+                        IndentState {
+                            columns: continuation_columns,
+                            blank: false,
+                            guides: Vec::new(),
+                        }
+                    });
 
                     rows.push(Row {
                         key: line_key(&seg_text, f32::from(font_size), &seg_runs),
@@ -326,11 +344,16 @@ impl Element for EditorElement {
                         selection: selection_part,
                         search,
                         fold_arrow,
+                        indent_guides: Vec::new(),
                     });
                     seg_start_char = seg_end_char;
                 }
                 line += 1;
                 seg = 0;
+            }
+            fill_blank_guides(&mut indents, document.indent);
+            for (row, indent) in rows.iter_mut().zip(indents) {
+                row.indent_guides = indent.guides;
             }
 
             (
@@ -397,6 +420,18 @@ impl Element for EditorElement {
                             size(text_bounds.size.width - px(TEXT_PADDING), px(line_height)),
                         );
                         window.paint_quad(fill(band, active_line));
+                    }
+
+                    let char_count = row.text.chars().count();
+                    for &column in &row.indent_guides {
+                        let offset = if column <= char_count {
+                            shaped.x_for_index(byte_index_for_char(&row.text, column))
+                        } else {
+                            shaped.width() + px((column - char_count) as f32 * advance)
+                        };
+                        let x = text_left + offset - scroll_x;
+                        let guide = Bounds::new(point(x, top), size(px(1.0), px(line_height)));
+                        window.paint_quad(fill(guide, indent_guide));
                     }
 
                     for (start, end, is_current) in &row.search {
@@ -700,10 +735,151 @@ fn slice_runs(
     out
 }
 
+/// Indentation of one rendered row: leading columns, whether the row holds
+/// only whitespace, and the char positions where its guide lines sit.
+#[derive(Default)]
+struct IndentState {
+    columns: usize,
+    blank: bool,
+    guides: Vec<usize>,
+}
+
+/// Leading-whitespace indentation guide positions: one at each indent level
+/// boundary before the line's content. Tabs advance to the next tab stop;
+/// guide values map to the char index used for x lookup.
+fn indentation(text: &str, indent: fasditor_core::Indent) -> IndentState {
+    let unit = indent.width().max(1);
+    let mut columns = 0usize;
+    let mut char_index = 0usize;
+    let mut blank = true;
+    let mut boundaries = vec![(0usize, 0usize)];
+    for ch in text.chars() {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns = (columns / unit + 1) * unit,
+            _ => {
+                blank = false;
+                break;
+            }
+        }
+        char_index += 1;
+        boundaries.push((columns, char_index));
+    }
+    let mut guides = Vec::new();
+    let mut level = 0usize;
+    while level < columns {
+        if let Some(&(_, index)) = boundaries.iter().find(|(column, _)| *column == level) {
+            guides.push(index);
+        }
+        level += unit;
+    }
+    IndentState {
+        columns,
+        blank,
+        guides,
+    }
+}
+
+/// Plain column positions of the guides for `columns` of indentation.
+fn guide_columns(columns: usize, indent: fasditor_core::Indent) -> Vec<usize> {
+    let unit = indent.width().max(1);
+    let mut guides = Vec::new();
+    let mut level = 0usize;
+    while level < columns {
+        guides.push(level);
+        level += unit;
+    }
+    guides
+}
+
+/// Continue guides across empty or whitespace-only rows using the deepest of
+/// the row's own indentation and the nearest non-blank rows above and below,
+/// so vertical lines do not break at blank lines.
+fn fill_blank_guides(states: &mut [IndentState], indent: fasditor_core::Indent) {
+    let mut next = vec![None; states.len()];
+    let mut upcoming = None;
+    for index in (0..states.len()).rev() {
+        next[index] = upcoming;
+        if !states[index].blank {
+            upcoming = Some(states[index].columns);
+        }
+    }
+    let mut previous = None;
+    for (state, upcoming) in states.iter_mut().zip(next) {
+        if state.blank {
+            let depth = state
+                .columns
+                .max(previous.unwrap_or(0))
+                .max(upcoming.unwrap_or(0));
+            state.guides = guide_columns(depth, indent);
+        } else {
+            previous = Some(state.columns);
+        }
+    }
+}
+
 /// Byte offset for the `chars`-th char of `text`.
 fn byte_index_for_char(text: &str, chars: usize) -> usize {
     text.char_indices()
         .nth(chars)
         .map(|(index, _)| index)
         .unwrap_or(text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fasditor_core::Indent;
+
+    fn guides(text: &str, indent: Indent) -> Vec<usize> {
+        indentation(text, indent).guides
+    }
+
+    #[test]
+    fn indent_guides_follow_space_width() {
+        assert_eq!(guides("x", Indent::Spaces(4)), Vec::<usize>::new());
+        assert_eq!(guides("    x", Indent::Spaces(4)), vec![0]);
+        assert_eq!(guides("        x", Indent::Spaces(4)), vec![0, 4]);
+        assert_eq!(guides("    x", Indent::Spaces(2)), vec![0, 2]);
+        assert_eq!(guides("   ", Indent::Spaces(4)), vec![0]);
+        assert_eq!(guides("", Indent::Spaces(4)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn indent_guides_follow_tabs_and_mixed_whitespace() {
+        assert_eq!(guides("\t\tx", Indent::Tabs), vec![0, 1]);
+        assert_eq!(guides("\tx", Indent::Tabs), vec![0]);
+        assert_eq!(guides("    \t    x", Indent::Spaces(4)), vec![0, 4, 5]);
+    }
+
+    #[test]
+    fn blank_lines_continue_guides_from_neighbours() {
+        let indent = Indent::Spaces(2);
+        let mut states = vec![
+            indentation("      <button>", indent),
+            indentation("", indent),
+            indentation("      <span>", indent),
+        ];
+        fill_blank_guides(&mut states, indent);
+        assert_eq!(states[1].guides, vec![0, 2, 4]);
+
+        // A blank line takes the deeper side when neighbours differ, and a
+        // whitespace-only line keeps its own extra depth.
+        let mut states = vec![
+            indentation("  a", indent),
+            indentation("", indent),
+            indentation("      b", indent),
+            indentation("", indent),
+            indentation("    c", indent),
+        ];
+        fill_blank_guides(&mut states, indent);
+        assert_eq!(states[1].guides, vec![0, 2, 4]);
+        assert_eq!(states[3].guides, vec![0, 2, 4]);
+        assert_eq!(states[0].guides, vec![0]);
+        assert_eq!(states[2].guides, vec![0, 2, 4]);
+
+        let mut states = vec![indentation("  ", indent), indentation("    x", indent)];
+        fill_blank_guides(&mut states, indent);
+        assert_eq!(states[0].guides, vec![0, 2]);
+    }
 }

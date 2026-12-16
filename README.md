@@ -16,6 +16,7 @@ Written in Rust with GPUI — no WebView, no Electron, no Tauri.
 
 - Fast startup, low memory, and no background work while idle — no timers, watchers or telemetry.
 - Rope-based text buffer with undo/redo, multiple selections, word wrap and indentation-based code folding.
+- Indentation guides drawn in the visible rows, following the file's detected space or tab indentation.
 - Syntax highlighting for HTML, CSS, JavaScript, TypeScript/TSX, Python, XML, PHP, JSON and Markdown (tree-sitter, each behind a cargo feature).
 - File explorer sidebar with lazy tree loading, create/rename, and recycle-bin deletes (never permanent).
 - Tabs with unsaved-change protection, and split view with up to 3 editor groups (`Ctrl+\`, draggable dividers).

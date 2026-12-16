@@ -960,3 +960,21 @@ Consequences, accepted knowingly:
   20k-line JS file. Stored tree stays available while a background parse runs
   (cloned as the incremental base), so large files keep coloured while the
   parse is in flight.
+
+## 0026 — Indentation guides
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Painted 1 px vertical guide lines at every indent level in the leading
+  whitespace of visible rows only. The column positions come from the
+  document's detected indentation (`Indent::width`), with tabs advancing to
+  the next tab stop; guides align with shaped glyph positions so zoom, tabs
+  and mixed whitespace stay aligned.
+- Drawn in the existing `ui.lineNumber` colour at 0.4 alpha (no new theme key
+  or asset), behind selection/search/text and above the active-line band.
+  Wrapped continuation rows draw no guides. Empty or whitespace-only rows
+  continue guides using the deepest of their own indentation and the nearest
+  non-blank rows above/below, so vertical lines never break at blank lines.
+  No state, parsing or idle work is added: guides are computed per visible row
+  while rows are built each frame.

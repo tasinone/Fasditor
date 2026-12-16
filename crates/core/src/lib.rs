@@ -27,5 +27,5 @@ pub use selection::Selection;
 pub use session::{Session, SessionGroup, SessionTab, SessionWindow};
 pub use settings::Settings;
 pub use text::{Indent, LineEnding, detect_indent, normalize_line_endings, wrap_line_ranges};
-pub use text_buffer::{FoldRange, TextBuffer, fold_ranges};
+pub use text_buffer::{FoldRange, TextBuffer, fold_ranges, is_line_break};
 pub use theme::{Color, SyntaxKey, Theme, ThemeKind, parse_theme, parse_user_theme};

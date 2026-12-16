@@ -126,6 +126,34 @@ impl TextBuffer {
         removed
     }
 
+    /// Char length of the longest line, excluding its line ending.
+    ///
+    /// One pass over the rope's text chunks (no per-line rope indexing), used
+    /// for the horizontal scroll maximum whenever an edit moves the revision.
+    pub fn longest_line_chars(&self) -> usize {
+        let mut longest = 0usize;
+        let mut current = 0usize;
+        let mut after_cr = false;
+        for chunk in self.rope.chunks() {
+            for ch in chunk.chars() {
+                if after_cr {
+                    after_cr = false;
+                    if ch == '\n' {
+                        continue;
+                    }
+                }
+                if is_line_break(ch) {
+                    longest = longest.max(current);
+                    current = 0;
+                    after_cr = ch == '\r';
+                } else {
+                    current += 1;
+                }
+            }
+        }
+        longest.max(current)
+    }
+
     /// Zero-based line number containing a char position (positions past the end map
     /// to the last line).
     pub fn line_of(&self, char_index: usize) -> usize {
@@ -174,51 +202,93 @@ pub struct FoldRange {
     pub end_line: usize,
 }
 
+/// Ropey's line breaks: LF, CRLF (one break), CR, VT, FF, NEL, LS and PS.
+pub fn is_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 /// Indentation-based fold ranges for a buffer: a non-blank line starts a
 /// fold when the following lines are blank or more indented, and the fold
 /// hides them up to the last more-indented line. Trailing blank lines stay
 /// visible, as does the first dedented line (usually a closing brace).
 /// Tabs count as 4 columns, spaces as 1, which preserves ordering for both
 /// space- and tab-indented files.
+///
+/// One sequential pass over the rope's text chunks with a stack of open fold
+/// starts: a fold closes at the next non-blank line whose indent is not deeper
+/// (or at EOF) and ends at the last non-blank line before it. This replaced an
+/// O(lines²) scan that also allocated a String per line, and ran on every edit.
 pub fn fold_ranges(buffer: &TextBuffer) -> Vec<FoldRange> {
-    let indent_of = |index: usize| -> Option<usize> {
-        let text = buffer.line(index);
-        if text.trim().is_empty() {
-            return None;
-        }
-        let mut width = 0usize;
-        for ch in text.chars() {
-            match ch {
-                ' ' => width += 1,
-                '\t' => width += 4,
-                _ => break,
-            }
-        }
-        Some(width)
-    };
-
-    let line_count = buffer.line_count();
-    let indents: Vec<Option<usize>> = (0..line_count).map(indent_of).collect();
+    let mut stack: Vec<(usize, usize)> = Vec::new(); // (indent width, start line)
     let mut folds = Vec::new();
-    for start in 0..line_count {
-        let Some(indent) = indents[start] else {
-            continue;
-        };
-        let mut end = start;
-        for (next, next_indent) in indents.iter().enumerate().skip(start + 1) {
-            match next_indent {
-                Some(width) if *width > indent => end = next,
-                Some(_) => break,
-                None => {}
+    let mut last_nonblank: Option<usize> = None;
+    let close = |stack: &mut Vec<(usize, usize)>,
+                 folds: &mut Vec<FoldRange>,
+                 indent: Option<usize>,
+                 last_nonblank: Option<usize>| {
+        while let Some(&(open_indent, start)) = stack.last() {
+            if indent.is_some_and(|width| open_indent < width) {
+                break;
+            }
+            stack.pop();
+            if let Some(end) = last_nonblank
+                && end > start
+            {
+                folds.push(FoldRange {
+                    start_line: start,
+                    end_line: end,
+                });
             }
         }
-        if end > start {
-            folds.push(FoldRange {
-                start_line: start,
-                end_line: end,
-            });
+    };
+    let mut line_index = 0usize;
+    let mut indent = 0usize;
+    let mut leading = true;
+    let mut blank = true;
+    let mut after_cr = false;
+    for chunk in buffer.rope.chunks() {
+        for ch in chunk.chars() {
+            if after_cr {
+                after_cr = false;
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            if is_line_break(ch) {
+                if !blank {
+                    close(&mut stack, &mut folds, Some(indent), last_nonblank);
+                    stack.push((indent, line_index));
+                    last_nonblank = Some(line_index);
+                }
+                line_index += 1;
+                indent = 0;
+                leading = true;
+                blank = true;
+                after_cr = ch == '\r';
+                continue;
+            }
+            if leading {
+                match ch {
+                    ' ' => indent += 1,
+                    '\t' => indent += 4,
+                    _ => leading = false,
+                }
+            }
+            if !ch.is_whitespace() {
+                blank = false;
+            }
         }
     }
+    if !blank {
+        close(&mut stack, &mut folds, Some(indent), last_nonblank);
+        stack.push((indent, line_index));
+        last_nonblank = Some(line_index);
+    }
+    close(&mut stack, &mut folds, None, last_nonblank);
+    folds.sort_by_key(|fold| fold.start_line);
     folds
 }
 
@@ -245,6 +315,21 @@ mod tests {
     fn folds_include_inner_blanks_but_not_trailing_blanks() {
         let text = "a {\n  b\n\n  c\n\n\nd\n";
         assert_eq!(folds_of(text), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn longest_line_chars_ignores_line_endings() {
+        let buffer = TextBuffer::from_string("ab\nlonger line\r\n🎲x\n".to_string());
+        assert_eq!(buffer.longest_line_chars(), 11); // "longer line"
+        assert_eq!(
+            TextBuffer::from_string(String::new()).longest_line_chars(),
+            0
+        );
+        // A trailing newline does not add an empty longest line.
+        assert_eq!(
+            TextBuffer::from_string("abc\n".to_string()).longest_line_chars(),
+            3
+        );
     }
 
     #[test]

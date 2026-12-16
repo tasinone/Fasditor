@@ -10,6 +10,9 @@ use fasditor_core::{Language, SyntaxKey};
 use tree_sitter::Tree;
 
 /// One highlighted range, in byte offsets into the parsed text.
+///
+/// The spans the editor holds are sorted by `start` and non-overlapping (see
+/// `resolve_overlaps`), so one line can be rendered with a binary search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: usize,
@@ -21,9 +24,11 @@ pub struct Span {
 /// exactly `text`, where `None` is unhighlighted base text. A plain line (no
 /// spans) yields an empty vec.
 ///
-/// Span boundaries are clamped down to char boundaries of `text`: spans parsed
-/// from a previous revision can land mid-character after an edit, and shaping
-/// must never slice there (GPUI panics on it).
+/// `spans` must be sorted and non-overlapping (the invariant `parse`
+/// establishes and `adjust_spans_in_place` preserves). Span boundaries are
+/// clamped down to char boundaries of `text`: spans parsed from a previous
+/// revision can land mid-character after an edit, and shaping must never slice
+/// there (GPUI panics on it).
 pub fn line_runs(
     spans: &[Span],
     text: &str,
@@ -38,18 +43,17 @@ pub fn line_runs(
         relative
     };
 
-    // Spans arrive sorted by start byte. Binary-search the window that
-    // can intersect this line instead of scanning every span per line:
-    // a large JSON file holds ~3 spans per line in total, and the old
-    // full scan made every frame O(file) — the editor froze on open.
-    // A bounded lookback covers spans that start before the line but
-    // straddle its first byte (nesting depth in practice is a handful).
-    let mut first = spans.partition_point(|span| span.start <= line_start_byte);
-    let floor = first.saturating_sub(16);
-    while first > floor && spans[first - 1].end > line_start_byte {
-        first -= 1;
-    }
-    let last = spans.partition_point(|span| span.start < line_end_byte);
+    // Spans are sorted and disjoint, so the line's spans are a contiguous
+    // slice found by binary search: the only span that can start before the
+    // line and still reach it is the last one starting at or before the line
+    // start. (A bounded lookback missed outer spans like a multi-line
+    // template literal whenever inner spans ended before the line.)
+    let first = spans
+        .partition_point(|span| span.start <= line_start_byte)
+        .saturating_sub(1);
+    let last = spans
+        .partition_point(|span| span.start < line_end_byte)
+        .max(first);
     // Pathological lines (a minified whole file on one line) would need
     // shaping hundreds of thousands of runs; leave them plain instead.
     if last - first > 2048 {
@@ -82,38 +86,50 @@ pub fn line_runs(
     runs
 }
 
-/// Shift highlight spans through one edit, so colours follow the text instead
-/// of vanishing until the next parse.
+/// Shift highlight spans through one edit, so colours follow the text until
+/// the next parse replaces them.
 ///
 /// The edit replaced bytes `[edit_start, edit_start + removed_len)` of the old
-/// text with `inserted_len` new bytes. Spans entirely before the edit are
-/// unchanged, spans entirely after it shift by the length delta, and spans
-/// overlapping it are dropped (the reparse will re-derive them). Boundaries
-/// stay on char boundaries because the shift is a whole removed/inserted text.
-pub fn adjust_spans(
-    spans: &[Span],
+/// text with `inserted_len` new bytes. Boundary offsets map through the edit
+/// (`x <= edit_start` stays, `edit_start < x <= old_end` lands at the end of
+/// the inserted text, later offsets shift by the length delta), so a token
+/// that contains the edit keeps its colour instead of dragging every line of a
+/// multi-line string or template through plain text and back on each key. A
+/// span the edit collapses entirely is dropped; the sort order and
+/// non-overlapping invariant survive because the mapping is monotonic.
+pub fn adjust_spans_in_place(
+    spans: &mut Vec<Span>,
     edit_start: usize,
     removed_len: usize,
     inserted_len: usize,
-) -> Vec<Span> {
+) {
     let old_end = edit_start + removed_len;
+    let inserted_end = edit_start + inserted_len;
     let delta = inserted_len as isize - removed_len as isize;
-    spans
-        .iter()
-        .filter_map(|span| {
-            if span.end <= edit_start {
-                Some(*span)
-            } else if span.start >= old_end {
-                Some(Span {
-                    start: (span.start as isize + delta).max(0) as usize,
-                    end: (span.end as isize + delta).max(0) as usize,
-                    key: span.key,
-                })
-            } else {
-                None
-            }
-        })
-        .collect()
+    let map = |offset: usize| -> usize {
+        if offset <= edit_start {
+            offset
+        } else if offset <= old_end {
+            inserted_end
+        } else {
+            (offset as isize + delta).max(0) as usize
+        }
+    };
+    let mut kept = 0usize;
+    for index in 0..spans.len() {
+        let span = spans[index];
+        let start = map(span.start);
+        let end = map(span.end);
+        if end > start {
+            spans[kept] = Span {
+                start,
+                end,
+                key: span.key,
+            };
+            kept += 1;
+        }
+    }
+    spans.truncate(kept);
 }
 
 /// Build the tree-sitter edit describing one buffer change, for `Tree::edit`.
@@ -178,12 +194,25 @@ pub fn is_enabled(language: Language) -> bool {
     }
 }
 
-/// Parse `text` and return the new tree plus its highlight spans.
+/// Parse `text` and return the new tree plus its highlight spans, sorted by
+/// start and non-overlapping (paint-ready, see `resolve_overlaps`).
 ///
 /// Passing the previous tree makes the parse incremental: only the edited
 /// regions are re-analyzed. Runs on whatever thread calls it — the editor
 /// calls it from a background task.
 pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    let (tree, mut spans) = parse_language(language, text, old_tree);
+    resolve_overlaps(&mut spans);
+    (tree, spans)
+}
+
+/// Dispatch to the language's parser, returning raw spans in query-priority
+/// order (higher priority sources first, so they sort first for equal starts).
+fn parse_language(
+    language: Language,
+    text: &str,
+    old_tree: Option<Tree>,
+) -> (Option<Tree>, Vec<Span>) {
     #[cfg(feature = "lang-html")]
     if language == Language::Html {
         return parse_html(text, old_tree);
@@ -326,7 +355,6 @@ fn parse_with_query(
 ) -> (Option<Tree>, Vec<Span>) {
     // Safety valve: never collect more spans than this per parse.
     const MAX_SPANS: usize = 2_000_000;
-    use std::collections::HashSet;
     use tree_sitter::{Parser, Query, QueryCursor};
 
     let mut parser = Parser::new();
@@ -339,7 +367,6 @@ fn parse_with_query(
     };
     let root = tree.root_node();
     let mut spans: Vec<Span> = Vec::new();
-    let mut taken: HashSet<(usize, usize)> = HashSet::new();
     // Highest priority (last source) first, so its spans claim their ranges.
     for query_source in query_sources.iter().rev() {
         let query = match Query::new(language, query_source) {
@@ -365,7 +392,7 @@ fn parse_with_query(
                     };
                     // Empty captures (some grammars emit them) would
                     // only confuse the painter's run segmentation.
-                    if span.end > span.start && taken.insert((span.start, span.end)) {
+                    if span.end > span.start {
                         spans.push(span);
                     }
                     // Safety valve for pathological files: partial
@@ -382,6 +409,30 @@ fn parse_with_query(
     }
     spans.sort_by_key(|span| span.start);
     (Some(tree), spans)
+}
+
+/// Resolve overlapping captures in place into the spans the painter expects:
+/// sorted by start and non-overlapping, with the earlier-starting span winning
+/// (and, for equal starts, the higher-priority query that sorted first). A
+/// later span keeps only the tail past the span that claimed its bytes — the
+/// same result `line_runs` used to compute per line while walking overlaps.
+fn resolve_overlaps(spans: &mut Vec<Span>) {
+    let mut cursor = 0usize;
+    let mut kept = 0usize;
+    for index in 0..spans.len() {
+        let span = spans[index];
+        if span.end <= cursor {
+            continue;
+        }
+        spans[kept] = Span {
+            start: span.start.max(cursor),
+            end: span.end,
+            key: span.key,
+        };
+        cursor = span.end;
+        kept += 1;
+    }
+    spans.truncate(kept);
 }
 
 #[cfg(feature = "lang-html")]
@@ -715,22 +766,34 @@ mod tests {
         assert_eq!(runs, vec![(4, Some(SyntaxKey::String)), (6, None)]);
 
         // A span starting on a previous line and straddling into this one
-        // (nested inside which a shorter span ended before the line):
-        // the outer span covers the whole line.
-        let spans = [
-            Span {
-                start: 90,
-                end: 200,
-                key: SyntaxKey::String,
-            },
-            Span {
-                start: 95,
-                end: 98,
-                key: SyntaxKey::Property,
-            },
-        ];
+        // covers the whole line. (Spans are disjoint after resolve_overlaps.)
+        let spans = [Span {
+            start: 90,
+            end: 200,
+            key: SyntaxKey::String,
+        }];
         assert_eq!(
             line_runs(&spans, "wxyz", 96),
+            vec![(4, Some(SyntaxKey::String))]
+        );
+        // A multi-line span with inner spans that already ended on earlier
+        // lines still reaches this line (the old bounded lookback stopped at
+        // the first non-straddling span and painted the line plain).
+        let mut spans = vec![Span {
+            start: 10,
+            end: 200,
+            key: SyntaxKey::String,
+        }];
+        for inner in 0..40usize {
+            spans.push(Span {
+                start: 20 + inner * 3,
+                end: 22 + inner * 3,
+                key: SyntaxKey::Function,
+            });
+        }
+        resolve_overlaps(&mut spans);
+        assert_eq!(
+            line_runs(&spans, "wxyz", 150),
             vec![(4, Some(SyntaxKey::String))]
         );
     }
@@ -775,6 +838,12 @@ mod tests {
         assert!(runs.contains(&(3, Some(SyntaxKey::String))));
     }
 
+    fn adjusted(spans: &[Span], edit_start: usize, removed: usize, inserted: usize) -> Vec<Span> {
+        let mut spans = spans.to_vec();
+        adjust_spans_in_place(&mut spans, edit_start, removed, inserted);
+        spans
+    }
+
     #[test]
     fn adjust_spans_shifts_following_spans() {
         let spans = [
@@ -791,7 +860,7 @@ mod tests {
         ];
         // Insert 2 bytes at 6: first span unchanged, second shifts by +2.
         assert_eq!(
-            adjust_spans(&spans, 6, 0, 2),
+            adjusted(&spans, 6, 0, 2),
             vec![
                 Span {
                     start: 1,
@@ -806,13 +875,13 @@ mod tests {
             ]
         );
         // Delete 3 bytes at 6: second span shifts by -3.
-        let adjusted = adjust_spans(&spans, 6, 3, 0);
-        assert_eq!(adjusted[1].start, 7);
-        assert_eq!(adjusted[1].end, 11);
+        let shifted = adjusted(&spans, 6, 3, 0);
+        assert_eq!(shifted[1].start, 7);
+        assert_eq!(shifted[1].end, 11);
     }
 
     #[test]
-    fn adjust_spans_drops_overlapping_spans() {
+    fn adjust_spans_keeps_tokens_an_edit_touches() {
         let spans = [
             Span {
                 start: 1,
@@ -822,21 +891,65 @@ mod tests {
             Span {
                 start: 10,
                 end: 14,
-                key: SyntaxKey::Tag,
+                key: SyntaxKey::String,
             },
         ];
-        // Replacing bytes 2..12 overlaps both spans partially/wholly.
-        assert!(adjust_spans(&spans, 2, 10, 1).is_empty());
-        // Typing inside a token drops only that token.
-        let adjusted = adjust_spans(&spans, 2, 0, 1);
+        // Typing inside the string grows the string span instead of dropping
+        // it: the other characters of the token keep their colour.
         assert_eq!(
-            adjusted,
-            vec![Span {
-                start: 11,
-                end: 15,
-                key: SyntaxKey::Tag
-            }]
+            adjusted(&spans, 12, 0, 1),
+            vec![
+                Span {
+                    start: 1,
+                    end: 4,
+                    key: SyntaxKey::Tag
+                },
+                Span {
+                    start: 10,
+                    end: 15,
+                    key: SyntaxKey::String
+                },
+            ]
         );
+        // Deleting inside the string shrinks it by the removed length.
+        assert_eq!(
+            adjusted(&spans, 12, 1, 0),
+            vec![
+                Span {
+                    start: 1,
+                    end: 4,
+                    key: SyntaxKey::Tag
+                },
+                Span {
+                    start: 10,
+                    end: 13,
+                    key: SyntaxKey::String
+                },
+            ]
+        );
+        // Replacing across the string keeps only the surviving tail.
+        assert_eq!(
+            adjusted(&spans, 12, 1, 3),
+            vec![
+                Span {
+                    start: 1,
+                    end: 4,
+                    key: SyntaxKey::Tag
+                },
+                Span {
+                    start: 10,
+                    end: 16,
+                    key: SyntaxKey::String
+                },
+            ]
+        );
+        // A span wholly inside the removed range collapses and is dropped.
+        let inner = [Span {
+            start: 2,
+            end: 3,
+            key: SyntaxKey::Tag,
+        }];
+        assert!(adjusted(&inner, 2, 1, 0).is_empty());
     }
 
     #[test]
@@ -846,17 +959,57 @@ mod tests {
             end: 9,
             key: SyntaxKey::String,
         }];
-        // Insert exactly at the token start: token shifts right intact.
+        // Insert exactly at the token start: the token keeps covering the
+        // typed characters through editing until the reparse lands.
         assert_eq!(
-            adjust_spans(&spans, 5, 0, 2),
+            adjusted(&spans, 5, 0, 2),
             vec![Span {
-                start: 7,
+                start: 5,
                 end: 11,
                 key: SyntaxKey::String
             }]
         );
         // Insert exactly at the token end: token unchanged.
-        assert_eq!(adjust_spans(&spans, 9, 0, 2), spans);
+        assert_eq!(adjusted(&spans, 9, 0, 2), spans);
+    }
+
+    #[test]
+    fn resolve_overlaps_takes_first_start_and_keeps_tails() {
+        // Outer string claims 10..40; nested spans inside vanish; a span that
+        // starts inside but extends past the outer one keeps its tail.
+        let mut spans = vec![
+            Span {
+                start: 10,
+                end: 40,
+                key: SyntaxKey::String,
+            },
+            Span {
+                start: 15,
+                end: 20,
+                key: SyntaxKey::Function,
+            },
+            Span {
+                start: 30,
+                end: 50,
+                key: SyntaxKey::Type,
+            },
+        ];
+        resolve_overlaps(&mut spans);
+        assert_eq!(
+            spans,
+            vec![
+                Span {
+                    start: 10,
+                    end: 40,
+                    key: SyntaxKey::String
+                },
+                Span {
+                    start: 40,
+                    end: 50,
+                    key: SyntaxKey::Type
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1051,6 +1204,34 @@ mod js_tests {
     }
 
     #[test]
+    fn js_multiline_template_colours_every_line() {
+        // Regression: typed lines inside a multi-line template literal lost
+        // their string colour because the bounded lookback for straddling
+        // spans stopped at the template's inner (already ended) spans.
+        let text = "const t = `first\nsecond ${a} and ${b}\nlast line`;\n";
+        let (_, spans) = parse(Language::JavaScript, text, None);
+        assert!(
+            spans.windows(2).all(|p| p[0].end <= p[1].start),
+            "{spans:?}"
+        );
+        let mut line_start = 0usize;
+        for line in text.split('\n') {
+            if line.starts_with("last line") {
+                let runs = line_runs(&spans, line, line_start);
+                assert_eq!(
+                    runs,
+                    vec![
+                        (10, Some(SyntaxKey::String)),
+                        (1, Some(SyntaxKey::Punctuation))
+                    ],
+                    "{runs:?}"
+                );
+            }
+            line_start += line.len() + 1;
+        }
+    }
+
+    #[test]
     fn js_reparse_reuses_previous_tree() {
         let (tree, _) = parse_javascript("const a = 1;", None);
         assert!(tree.is_some());
@@ -1085,6 +1266,25 @@ mod added_language_tests {
             .iter()
             .find(|span| span.start == start && span.end == start + needle.len() && span.key == key)
             .unwrap_or_else(|| panic!("no {key:?} span for {needle:?}: {spans:?}"))
+    }
+
+    #[cfg(feature = "lang-python")]
+    #[test]
+    fn python_multiline_string_colours_its_inner_lines() {
+        let text = "x = 1\ns = f\"\"\"first\n{some_call(a)} more\nthird\n\"\"\"\n";
+        let (_, spans) = parse(Language::Python, text, None);
+        assert!(
+            spans.windows(2).all(|p| p[0].end <= p[1].start),
+            "{spans:?}"
+        );
+        let mut line_start = 0usize;
+        for line in text.split('\n') {
+            if line == "third" {
+                let runs = line_runs(&spans, line, line_start);
+                assert_eq!(runs, vec![(5, Some(SyntaxKey::String))], "{runs:?}");
+            }
+            line_start += line.len() + 1;
+        }
     }
 
     #[cfg(feature = "lang-python")]

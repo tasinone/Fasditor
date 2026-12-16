@@ -11,8 +11,8 @@ use std::sync::Arc;
 use fasditor_core::{
     Change, DirEntryInfo, EditKind, FileError, FoldRange, History, Indent, Language, LoadedText,
     SearchOptions, Selection, Settings, TextBuffer, Theme, ThemeKind, create_folder,
-    create_new_file, detect_indent, edit, fold_ranges, list_dir, movement, normalize_line_endings,
-    read_text_file, rename_path, save_text_file, validate_name,
+    create_new_file, detect_indent, edit, fold_ranges, is_line_break, list_dir, movement,
+    normalize_line_endings, read_text_file, rename_path, save_text_file, validate_name,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
@@ -93,6 +93,23 @@ struct EditInfo {
     start_point: tree_sitter::Point,
 }
 
+/// Blankness and indentation width of one line, as the fold scanner sees it
+/// (spaces 1, tabs 4). `None` for a whitespace-only line.
+fn fold_line_indent(line: &str) -> Option<usize> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let mut width = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 4,
+            _ => break,
+        }
+    }
+    Some(width)
+}
+
 /// Capture `change` against the already-mutated `buffer` (the prefix before
 /// the edit is unchanged, so positions computed now describe the old text too).
 fn edit_info(buffer: &TextBuffer, change: &Change) -> EditInfo {
@@ -161,6 +178,10 @@ pub struct Document {
     spans_revision: Option<u64>,
     /// True while a background parse is running.
     parse_in_flight: bool,
+    /// Bumped whenever syntax state is dropped while a parse may be running
+    /// (undo/redo, reload, language change); a parse started under an older
+    /// epoch is discarded instead of being stored as the incremental base.
+    parse_epoch: u64,
     /// Tree edits made while a parse is running (the tree is checked out
     /// then); applied to the returned tree before the next parse.
     pending_tree_edits: Vec<tree_sitter::InputEdit>,
@@ -193,6 +214,7 @@ impl Document {
             parsed_revision: None,
             spans_revision: None,
             parse_in_flight: false,
+            parse_epoch: 0,
             pending_tree_edits: Vec::new(),
             longest_cache: None,
         }
@@ -221,13 +243,21 @@ impl Document {
         self.folds.clear();
         self.folded.clear();
         self.folds_revision = None;
+        self.invalidate_syntax();
+        self.longest_cache = None;
+        self.marked_utf16 = None;
+    }
+
+    /// Drop syntax and highlight state and make any in-flight parse result
+    /// stale, so it cannot seed the next incremental parse with a tree from
+    /// text that no longer exists.
+    fn invalidate_syntax(&mut self) {
         self.syntax_tree = None;
         self.pending_tree_edits.clear();
         self.parsed_revision = None;
         self.spans_revision = None;
         self.highlight_spans = Arc::new(Vec::new());
-        self.longest_cache = None;
-        self.marked_utf16 = None;
+        self.parse_epoch = self.parse_epoch.wrapping_add(1);
     }
 
     /// The largest first-visible (line, segment) that still fills a
@@ -314,6 +344,63 @@ impl Document {
             probe -= 1;
         }
         probe
+    }
+
+    /// Keep the horizontal-scroll longest-line cache exact through one edit
+    /// instead of rescanning every line on each keystroke. A single-line edit
+    /// only changes one line's length; when that line may have shrunk from
+    /// the cached maximum, the cache is dropped so the next scan re-derives it.
+    fn note_edit_longest(&mut self, info: &EditInfo) {
+        let new_revision = self.history.revision();
+        let Some((cached_revision, longest)) = self.longest_cache else {
+            return;
+        };
+        if cached_revision.wrapping_add(1) != new_revision
+            || info.removed.chars().any(is_line_break)
+            || info.inserted.chars().any(is_line_break)
+        {
+            self.longest_cache = None;
+            return;
+        }
+        let bounds = self.buffer.line_content_bounds(info.start_point.row);
+        let new_len = bounds.end - bounds.start;
+        let old_len = new_len
+            .saturating_sub(info.inserted.chars().count())
+            .saturating_add(info.removed.chars().count());
+        if new_len >= longest {
+            self.longest_cache = Some((new_revision, new_len));
+        } else if old_len >= longest {
+            self.longest_cache = None;
+        } else {
+            self.longest_cache = Some((new_revision, longest));
+        }
+    }
+
+    /// Keep the fold ranges valid through edits that cannot change any line's
+    /// blankness or indentation: typing inside a line leaves the fold
+    /// structure identical, so the next render skips the full fold scan.
+    fn note_edit_folds(&mut self, info: &EditInfo) {
+        let new_revision = self.history.revision();
+        if self.folds_revision.map(|rev| rev.wrapping_add(1)) != Some(new_revision)
+            || info.removed.chars().any(is_line_break)
+            || info.inserted.chars().any(is_line_break)
+        {
+            return;
+        }
+        let line = info.start_point.row;
+        let new_line = self.buffer.slice(self.buffer.line_content_bounds(line));
+        let col = info.start_point.column;
+        let after = col + info.inserted.len();
+        let (Some(prefix), Some(tail)) = (new_line.get(..col), new_line.get(after..)) else {
+            return;
+        };
+        let mut old_line = String::with_capacity(prefix.len() + info.removed.len() + tail.len());
+        old_line.push_str(prefix);
+        old_line.push_str(&info.removed);
+        old_line.push_str(tail);
+        if fold_line_indent(&old_line) == fold_line_indent(&new_line) {
+            self.folds_revision = Some(new_revision);
+        }
     }
 }
 
@@ -2680,11 +2767,7 @@ impl Editor {
                             .and_then(|ext| ext.to_str())
                             .unwrap_or(""),
                     );
-                    document.syntax_tree = None;
-                    document.highlight_spans = Arc::new(Vec::new());
-                    document.parsed_revision = None;
-                    document.spans_revision = None;
-                    document.pending_tree_edits.clear();
+                    document.invalidate_syntax();
                 }
             }
         }
@@ -3732,10 +3815,9 @@ impl Editor {
             cx.notify();
         }
         // Span adjustment only tracks forward edits; undo drops to plain
-        // until the background reparse lands.
-        document.spans_revision = None;
-        document.syntax_tree = None;
-        document.pending_tree_edits.clear();
+        // until the background reparse lands. Any parse still in flight was
+        // started from the pre-undo text and must be discarded.
+        document.invalidate_syntax();
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
@@ -3747,9 +3829,7 @@ impl Editor {
             document.marked_utf16 = None;
             cx.notify();
         }
-        document.spans_revision = None;
-        document.syntax_tree = None;
-        document.pending_tree_edits.clear();
+        document.invalidate_syntax();
     }
 
     /// Save the active document to its file in the background, so the UI thread
@@ -4783,7 +4863,9 @@ impl Editor {
             return;
         }
         let language = document.language;
-        let text = document.buffer.to_string();
+        // Clone the rope (cheap) and flatten it to text on the background
+        // thread, so a large file is not copied on the UI thread per keystroke.
+        let buffer = document.buffer.clone();
         let Some(tab_id) = group.active_tab().map(|tab| tab.id) else {
             return;
         };
@@ -4795,13 +4877,17 @@ impl Editor {
             return;
         };
         let tree = document.syntax_tree.take();
+        let epoch = document.parse_epoch;
         document.parse_in_flight = true;
         cx.spawn(async move |this, cx| {
             let (tree, spans) = cx
-                .background_spawn(async move { crate::highlight::parse(language, &text, tree) })
+                .background_spawn(async move {
+                    let text = buffer.to_string();
+                    crate::highlight::parse(language, &text, tree)
+                })
                 .await;
             this.update(cx, |view, cx| {
-                view.apply_parse(tab_id, revision, tree, spans, cx)
+                view.apply_parse(tab_id, revision, epoch, tree, spans, cx)
             })
             .ok();
         })
@@ -4816,6 +4902,7 @@ impl Editor {
         &mut self,
         tab_id: u64,
         revision: u64,
+        epoch: u64,
         tree: Option<tree_sitter::Tree>,
         spans: Vec<crate::highlight::Span>,
         cx: &mut Context<Self>,
@@ -4824,6 +4911,13 @@ impl Editor {
             return; // Tab closed while parsing; drop the result.
         };
         document.parse_in_flight = false;
+        if document.parse_epoch != epoch {
+            // Syntax state was invalidated while this parse ran (undo/redo,
+            // reload, language change): its tree describes text that no
+            // longer exists, so keep nothing. The notify starts a fresh parse.
+            cx.notify();
+            return;
+        }
         document.syntax_tree = tree;
         // Edits made while this parse was running could not be applied to the
         // checked-out tree; apply them now so the stored tree matches the
@@ -4840,8 +4934,8 @@ impl Editor {
         // re-parses (the folded spans are a close approximation until then).
         let mut adjusted = spans;
         for edit in &queued {
-            adjusted = crate::highlight::adjust_spans(
-                &adjusted,
+            crate::highlight::adjust_spans_in_place(
+                &mut adjusted,
                 edit.start_byte,
                 edit.old_end_byte - edit.start_byte,
                 edit.new_end_byte - edit.start_byte,
@@ -4897,15 +4991,16 @@ impl Editor {
         }
 
         if !document.highlight_spans.is_empty() {
-            let adjusted = crate::highlight::adjust_spans(
-                &document.highlight_spans,
+            crate::highlight::adjust_spans_in_place(
+                Arc::make_mut(&mut document.highlight_spans),
                 info.start_byte,
                 info.removed.len(),
                 info.inserted.len(),
             );
-            document.highlight_spans = Arc::new(adjusted);
         }
         document.spans_revision = Some(document.history.revision());
+        document.note_edit_longest(info);
+        document.note_edit_folds(info);
     }
 
     fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
@@ -5471,12 +5566,7 @@ impl Editor {
         {
             return;
         }
-        let last = document.buffer.line_count().saturating_sub(1);
-        let mut longest = 0usize;
-        for line in 0..=last {
-            let bounds = document.buffer.line_content_bounds(line);
-            longest = longest.max(bounds.end - bounds.start);
-        }
+        let longest = document.buffer.longest_line_chars();
         document.longest_cache = Some((revision, longest));
     }
 
@@ -9235,5 +9325,71 @@ fn load_error_of(error: FileError) -> LoadError {
     match error {
         FileError::NotUtf8 => LoadError::NotUtf8,
         other => LoadError::Other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod edit_cache_tests {
+    use super::*;
+
+    fn document(text: &str) -> Document {
+        let mut doc = Document::blank("t".to_string());
+        doc.buffer = TextBuffer::from_string(text.to_string());
+        doc.longest_cache = Some((doc.history.revision(), doc.buffer.longest_line_chars()));
+        doc.folds = fold_ranges(&doc.buffer);
+        doc.folds_revision = Some(doc.history.revision());
+        doc
+    }
+
+    fn apply(doc: &mut Document, range: Range<usize>, text: &str) {
+        let before = doc.selection;
+        let change = edit::replace(&mut doc.buffer, range, text);
+        let after = Selection::caret(change.end());
+        let info = edit_info(&doc.buffer, &change);
+        doc.history.record(change, EditKind::Other, before, after);
+        doc.note_edit_longest(&info);
+        doc.note_edit_folds(&info);
+    }
+
+    #[test]
+    fn fold_line_indent_matches_core_scanner() {
+        assert_eq!(fold_line_indent("    code"), Some(4));
+        assert_eq!(fold_line_indent("\tcode"), Some(4));
+        assert_eq!(fold_line_indent("  \t x"), Some(7));
+        assert_eq!(fold_line_indent("plain"), Some(0));
+        assert_eq!(fold_line_indent("   "), None);
+        assert_eq!(fold_line_indent("\t\r"), None);
+    }
+
+    #[test]
+    fn longest_cache_follows_single_line_edits() {
+        let mut doc = document("short\nlongest line\nx");
+        // Typing on a line that is not the longest keeps the cache valid.
+        apply(&mut doc, 5..5, "x");
+        assert_eq!(doc.longest_cache, Some((doc.history.revision(), 12)));
+        // Growing line 0 past the old maximum updates it in place.
+        apply(&mut doc, 6..6, "1234567");
+        assert_eq!(doc.buffer.line(0), "shortx1234567");
+        assert_eq!(doc.longest_cache, Some((doc.history.revision(), 13)));
+        // Shrinking the longest line drops the cache so the next scan
+        // re-derives the true maximum.
+        apply(&mut doc, 12..13, "");
+        assert_eq!(doc.buffer.line(0), "shortx123456");
+        assert_eq!(doc.longest_cache, None);
+    }
+
+    #[test]
+    fn folds_stay_valid_for_mid_line_edits_only() {
+        let mut doc = document("fn a() {\n  x\n}");
+        // Typing inside a line cannot change any indent or blankness.
+        apply(&mut doc, 12..12, "y");
+        assert_eq!(doc.folds_revision, Some(doc.history.revision()));
+        // Changing a line's leading whitespace changes the fold shape.
+        apply(&mut doc, 9..9, "  ");
+        assert_ne!(doc.folds_revision, Some(doc.history.revision()));
+        // A newline can split or join blocks, so folds are recomputed too.
+        let mut doc = document("fn a() {\n  x\n}");
+        apply(&mut doc, 12..12, "\n");
+        assert_ne!(doc.folds_revision, Some(doc.history.revision()));
     }
 }

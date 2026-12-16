@@ -887,3 +887,45 @@ Consequences, accepted knowingly:
   dirty-tree refusal + confirmation, vs safe `git revert`
   creating a new commit), and staging scope (commit-all vs
   per-file staging UI).
+
+## 0024 — Three editor bug fixes: horizontal scroll, colour stability, big-file typing
+
+**Date:** 2026-12-16
+**Status:** Accepted (owner bug reports)
+
+- **Caret scrolling past the right edge** (commit b5da6bc):
+  `render` overwrote the per-column viewport mirror with the whole window
+  size every frame, and `on_resize` skipped refreshing the mirror when the
+  size was unchanged. Key handlers therefore measured the caret against the
+  window instead of the text column, so horizontal scroll began only after
+  the caret passed the window's right edge. `window_size` (menus, sidebar)
+  and `viewport` (active column) are now separate; the context menu clamps
+  against the window and the sidebar scrollbar hover uses the measured list
+  height, not the editor viewport.
+- **Syntax colours shifting while typing** (highlight pipeline):
+  (1) `line_runs` found spans straddling a line with a bounded 16-span
+  lookback that stopped at the first non-straddling span, so later lines of
+  multi-line constructs (JS templates, Python triple-quoted strings) lost
+  their colour and flipped as inner spans appeared/disappeared. Parsed spans
+  are now normalised once (`resolve_overlaps`) into a sorted, disjoint list
+  and `line_runs` uses one binary search for the single possible straddler.
+  (2) `adjust_spans` dropped every span an edit touched, blanking the whole
+  remaining multi-line token until the background parse landed; boundary
+  offsets now map through the edit so the token stays coloured. (3) Undo,
+  redo, reload and language change while a parse was running let the stale
+  parse result seed the next incremental parse with a tree from old text;
+  `parse_epoch` now discards those results.
+- **Typing lag in large files**: the per-keystroke UI-thread cost was
+  O(file): `fold_ranges` allocated a line String and rescanned to each
+  block end (O(lines²)), the longest-line scan indexed the rope per line, and
+  every edit cloned the whole span vector. `fold_ranges` is now one
+  chunked-rope pass with a stack, `longest_line_chars` is one chunked pass,
+  span adjustment runs in place through `Arc::make_mut`, and the longest /
+  fold caches carry forward across single-line edits that cannot change them
+  (indent/blankness profile unchanged, longest length tracked). The buffer
+  is flattened to text on the parse thread instead of the UI thread, and the
+  shaped-line cache keeps only the rows on screen. A 20k-line JS file in a
+  release build went from ~30 ms per keystroke of UI work to ~3 ms
+  (fold 11→1.6 ms, longest 15→0.8 ms, spans 2.4→0.4 ms); the background
+  whole-tree highlight query (~300 ms per parse there) remains, but no
+  longer blocks the UI thread.

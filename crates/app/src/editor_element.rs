@@ -339,70 +339,26 @@ impl Element for EditorElement {
                 has_folds,
             )
         };
-
-        // Cache shaped lines so an idle repaint shapes nothing.
+        // Cache shaped lines so an idle repaint shapes nothing. Only the rows
+        // on screen are kept, so holding a key in a long session cannot grow
+        // the cache with a shaped line for every intermediate draft.
         let shaped_lines: Vec<gpui::ShapedLine> = {
-            let mut cache = std::mem::take(
+            let mut old_cache = std::mem::take(
                 &mut self
                     .editor
                     .update(cx, |editor, _| std::mem::take(&mut editor.line_cache)),
             );
+            let mut cache: std::collections::HashMap<u64, gpui::ShapedLine> =
+                std::collections::HashMap::with_capacity(rows.len());
             let mut shaped = Vec::with_capacity(rows.len());
             for row in &rows {
-                if let Some(line) = cache.get(&row.key) {
-                    shaped.push(line.clone());
-                    continue;
-                }
-                let text_runs: Vec<TextRun> = if row.runs.is_empty() {
-                    vec![TextRun {
-                        len: row.text.len(),
-                        font: font.clone(),
-                        color: text_color.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }]
+                let line = if let Some(line) = old_cache.remove(&row.key) {
+                    line
+                } else if let Some(line) = cache.get(&row.key) {
+                    line.clone()
                 } else {
-                    row.runs
-                        .iter()
-                        .map(|(len, key)| {
-                            let (run_font, color) = match key {
-                                Some(key) => {
-                                    // Bold/Italic faces are bundled and share the
-                                    // Regular advance, so theme bold/italic runs
-                                    // stay on the monospace grid. (Requesting them
-                                    // before the faces were bundled made GPUI
-                                    // substitute a wider proportional fallback —
-                                    // DECISIONS 0021, eleventh follow-up.)
-                                    let syntax = theme.syntax_color(*key);
-                                    let mut run_font = font.clone();
-                                    if syntax.bold {
-                                        run_font.weight = gpui::FontWeight::BOLD;
-                                    }
-                                    if syntax.italic {
-                                        run_font.style = gpui::FontStyle::Italic;
-                                    }
-                                    (run_font, crate::theme::to_rgba(syntax.color).into())
-                                }
-                                None => (font.clone(), text_color.into()),
-                            };
-                            TextRun {
-                                len: *len,
-                                font: run_font,
-                                color,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }
-                        })
-                        .collect()
+                    shape_row(row, &theme, &font, font_size, text_color, window)
                 };
-                let line = window.text_system().shape_line(
-                    SharedString::from(row.text.clone()),
-                    font_size,
-                    &text_runs,
-                    None,
-                );
                 cache.insert(row.key, line.clone());
                 shaped.push(line);
             }
@@ -656,6 +612,68 @@ fn paint_chevron(
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
     }
+}
+
+/// Shape one visible editor row with its syntax runs. The result is cached
+/// per row key by the paint pass; only rows on screen are kept.
+fn shape_row(
+    row: &Row,
+    theme: &Arc<fasditor_core::Theme>,
+    font: &gpui::Font,
+    font_size: gpui::Pixels,
+    text_color: gpui::Rgba,
+    window: &mut Window,
+) -> gpui::ShapedLine {
+    let text_runs: Vec<TextRun> = if row.runs.is_empty() {
+        vec![TextRun {
+            len: row.text.len(),
+            font: font.clone(),
+            color: text_color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }]
+    } else {
+        row.runs
+            .iter()
+            .map(|(len, key)| {
+                let (run_font, color) = match key {
+                    Some(key) => {
+                        // Bold/Italic faces are bundled and share the
+                        // Regular advance, so theme bold/italic runs stay on
+                        // the monospace grid. (Requesting them before the
+                        // faces were bundled made GPUI substitute a wider
+                        // proportional fallback — DECISIONS 0021, eleventh
+                        // follow-up.)
+                        let syntax = theme.syntax_color(*key);
+                        let mut run_font = font.clone();
+                        if syntax.bold {
+                            run_font.weight = gpui::FontWeight::BOLD;
+                        }
+                        if syntax.italic {
+                            run_font.style = gpui::FontStyle::Italic;
+                        }
+                        (run_font, crate::theme::to_rgba(syntax.color).into())
+                    }
+                    None => (font.clone(), text_color.into()),
+                };
+                TextRun {
+                    len: *len,
+                    font: run_font,
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }
+            })
+            .collect()
+    };
+    window.text_system().shape_line(
+        SharedString::from(row.text.clone()),
+        font_size,
+        &text_runs,
+        None,
+    )
 }
 
 /// Clip a line's highlight runs (byte lengths covering the whole line) to

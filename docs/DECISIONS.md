@@ -337,6 +337,14 @@ carry the pid so simultaneous saves cannot corrupt each other.
   session save, not instantly.
 - Preferences (`settings.json`) and session (`session.json`) stay
   separate files, so neither write can clobber the other's data.
+- Follow-up (owner report): File > New Window opened a clone of
+  the current window (same folder, tabs, splits) because the
+  spawned instance ran the normal startup restore. It now spawns
+  with `--new-window`: blank session (settings still apply), and
+  the instance never writes `session.json` (`persist_session`
+  gate in `save_session_now`), so it also cannot clobber the main
+  window's saved state on exit. Window bounds use the default
+  size/position in fresh windows.
 
 ## 0013 — Remaining grammars added; markdown block-level only
 

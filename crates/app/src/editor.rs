@@ -1226,6 +1226,9 @@ pub struct Editor {
     tab_restore: std::collections::HashMap<u64, (usize, usize)>,
     /// Last seen window rectangle (refreshed every render), for session saves.
     window_bounds: Option<fasditor_core::SessionWindow>,
+    /// False in `--new-window` instances: they start blank and must
+    /// not persist `session.json` (see StartupData::fresh_window).
+    persist_session: bool,
     /// The open title-bar menu, when any.
     open_menu: Option<MenuKind>,
     /// Title-bar menu currently under the mouse (drives the hover
@@ -1298,6 +1301,11 @@ struct MenuItemRow<'a> {
 pub struct StartupData {
     pub settings: Settings,
     pub session: fasditor_core::Session,
+    /// True for instances started via File > New Window
+    /// (`--new-window`): start blank (no session restore — the
+    /// session passed is empty) and never write `session.json`, so
+    /// the new window cannot clobber the main window's saved state.
+    pub fresh_window: bool,
 }
 
 impl Editor {
@@ -1310,7 +1318,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let StartupData { settings, session } = startup;
+        let StartupData {
+            settings,
+            session,
+            fresh_window,
+        } = startup;
         // A saved theme wins; with none saved, follow the OS appearance.
         let theme_kind = settings.theme.unwrap_or_else(|| {
             if window.appearance() == gpui::WindowAppearance::Light {
@@ -1405,6 +1417,7 @@ impl Editor {
             pending_expand: Vec::new(),
             tab_restore: std::collections::HashMap::new(),
             window_bounds: None,
+            persist_session: !fresh_window,
             open_menu: None,
             hovered_menu: None,
             menu_pill_bounds: std::rc::Rc::new([
@@ -1532,6 +1545,9 @@ impl Editor {
     }
 
     fn save_session_now(&mut self) {
+        if !self.persist_session {
+            return;
+        }
         crate::settings::save_session(&self.current_session());
     }
 
@@ -4134,7 +4150,10 @@ impl Editor {
             SaveAll => self.save_all(cx),
             NewWindow => match std::env::current_exe() {
                 Ok(exe) => {
-                    if let Err(error) = std::process::Command::new(exe).spawn() {
+                    // --new-window: blank start, no session restore and
+                    // no session writes (see StartupData::fresh_window).
+                    if let Err(error) = std::process::Command::new(exe).arg("--new-window").spawn()
+                    {
                         self.set_status_message(
                             format!("Could not open a new window. ({error})"),
                             true,

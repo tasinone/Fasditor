@@ -86,12 +86,22 @@ fn restored_bounds(cx: &App, saved: Option<&fasditor_core::SessionWindow>) -> Wi
 }
 
 fn main() {
-    // The first positional argument is the file to open; anything else is ignored for now.
-    let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    // The first positional argument is the file to open; anything else is
+    // ignored except --new-window (File > New Window: blank start with
+    // no session restore, see StartupData::fresh_window).
+    let mut path: Option<PathBuf> = None;
+    let mut fresh_window = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--new-window" {
+            fresh_window = true;
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        }
+    }
 
     application()
         .with_assets(EmbeddedAssets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             // Register the embedded editor font before any window exists, so the first
             // frame is already shaped with JetBrains Mono.
             let editor_font = font::load(cx);
@@ -113,7 +123,11 @@ fn main() {
             };
             // Loaded once; the editor owns them and writes them back on change.
             let settings = settings::load_settings();
-            let session = settings::load_session();
+            let session = if fresh_window {
+                fasditor_core::Session::default()
+            } else {
+                settings::load_session()
+            };
             let session_window = session.window.clone();
             let window_bounds = restored_bounds(cx, session_window.as_ref());
 
@@ -141,6 +155,7 @@ fn main() {
                             editor::StartupData {
                                 settings: settings.clone(),
                                 session: session.clone(),
+                                fresh_window,
                             },
                             window,
                             cx,

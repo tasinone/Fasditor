@@ -1,6 +1,14 @@
 //! Embedded fonts: JetBrains Mono (Regular/Bold/Italic/BoldItalic) for
 //! code and Inter for the UI (Regular/Medium/SemiBold/Bold).
 //! Registration happens once at startup; the editor advance is derived here.
+//!
+//! Deliberately NOT bundled: the Inter italic faces and
+//! SymbolsNerdFontMono. Nothing in the app requests them (the UI never
+//! sets italic; icons are SVGs), and every bundled byte must earn its
+//! place (owner priority 3, small binary). Bundle a face only when a
+//! feature actually requests it — the owner's full font folder
+//! (outside this repo) is the source if that ever happens
+//! (DECISIONS 0021, eleventh follow-up).
 
 use std::borrow::Cow;
 

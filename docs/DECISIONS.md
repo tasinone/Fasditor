@@ -800,6 +800,11 @@ Consequences, accepted knowingly:
   bold/italic syntax renders as designed. Cost: ~580 KB of binary
   (inside the 10% PERF budget); re-measure at the next release
   build.
+  Deliberately not bundled from the same source folder: the Inter
+  italic faces and SymbolsNerdFontMono. No code requests italic UI
+  text or Nerd Font glyphs (icons are SVG), so they stay out of
+  the binary until a feature actually asks for them — the rule is
+  "bundle only what is requested" (also recorded in `font.rs`).
 
 ## 0022 — Tree level reloads preserve expanded folders
 

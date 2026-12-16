@@ -260,6 +260,43 @@ impl Document {
         self.parse_epoch = self.parse_epoch.wrapping_add(1);
     }
 
+    /// Fold a finished background parse back into the document. Returns false
+    /// when the result was discarded because the syntax state was invalidated
+    /// while the parse ran. A parse that finished behind the buffer keeps the
+    /// spans already adjusted by later edits; mapping the stale spans through
+    /// every queued edit here cost O(spans × edits) on the UI thread at once,
+    /// and only the next exact parse can be trusted anyway.
+    fn apply_parse_result(
+        &mut self,
+        revision: u64,
+        epoch: u64,
+        tree: Option<tree_sitter::Tree>,
+        spans: Vec<crate::highlight::Span>,
+    ) -> bool {
+        self.parse_in_flight = false;
+        if self.parse_epoch != epoch {
+            self.pending_tree_edits.clear();
+            return false;
+        }
+        self.syntax_tree = tree;
+        // Edits made while the parse ran could not be applied to the checked-out
+        // tree; apply them now so the stored tree matches the current text before
+        // it is reused. The parser has already included every earlier edit.
+        let queued = std::mem::take(&mut self.pending_tree_edits);
+        if let Some(stored) = &mut self.syntax_tree {
+            for edit in &queued {
+                stored.edit(edit);
+            }
+        }
+        let current = self.history.revision();
+        if current == revision {
+            self.highlight_spans = Arc::new(spans);
+            self.parsed_revision = Some(revision);
+            self.spans_revision = Some(current);
+        }
+        true
+    }
+
     /// The largest first-visible (line, segment) that still fills a
     /// viewport of `visible_rows` visual rows: walk back from EOF
     /// counting visual rows until the viewport is covered. Every
@@ -4877,6 +4914,9 @@ impl Editor {
             return;
         };
         let tree = document.syntax_tree.take();
+        // Pending edits describe changes already contained in this parse's
+        // text; nothing older may be applied when its result comes back.
+        document.pending_tree_edits.clear();
         let epoch = document.parse_epoch;
         document.parse_in_flight = true;
         cx.spawn(async move |this, cx| {
@@ -4910,43 +4950,7 @@ impl Editor {
         let Some(document) = self.tab_by_id_mut(tab_id) else {
             return; // Tab closed while parsing; drop the result.
         };
-        document.parse_in_flight = false;
-        if document.parse_epoch != epoch {
-            // Syntax state was invalidated while this parse ran (undo/redo,
-            // reload, language change): its tree describes text that no
-            // longer exists, so keep nothing. The notify starts a fresh parse.
-            cx.notify();
-            return;
-        }
-        document.syntax_tree = tree;
-        // Edits made while this parse was running could not be applied to the
-        // checked-out tree; apply them now so the stored tree matches the
-        // current text before it is reused.
-        let queued = std::mem::take(&mut document.pending_tree_edits);
-        if let Some(stored) = &mut document.syntax_tree {
-            for edit in &queued {
-                stored.edit(edit);
-            }
-        }
-        // Fold those edits into the returned spans too, so colours appear
-        // even when the parse finished behind the buffer. `parsed_revision`
-        // only advances when the parse was exact; otherwise the next render
-        // re-parses (the folded spans are a close approximation until then).
-        let mut adjusted = spans;
-        for edit in &queued {
-            crate::highlight::adjust_spans_in_place(
-                &mut adjusted,
-                edit.start_byte,
-                edit.old_end_byte - edit.start_byte,
-                edit.new_end_byte - edit.start_byte,
-            );
-        }
-        document.highlight_spans = Arc::new(adjusted);
-        let current = document.history.revision();
-        if current == revision {
-            document.parsed_revision = Some(revision);
-        }
-        document.spans_revision = Some(current);
+        document.apply_parse_result(revision, epoch, tree, spans);
         cx.notify();
     }
 
@@ -9391,5 +9395,91 @@ mod edit_cache_tests {
         let mut doc = document("fn a() {\n  x\n}");
         apply(&mut doc, 12..12, "\n");
         assert_ne!(doc.folds_revision, Some(doc.history.revision()));
+    }
+}
+
+#[cfg(test)]
+mod parse_pipeline_tests {
+    use super::*;
+
+    fn push_edit(doc: &mut Document, range: Range<usize>, text: &str) {
+        let change = edit::replace(&mut doc.buffer, range, text);
+        let info = edit_info(&doc.buffer, &change);
+        let edit = crate::highlight::input_edit(
+            info.start_byte,
+            info.start_point,
+            &info.removed,
+            &info.inserted,
+        );
+        doc.history
+            .record(change, EditKind::Other, doc.selection, doc.selection);
+        if let Some(tree) = &mut doc.syntax_tree {
+            tree.edit(&edit);
+        } else if doc.parse_in_flight {
+            doc.pending_tree_edits.push(edit);
+        }
+        doc.spans_revision = Some(doc.history.revision());
+    }
+
+    #[test]
+    fn stale_parse_results_cannot_leak_pending_edits() {
+        let text0 = "const a = 1;\nconst b = 2;\n";
+        let mut doc = Document::blank("t".to_string());
+        doc.buffer = TextBuffer::from_string(text0.to_string());
+        let (tree, spans) = crate::highlight::parse(Language::JavaScript, text0, None);
+        doc.syntax_tree = tree;
+        doc.highlight_spans = Arc::new(spans);
+        doc.parsed_revision = Some(0);
+        doc.spans_revision = Some(0);
+
+        // A parse of revision 0 is in flight (tree checked out).
+        let tree_in_flight = doc.syntax_tree.take();
+        let epoch0 = doc.parse_epoch;
+        doc.parse_in_flight = true;
+
+        // Undo/reload-like invalidation, then typing while the parse runs.
+        doc.invalidate_syntax();
+        push_edit(&mut doc, 10..10, "x");
+        assert_eq!(doc.pending_tree_edits.len(), 1);
+
+        // The stale result lands: discarded and its pending edits cleared.
+        let (_, stale_spans) = crate::highlight::parse(Language::JavaScript, text0, None);
+        assert!(!doc.apply_parse_result(0, epoch0, tree_in_flight, stale_spans));
+        assert!(doc.pending_tree_edits.is_empty());
+        assert!(!doc.parse_in_flight);
+
+        // Fresh parse starts at the current revision (no old tree); another
+        // edit lands while it runs.
+        let text1 = doc.buffer.to_string();
+        let epoch1 = doc.parse_epoch;
+        let rev1 = doc.history.revision();
+        doc.parse_in_flight = true;
+        push_edit(&mut doc, 12..12, "y");
+        assert_eq!(doc.pending_tree_edits.len(), 1);
+
+        let (tree1, spans1) = crate::highlight::parse(Language::JavaScript, &text1, None);
+        assert!(doc.apply_parse_result(rev1, epoch1, tree1, spans1));
+        assert!(doc.pending_tree_edits.is_empty());
+
+        // The stored tree had only the later edit applied; reusing it must
+        // give the same result as a fresh parse (a leaked old edit would not).
+        let text2 = doc.buffer.to_string();
+        let (_, reused) =
+            crate::highlight::parse(Language::JavaScript, &text2, doc.syntax_tree.take());
+        let (_, fresh) = crate::highlight::parse(Language::JavaScript, &text2, None);
+        assert_eq!(reused, fresh);
+    }
+
+    #[test]
+    fn exact_parse_result_replaces_spans() {
+        let text = "const a = 1;\n";
+        let mut doc = Document::blank("t".to_string());
+        doc.buffer = TextBuffer::from_string(text.to_string());
+        doc.parse_in_flight = true;
+        let (tree, spans) = crate::highlight::parse(Language::JavaScript, text, None);
+        assert!(doc.apply_parse_result(0, doc.parse_epoch, tree, spans.clone()));
+        assert_eq!(doc.spans_revision, Some(0));
+        assert_eq!(doc.parsed_revision, Some(0));
+        assert_eq!(*doc.highlight_spans, spans);
     }
 }

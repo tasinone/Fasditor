@@ -368,12 +368,21 @@ impl Element for EditorElement {
                         .map(|(len, key)| {
                             let (run_font, color) = match key {
                                 Some(key) => {
-                                    // Only the Regular face is bundled. Asking GPUI for
-                                    // bold/italic makes it substitute a proportional system
-                                    // fallback, whose wider advances break the monospace
-                                    // scroll/caret grid. Keep the theme color, not the face.
+                                    // Bold/Italic faces are bundled and share the
+                                    // Regular advance, so theme bold/italic runs
+                                    // stay on the monospace grid. (Requesting them
+                                    // before the faces were bundled made GPUI
+                                    // substitute a wider proportional fallback —
+                                    // DECISIONS 0021, eleventh follow-up.)
                                     let syntax = theme.syntax_color(*key);
-                                    (font.clone(), crate::theme::to_rgba(syntax.color).into())
+                                    let mut run_font = font.clone();
+                                    if syntax.bold {
+                                        run_font.weight = gpui::FontWeight::BOLD;
+                                    }
+                                    if syntax.italic {
+                                        run_font.style = gpui::FontStyle::Italic;
+                                    }
+                                    (run_font, crate::theme::to_rgba(syntax.color).into())
                                 }
                                 None => (font.clone(), text_color.into()),
                             };

@@ -8,8 +8,9 @@ the crate sources.
 
 ### JetBrains Mono
 
-- Files: `assets/fonts/JetBrainsMono-Regular.ttf`, `assets/fonts/OFL.txt`
-- Version: 2.304 (static Regular)
+- Files: `assets/fonts/JetBrainsMono-Regular.ttf`, `JetBrainsMono-Bold.ttf`,
+  `JetBrainsMono-Italic.ttf`, `JetBrainsMono-BoldItalic.ttf`, `assets/fonts/OFL.txt`
+- Version: 2.304 (static faces)
 - Copyright 2020 The JetBrains Mono Project Authors
   (https://github.com/JetBrains/JetBrainsMono)
 - License: SIL Open Font License, Version 1.1. Full text in

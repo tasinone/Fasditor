@@ -793,6 +793,13 @@ Consequences, accepted knowingly:
   Mono Regular face and use only the theme's syntax colour,
   keeping every glyph on the measured monospace grid (also removes
   the silent font fallback).
+  Same-day correction (owner supplied the font files): the real
+  JetBrains Mono Bold/Italic/BoldItalic faces are now bundled and
+  registered, and editor runs again take the theme's bold/italic
+  faces — same advance in every face, so the grid stays exact and
+  bold/italic syntax renders as designed. Cost: ~580 KB of binary
+  (inside the 10% PERF budget); re-measure at the next release
+  build.
 
 ## 0022 — Tree level reloads preserve expanded folders
 

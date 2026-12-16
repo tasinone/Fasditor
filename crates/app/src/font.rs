@@ -1,5 +1,5 @@
-//! Embedded fonts: JetBrains Mono Regular for code (only that weight, to keep
-//! the binary small) and Inter for the UI (Regular/Medium/SemiBold/Bold).
+//! Embedded fonts: JetBrains Mono (Regular/Bold/Italic/BoldItalic) for
+//! code and Inter for the UI (Regular/Medium/SemiBold/Bold).
 //! Registration happens once at startup; the editor advance is derived here.
 
 use std::borrow::Cow;
@@ -11,9 +11,18 @@ use crate::editor::FONT_SIZE;
 /// Family name exactly as written inside the font file (`name` table, nameID 1).
 pub const FAMILY: &str = "JetBrains Mono";
 
-/// The embedded Regular weight. Tracked in git; see AGENTS.md section 12.8.
+/// Embedded JetBrains Mono faces. Tracked in git; see AGENTS.md section
+/// 12.8. All four faces share the same monospace advance, so syntax
+/// bold/italic runs stay on the measured grid instead of falling back
+/// to a substituted proportional font (which widened lines past the
+/// horizontal scroll maximum — DECISIONS 0021, eleventh follow-up).
 const JETBRAINS_MONO_REGULAR: &[u8] =
     include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.ttf");
+const JETBRAINS_MONO_ITALIC: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.ttf");
+const JETBRAINS_MONO_BOLD_ITALIC: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-BoldItalic.ttf");
 
 /// UI family name exactly as written inside the Inter font files.
 pub const UI_FAMILY: &str = "Inter";
@@ -50,6 +59,9 @@ impl EditorFont {
 pub fn load(cx: &App) -> EditorFont {
     if let Err(error) = cx.text_system().add_fonts(vec![
         Cow::Borrowed(JETBRAINS_MONO_REGULAR),
+        Cow::Borrowed(JETBRAINS_MONO_BOLD),
+        Cow::Borrowed(JETBRAINS_MONO_ITALIC),
+        Cow::Borrowed(JETBRAINS_MONO_BOLD_ITALIC),
         Cow::Borrowed(INTER_REGULAR),
         Cow::Borrowed(INTER_MEDIUM),
         Cow::Borrowed(INTER_SEMIBOLD),

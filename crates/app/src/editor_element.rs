@@ -153,6 +153,11 @@ impl Element for EditorElement {
         let font_family = self.editor.read(cx).font.family.clone();
         font.family = font_family;
         let mouse_position = window.mouse_position();
+        let rows_visible = ((f32::from(bounds.size.height) / line_height).ceil() as usize).max(1);
+        let group = self.group;
+        let spans = self.editor.update(cx, |editor, _| {
+            editor.visible_highlight_spans(group, rows_visible)
+        });
 
         // Extract this frame's rows as owned data, then drop the borrow on `cx`.
         let (rows, gutter, scroll_x, font_error, has_folds) = {
@@ -168,7 +173,6 @@ impl Element for EditorElement {
             let EditorStateView::Ready(state, document) = editor.state_for(self.group) else {
                 return;
             };
-            let spans = editor.highlight_spans_for(document);
             let line_count = document.buffer.line_count();
             // Per-group gutter width and hover: chevrons paint only while
             // THIS column's gutter is hovered.
@@ -191,8 +195,6 @@ impl Element for EditorElement {
             let caret_line = document.buffer.line_of(document.selection.head());
             let caret_empty = document.selection.is_empty();
             let selection = document.selection.range();
-            let rows_visible =
-                ((f32::from(bounds.size.height) / line_height).ceil() as usize).max(1);
             // Matches overlapping the visible window, picked once so each row
             // only scans matches that can land on it.
             let search_window: Vec<(usize, std::ops::Range<usize>)> = {

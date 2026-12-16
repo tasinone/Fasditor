@@ -70,6 +70,29 @@ impl TextBuffer {
         self.rope.char_to_byte(index)
     }
 
+    /// Char index for a byte offset, clamped to a char boundary at or below
+    /// `byte_index`.
+    pub fn char_of_byte(&self, byte_index: usize) -> usize {
+        let index = byte_index.min(self.rope.len_bytes());
+        self.rope.byte_to_char(index)
+    }
+
+    /// Total length in UTF-8 bytes.
+    pub fn byte_len(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// UTF-8 bytes from `byte` to the end of the rope chunk holding it, or an
+    /// empty slice past the end. Lets tree-sitter parse straight from the rope
+    /// without copying the file into one contiguous string.
+    pub fn bytes_from(&self, byte: usize) -> &[u8] {
+        if byte >= self.rope.len_bytes() {
+            return &[];
+        }
+        let (chunk, chunk_start, _, _) = self.rope.chunk_at_byte(byte);
+        &chunk.as_bytes()[byte - chunk_start..]
+    }
+
     /// Total number of chars. All editor positions are char offsets into this space.
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
@@ -426,5 +449,25 @@ mod tests {
         assert_eq!(buffer.byte_of_char(4), 7);
         // Past the end clamps to the total byte length.
         assert_eq!(buffer.byte_of_char(99), 7);
+    }
+
+    #[test]
+    fn byte_access_round_trips_multi_byte_text() {
+        let buffer = TextBuffer::from_string("aé世b".to_string());
+        assert_eq!(buffer.byte_len(), 7);
+        assert_eq!(buffer.char_of_byte(3), 2);
+        assert_eq!(buffer.char_of_byte(6), 3);
+        assert_eq!(buffer.char_of_byte(99), 4);
+        // Bytes from a boundary continue across rope chunks without loss.
+        let mut rebuilt = Vec::new();
+        let mut at = 0usize;
+        while at < buffer.byte_len() {
+            let chunk = buffer.bytes_from(at);
+            assert!(!chunk.is_empty());
+            rebuilt.extend_from_slice(chunk);
+            at += chunk.len();
+        }
+        assert_eq!(rebuilt, "aé世b".as_bytes());
+        assert!(buffer.bytes_from(99).is_empty());
     }
 }

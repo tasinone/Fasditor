@@ -55,6 +55,12 @@ fn segments_of(
 pub const CARET_WIDTH: f32 = 2.0;
 /// Lines kept visible above and below the caret when scrolling it into view.
 const SCROLL_MARGIN_LINES: usize = 3;
+
+/// Small buffers reparse synchronously on the UI thread so typed characters
+/// get their colours before the next frame; larger buffers stay on a
+/// background thread. An incremental tree-only parse of a file this size is
+/// cheap; measured cost is recorded in docs/PERF.md.
+const SYNC_PARSE_LIMIT: usize = 64 * 1024;
 /// Horizontal padding inside the gutter and between gutter and code.
 pub const TEXT_PADDING: f32 = 8.0;
 /// Title bar height (custom-drawn row at the top of the window).
@@ -135,6 +141,13 @@ pub enum LoadError {
 }
 
 /// The loaded, editable document.
+struct VisibleHighlights {
+    revision: u64,
+    generation: u64,
+    range: Range<usize>,
+    spans: Arc<Vec<crate::highlight::Span>>,
+}
+
 pub struct Document {
     pub buffer: TextBuffer,
     pub history: History,
@@ -168,14 +181,13 @@ pub struct Document {
     /// Previous syntax tree, handed to the next background parse so it only
     /// re-analyzes what changed. `None` while a parse is running.
     syntax_tree: Option<tree_sitter::Tree>,
-    /// Highlight spans for `parsed_revision`, read by the paint pass.
-    pub highlight_spans: Arc<Vec<crate::highlight::Span>>,
-    /// Buffer revision the current spans were parsed from.
+    /// Buffer revision the current tree was parsed from.
     parsed_revision: Option<u64>,
-    /// Buffer revision the current spans describe. Forward edits adjust the
-    /// spans and advance this; undo/redo clear it (spans paint plain until the
-    /// next parse).
-    spans_revision: Option<u64>,
+    /// Bumped whenever the syntax tree or text changes, for the visible-range
+    /// highlight cache.
+    syntax_generation: u64,
+    /// Cached visible-range highlight spans, read by the paint pass.
+    visible_highlights: Option<VisibleHighlights>,
     /// True while a background parse is running.
     parse_in_flight: bool,
     /// Bumped whenever syntax state is dropped while a parse may be running
@@ -210,9 +222,9 @@ impl Document {
             folds_revision: None,
             save_in_flight: false,
             syntax_tree: None,
-            highlight_spans: Arc::new(Vec::new()),
             parsed_revision: None,
-            spans_revision: None,
+            syntax_generation: 0,
+            visible_highlights: None,
             parse_in_flight: false,
             parse_epoch: 0,
             pending_tree_edits: Vec::new(),
@@ -255,9 +267,45 @@ impl Document {
         self.syntax_tree = None;
         self.pending_tree_edits.clear();
         self.parsed_revision = None;
-        self.spans_revision = None;
-        self.highlight_spans = Arc::new(Vec::new());
+        self.visible_highlights = None;
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
         self.parse_epoch = self.parse_epoch.wrapping_add(1);
+    }
+
+    /// Highlight spans for `range`, cached until the text, tree or range
+    /// changes. Only the requested range is queried, so the paint pass never
+    /// walks the whole file.
+    fn highlight_spans_for_range(
+        &mut self,
+        range: Range<usize>,
+    ) -> Arc<Vec<crate::highlight::Span>> {
+        if range.is_empty() || !crate::highlight::is_enabled(self.language) {
+            return Arc::new(Vec::new());
+        }
+        let revision = self.history.revision();
+        if let Some(cache) = &self.visible_highlights
+            && cache.revision == revision
+            && cache.generation == self.syntax_generation
+            && cache.range == range
+        {
+            return cache.spans.clone();
+        }
+        let Some(tree) = self.syntax_tree.as_ref() else {
+            return Arc::new(Vec::new());
+        };
+        let spans = Arc::new(crate::highlight::highlight(
+            self.language,
+            &self.buffer,
+            tree,
+            range.clone(),
+        ));
+        self.visible_highlights = Some(VisibleHighlights {
+            revision,
+            generation: self.syntax_generation,
+            range,
+            spans: spans.clone(),
+        });
+        spans
     }
 
     /// Fold a finished background parse back into the document. Returns false
@@ -271,7 +319,6 @@ impl Document {
         revision: u64,
         epoch: u64,
         tree: Option<tree_sitter::Tree>,
-        spans: Vec<crate::highlight::Span>,
     ) -> bool {
         self.parse_in_flight = false;
         if self.parse_epoch != epoch {
@@ -288,11 +335,11 @@ impl Document {
                 stored.edit(edit);
             }
         }
+        self.syntax_generation = self.syntax_generation.wrapping_add(1);
+        self.visible_highlights = None;
         let current = self.history.revision();
         if current == revision {
-            self.highlight_spans = Arc::new(spans);
             self.parsed_revision = Some(revision);
-            self.spans_revision = Some(current);
         }
         true
     }
@@ -3737,7 +3784,21 @@ impl Editor {
             return;
         };
         let before = document.selection;
-        let change = edit::insert_newline(&mut document.buffer, before);
+        let caret = before.head();
+        let line = document.buffer.line_of(caret);
+        let bounds = document.buffer.line_content_bounds(line);
+        let text = document.buffer.slice(bounds.clone());
+        let indent_end = text
+            .chars()
+            .take_while(|c| matches!(*c, ' ' | '\t'))
+            .count();
+        let indent = &text[..indent_end];
+        let ending = document.buffer.line_ending().as_str();
+        let change = edit::replace(
+            &mut document.buffer,
+            before.range(),
+            &format!("{}{}", ending, indent),
+        );
         let after = Selection::caret(change.end());
         let edit_info = edit_info(&document.buffer, &change);
         document
@@ -4881,10 +4942,12 @@ impl Editor {
         }
     }
 
-    /// Start a background syntax parse for one group's active tab when its
-    /// buffer revision has moved past the last parsed one. Called from
-    /// every render for every group — renders only happen after edits or
-    /// a finished parse, so this never polls.
+    /// Start a syntax parse for one group's active tab when its buffer
+    /// revision has moved past the last parsed one. Small buffers with an
+    /// existing tree parse synchronously so this frame paints fresh colours;
+    /// larger or first parses run on a background thread. Called from every
+    /// render for every group — renders only happen after edits or a finished
+    /// parse, so this never polls.
     fn maybe_reparse_group(&mut self, group_index: usize, cx: &mut Context<Self>) {
         let Some(group) = self.groups.get(group_index) else {
             return;
@@ -4900,9 +4963,6 @@ impl Editor {
             return;
         }
         let language = document.language;
-        // Clone the rope (cheap) and flatten it to text on the background
-        // thread, so a large file is not copied on the UI thread per keystroke.
-        let buffer = document.buffer.clone();
         let Some(tab_id) = group.active_tab().map(|tab| tab.id) else {
             return;
         };
@@ -4913,72 +4973,91 @@ impl Editor {
         let TabState::Ready(document) = &mut tab.state else {
             return;
         };
-        let tree = document.syntax_tree.take();
+        if document.syntax_tree.is_some() && document.buffer.byte_len() <= SYNC_PARSE_LIMIT {
+            let old_tree = document.syntax_tree.take();
+            document.syntax_tree =
+                crate::highlight::parse_tree(language, &document.buffer, old_tree);
+            document.pending_tree_edits.clear();
+            document.parsed_revision = Some(revision);
+            document.syntax_generation = document.syntax_generation.wrapping_add(1);
+            document.visible_highlights = None;
+            return;
+        }
+        // Clone the rope and tree (cheap, shared handles) and parse on the
+        // background thread, so a large file is never copied or flattened on
+        // the UI thread and the stored tree keeps painting while it runs.
+        let buffer = document.buffer.clone();
+        let tree = document.syntax_tree.clone();
         // Pending edits describe changes already contained in this parse's
         // text; nothing older may be applied when its result comes back.
         document.pending_tree_edits.clear();
         let epoch = document.parse_epoch;
         document.parse_in_flight = true;
         cx.spawn(async move |this, cx| {
-            let (tree, spans) = cx
-                .background_spawn(async move {
-                    let text = buffer.to_string();
-                    crate::highlight::parse(language, &text, tree)
-                })
+            let tree = cx
+                .background_spawn(
+                    async move { crate::highlight::parse_tree(language, &buffer, tree) },
+                )
                 .await;
             this.update(cx, |view, cx| {
-                view.apply_parse(tab_id, revision, epoch, tree, spans, cx)
+                view.apply_parse(tab_id, revision, epoch, tree, cx)
             })
             .ok();
         })
         .detach();
     }
 
-    /// Fold a finished parse back into its tab. Spans from a superseded
-    /// revision are kept only as adjusted approximations (the newer text
-    /// re-parses on the next render); the tree is kept either way as the
-    /// incremental base.
+    /// Fold a finished parse back into its tab. The tree is the incremental
+    /// base for the next parse; visible lines are re-queried from it when the
+    /// paint pass asks for spans.
     fn apply_parse(
         &mut self,
         tab_id: u64,
         revision: u64,
         epoch: u64,
         tree: Option<tree_sitter::Tree>,
-        spans: Vec<crate::highlight::Span>,
         cx: &mut Context<Self>,
     ) {
         let Some(document) = self.tab_by_id_mut(tab_id) else {
             return; // Tab closed while parsing; drop the result.
         };
-        document.apply_parse_result(revision, epoch, tree, spans);
+        document.apply_parse_result(revision, epoch, tree);
         cx.notify();
     }
 
-    /// Highlight spans valid for the active tab's current buffer text, or
-    /// empty ones when they do not describe it. Forward edits keep spans
-    /// adjusted (see `note_edit`), so they stay valid while typing; undo/redo
-    /// invalidate them until the next parse.
-    /// Highlight spans for one specific document (each group paints its
-    /// own document; the active document's spans would be garbage there).
-    pub fn highlight_spans_for(&self, document: &Document) -> Arc<Vec<crate::highlight::Span>> {
-        if document.spans_revision == Some(document.history.revision()) {
-            document.highlight_spans.clone()
-        } else {
-            Arc::new(Vec::new())
-        }
+    /// Highlight spans for one group's visible lines, queried from the rope
+    /// and cached until the text, tree or visible range changes.
+    pub fn visible_highlight_spans(
+        &mut self,
+        group: usize,
+        rows_visible: usize,
+    ) -> Arc<Vec<crate::highlight::Span>> {
+        let Some(group) = self.groups.get_mut(group) else {
+            return Arc::new(Vec::new());
+        };
+        let active = group.active;
+        let Some(tab) = group.tabs.get_mut(active) else {
+            return Arc::new(Vec::new());
+        };
+        let TabState::Ready(document) = &mut tab.state else {
+            return Arc::new(Vec::new());
+        };
+        let last_line = document.buffer.line_count().saturating_sub(1);
+        let first_line = document.scroll_line.min(last_line);
+        let last_visible = (first_line + rows_visible.max(1).saturating_sub(1)).min(last_line);
+        let start_char = document.buffer.line_content_bounds(first_line).start;
+        let end_char = document.buffer.line_content_bounds(last_visible).end;
+        let start_byte = document.buffer.byte_of_char(start_char);
+        let end_byte = document.buffer.byte_of_char(end_char);
+        document.highlight_spans_for_range(start_byte..end_byte)
     }
 
-    /// Keep highlight spans describing the buffer after a forward edit: shift
-    /// the spans after the edit, drop the ones it touched. `start_byte` is the
-    /// edit's byte offset in the new text (identical before the edit, since
-    /// the prefix is unchanged). The adjusted spans stay the painted ones
-    /// until the background reparse replaces them.
     fn note_edit(&mut self, info: &EditInfo) {
         // Keep the kept tree in sync: tree-sitter requires every edit since
         // the tree was parsed to be applied with `Tree::edit` before the tree
-        // is reused, or the next parse reuses stale structure and highlight
-        // spans come back at pre-edit offsets. Edits made while a parse is
-        // running (tree checked out) are queued and applied on its return.
+        // is reused, or the next parse reuses stale structure. Edits made
+        // while a parse is running (tree checked out) are queued and applied
+        // on its return.
         let edit = crate::highlight::input_edit(
             info.start_byte,
             info.start_point,
@@ -4990,19 +5069,12 @@ impl Editor {
         };
         if let Some(tree) = &mut document.syntax_tree {
             tree.edit(&edit);
-        } else if document.parse_in_flight {
+            document.syntax_generation = document.syntax_generation.wrapping_add(1);
+        }
+        if document.parse_in_flight {
             document.pending_tree_edits.push(edit);
         }
-
-        if !document.highlight_spans.is_empty() {
-            crate::highlight::adjust_spans_in_place(
-                Arc::make_mut(&mut document.highlight_spans),
-                info.start_byte,
-                info.removed.len(),
-                info.inserted.len(),
-            );
-        }
-        document.spans_revision = Some(document.history.revision());
+        document.visible_highlights = None;
         document.note_edit_longest(info);
         document.note_edit_folds(info);
     }
@@ -6065,6 +6137,7 @@ impl Editor {
             document.history.break_coalescing();
             document.selection = selection;
         }
+        self.scroll_caret_into_view();
         cx.notify();
     }
 
@@ -9415,10 +9488,11 @@ mod parse_pipeline_tests {
             .record(change, EditKind::Other, doc.selection, doc.selection);
         if let Some(tree) = &mut doc.syntax_tree {
             tree.edit(&edit);
+            doc.syntax_generation = doc.syntax_generation.wrapping_add(1);
         } else if doc.parse_in_flight {
             doc.pending_tree_edits.push(edit);
         }
-        doc.spans_revision = Some(doc.history.revision());
+        doc.visible_highlights = None;
     }
 
     #[test]
@@ -9426,11 +9500,9 @@ mod parse_pipeline_tests {
         let text0 = "const a = 1;\nconst b = 2;\n";
         let mut doc = Document::blank("t".to_string());
         doc.buffer = TextBuffer::from_string(text0.to_string());
-        let (tree, spans) = crate::highlight::parse(Language::JavaScript, text0, None);
+        let (tree, _) = crate::highlight::parse(Language::JavaScript, text0, None);
         doc.syntax_tree = tree;
-        doc.highlight_spans = Arc::new(spans);
         doc.parsed_revision = Some(0);
-        doc.spans_revision = Some(0);
 
         // A parse of revision 0 is in flight (tree checked out).
         let tree_in_flight = doc.syntax_tree.take();
@@ -9443,8 +9515,7 @@ mod parse_pipeline_tests {
         assert_eq!(doc.pending_tree_edits.len(), 1);
 
         // The stale result lands: discarded and its pending edits cleared.
-        let (_, stale_spans) = crate::highlight::parse(Language::JavaScript, text0, None);
-        assert!(!doc.apply_parse_result(0, epoch0, tree_in_flight, stale_spans));
+        assert!(!doc.apply_parse_result(0, epoch0, tree_in_flight));
         assert!(doc.pending_tree_edits.is_empty());
         assert!(!doc.parse_in_flight);
 
@@ -9457,8 +9528,8 @@ mod parse_pipeline_tests {
         push_edit(&mut doc, 12..12, "y");
         assert_eq!(doc.pending_tree_edits.len(), 1);
 
-        let (tree1, spans1) = crate::highlight::parse(Language::JavaScript, &text1, None);
-        assert!(doc.apply_parse_result(rev1, epoch1, tree1, spans1));
+        let (tree1, _) = crate::highlight::parse(Language::JavaScript, &text1, None);
+        assert!(doc.apply_parse_result(rev1, epoch1, tree1));
         assert!(doc.pending_tree_edits.is_empty());
 
         // The stored tree had only the later edit applied; reusing it must
@@ -9475,11 +9546,50 @@ mod parse_pipeline_tests {
         let text = "const a = 1;\n";
         let mut doc = Document::blank("t".to_string());
         doc.buffer = TextBuffer::from_string(text.to_string());
+        doc.language = Language::JavaScript;
         doc.parse_in_flight = true;
-        let (tree, spans) = crate::highlight::parse(Language::JavaScript, text, None);
-        assert!(doc.apply_parse_result(0, doc.parse_epoch, tree, spans.clone()));
-        assert_eq!(doc.spans_revision, Some(0));
+        let (tree, _) = crate::highlight::parse(Language::JavaScript, text, None);
+        assert!(doc.apply_parse_result(0, doc.parse_epoch, tree));
         assert_eq!(doc.parsed_revision, Some(0));
-        assert_eq!(*doc.highlight_spans, spans);
+        let range = 0..doc.buffer.byte_len();
+        let spans = doc.highlight_spans_for_range(range);
+        let (_, expected) = crate::highlight::parse(Language::JavaScript, text, None);
+        assert_eq!(*spans, expected);
+    }
+
+    #[test]
+    fn visible_highlight_cache_keeps_only_the_requested_range() {
+        let text = "const a = 1;\nconst b = 2;\n";
+        let mut doc = Document::blank("t".to_string());
+        doc.buffer = TextBuffer::from_string(text.to_string());
+        doc.language = Language::JavaScript;
+        doc.parse_in_flight = true;
+        let (tree, _) = crate::highlight::parse(Language::JavaScript, text, None);
+        assert!(doc.apply_parse_result(0, doc.parse_epoch, tree));
+        let whole = 0..doc.buffer.byte_len();
+        let first = doc.highlight_spans_for_range(whole.clone());
+        let second = doc.highlight_spans_for_range(whole.clone());
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same range should hit the cache"
+        );
+
+        let line2_start = text.find("const b").expect("line 2");
+        let line2 = line2_start..line2_start + "const b = 2;".len();
+        let visible = doc.highlight_spans_for_range(line2.clone());
+        assert!(!Arc::ptr_eq(&first, &visible));
+        assert!(
+            visible
+                .iter()
+                .all(|span| span.start >= line2.start && span.end <= line2.end),
+            "spans outside the queried range: {visible:?}"
+        );
+
+        push_edit(&mut doc, 8..9, "9");
+        let after_edit = doc.highlight_spans_for_range(whole);
+        assert!(
+            !Arc::ptr_eq(&first, &after_edit),
+            "edits invalidate the cache"
+        );
     }
 }

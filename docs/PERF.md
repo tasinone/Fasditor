@@ -152,3 +152,24 @@ The size growth from 7.7 MiB (M0) is the GPUI app plus eight further grammars
 (DECISIONS 0013). A 10 MB file opens and scrolls without the owner hitting any
 file-size issue, so the 5 MB ask-before-open stays unbuilt (core size logic
 kept; 20/30/50 MB checks planned at project end).
+
+## 2026-12-17: visible-range highlighting and small-file sync parse
+
+Release measurements from a temporary test probe (not kept in the repo),
+synthetic JS lines of `const value_N = "some text for syntax highlighting";`:
+
+| Input | Full parse | Incremental parse (1 char) | Visible query (50 lines) |
+|---|---|---|---|
+| Aethon `index.html` (43,764 B) | 7.3 ms | 0.044 ms | 0.147 ms |
+| Synthetic JS (102,434 B) | 12.2 ms | 3.18 ms | 0.536 ms |
+| Synthetic JS (131,106 B) | 17.9 ms | 1.99 ms | 0.576 ms |
+| Synthetic JS (428,074 B) | 55.8 ms | 7.66 ms | 0.535 ms |
+
+Debug-build incremental parse for the same inputs was ~0.17 ms (HTML) and
+8–28 ms (JS), which is why the synchronous threshold is 64 KB rather than
+Athas's 512 KB. The old whole-file highlight query (~300 ms on the 428 KB JS
+file) is gone; large buffers still parse in the background and keep painting
+from the edited stored tree until the new tree lands.
+
+Release exe size after this change: 18,531,840 bytes (17.7 MiB), +3.8% over
+the 17,853,440-byte post-Markdown-inline build, still inside the 10% budget.

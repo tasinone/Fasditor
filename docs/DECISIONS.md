@@ -929,3 +929,34 @@ Consequences, accepted knowingly:
   (fold 11→1.6 ms, longest 15→0.8 ms, spans 2.4→0.4 ms); the background
   whole-tree highlight query (~300 ms per parse there) remains, but no
   longer blocks the UI thread.
+
+## 0025 — Visible-range highlighting and synchronous small-file reparse
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request, comparing Athas editor)
+
+- **Typed characters flashed plain** because every keystroke cleared the old
+  spans and waited for a background parse that also ran the highlight query
+  over the whole file. Athas reparses small files synchronously before paint
+  and queries only the visible byte range. We adopted both ideas:
+  `SYNC_PARSE_LIMIT = 64 KB` reparses small buffers (with an existing tree)
+  immediately in `maybe_reparse_group` before the frame paints; larger buffers
+  and first parses stay on the background thread. The threshold is
+  conservative for debug builds (measured release incremental parse: 0.044 ms
+  on a 43 KB HTML file, 3.18 ms on a 102 KB JS file); AGENTS.md section 5 now
+  records this small-buffer exception.
+- **Highlight queries only cover visible lines**: `parse_tree` now uses the
+  rope directly (`TextBuffer::bytes_from`) instead of flattening the whole
+  buffer; `highlight(language, buffer, tree, range)` runs each cached query
+  with `QueryCursor::set_byte_range` and clamps captures to the range. The
+  editor caches visible spans per document keyed by buffer revision, syntax
+  generation and byte range, so idle repaints do no query work. Whole-file
+  span vectors, `adjust_spans_in_place` and their tests were removed.
+- **Error-line fallback kept** but limited to ERROR nodes intersecting the
+  requested range. This keeps the HTML/JS error-recovery fixes from 0024 and
+  the open-quote fix without scanning the whole file on every visible query.
+- **Measured (release, 50 visible lines)**: visible highlight ~0.15 ms HTML,
+  ~0.54 ms synthetic JS; previously the whole-file query took ~300 ms on a
+  20k-line JS file. Stored tree stays available while a background parse runs
+  (cloned as the incremental base), so large files keep coloured while the
+  parse is in flight.

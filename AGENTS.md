@@ -68,7 +68,10 @@ Create folders and files only when needed.
 
 - Draw only the visible lines. Never lay out or shape the whole file.
 - Cache shaped text per visible line, and invalidate only the lines that changed.
-- Parse and highlight incrementally, off the UI thread. Never block the UI thread on disk or parsing.
+- Parse and highlight incrementally. Small buffers (up to the measured
+  `SYNC_PARSE_LIMIT`, see `docs/PERF.md`) may reparse synchronously before
+  painting so typed characters never flash plain; larger buffers stay off
+  the UI thread. Never block the UI thread on disk.
 - Load fonts, grammars and optional features lazily, on first use.
 - Closing a tab frees its buffer, syntax tree and undo history.
 - Avoid cloning large strings or the whole buffer. Use the rope, slices, and `Arc` or shared strings in views.

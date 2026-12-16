@@ -1,12 +1,14 @@
-//! Syntax highlighting: parse a document with tree-sitter (on a background
-//! thread, incrementally from the previous tree) and turn query captures into
-//! byte-range spans keyed by core `SyntaxKey`s. The paint pass turns spans
-//! intersecting a visible line into shaped text runs.
+//! Syntax highlighting: parse a document with tree-sitter (incrementally from
+//! the previous tree) and query only the visible byte range for spans keyed by
+//! core `SyntaxKey`s. The paint pass turns spans intersecting a visible line
+//! into shaped text runs.
 //!
 //! Only languages whose grammar feature is enabled produce spans; everything
 //! else stays plain text.
 
-use fasditor_core::{Language, SyntaxKey};
+use std::ops::Range;
+
+use fasditor_core::{Language, SyntaxKey, TextBuffer};
 use tree_sitter::Tree;
 
 /// One highlighted range, in byte offsets into the parsed text.
@@ -24,8 +26,8 @@ pub struct Span {
 /// exactly `text`, where `None` is unhighlighted base text. A plain line (no
 /// spans) yields an empty vec.
 ///
-/// `spans` must be sorted and non-overlapping (the invariant `parse`
-/// establishes and `adjust_spans_in_place` preserves). Span boundaries are
+/// `spans` must be sorted and non-overlapping (the invariant `highlight`
+/// establishes). Span boundaries are
 /// clamped down to char boundaries of `text`: spans parsed from a previous
 /// revision can land mid-character after an edit, and shaping must never slice
 /// there (GPUI panics on it).
@@ -84,52 +86,6 @@ pub fn line_runs(
         runs.clear();
     }
     runs
-}
-
-/// Shift highlight spans through one edit, so colours follow the text until
-/// the next parse replaces them.
-///
-/// The edit replaced bytes `[edit_start, edit_start + removed_len)` of the old
-/// text with `inserted_len` new bytes. Boundary offsets map through the edit
-/// (`x <= edit_start` stays, `edit_start < x <= old_end` lands at the end of
-/// the inserted text, later offsets shift by the length delta), so a token
-/// that contains the edit keeps its colour instead of dragging every line of a
-/// multi-line string or template through plain text and back on each key. A
-/// span the edit collapses entirely is dropped; the sort order and
-/// non-overlapping invariant survive because the mapping is monotonic.
-pub fn adjust_spans_in_place(
-    spans: &mut Vec<Span>,
-    edit_start: usize,
-    removed_len: usize,
-    inserted_len: usize,
-) {
-    let old_end = edit_start + removed_len;
-    let inserted_end = edit_start + inserted_len;
-    let delta = inserted_len as isize - removed_len as isize;
-    let map = |offset: usize| -> usize {
-        if offset <= edit_start {
-            offset
-        } else if offset <= old_end {
-            inserted_end
-        } else {
-            (offset as isize + delta).max(0) as usize
-        }
-    };
-    let mut kept = 0usize;
-    for index in 0..spans.len() {
-        let span = spans[index];
-        let start = map(span.start);
-        let end = map(span.end);
-        if end > start {
-            spans[kept] = Span {
-                start,
-                end,
-                key: span.key,
-            };
-            kept += 1;
-        }
-    }
-    spans.truncate(kept);
 }
 
 /// Build the tree-sitter edit describing one buffer change, for `Tree::edit`.
@@ -194,31 +150,133 @@ pub fn is_enabled(language: Language) -> bool {
     }
 }
 
-/// Parse `text` and return the new tree plus its highlight spans, sorted by
-/// start and non-overlapping (paint-ready, see `resolve_overlaps`).
-///
-/// Passing the previous tree makes the parse incremental: only the edited
-/// regions are re-analyzed. Runs on whatever thread calls it — the editor
-/// calls it from a background task.
-pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    let (tree, mut spans) = parse_language(language, text, old_tree);
-    if is_enabled(language)
-        && let Some(root) = tree.as_ref().map(|tree| tree.root_node())
-    {
-        let mut errors = Vec::new();
-        collect_error_ranges(root, &mut errors);
-        if !errors.is_empty() {
-            fallback_error_lines(language, text, &errors, &mut spans);
-        }
-    }
-    resolve_overlaps(&mut spans);
-    (tree, spans)
+/// Parse the buffer for `language`, reusing `old_tree` for the unchanged
+/// parts. Reads straight from the rope, so no thread ever flattens a whole
+/// document into one string.
+pub fn parse_tree(language: Language, buffer: &TextBuffer, old_tree: Option<Tree>) -> Option<Tree> {
+    let Some(spec) = grammar(language) else {
+        return old_tree;
+    };
+    parse_grammar(&spec, buffer, old_tree)
 }
 
-/// Byte ranges of the outermost ERROR nodes (pruning branches with no error,
-/// so valid files cost one `has_error` call at the root).
-fn collect_error_ranges(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize)>) {
-    if !node.has_error() {
+fn parse_grammar(spec: &GrammarSpec, buffer: &TextBuffer, old_tree: Option<Tree>) -> Option<Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&spec.language).is_err() {
+        eprintln!("Fasditor: {} grammar could not be loaded", spec.name);
+        return old_tree;
+    }
+    let parsed = parser.parse_with(&mut |byte, _| buffer.bytes_from(byte), old_tree.as_ref());
+    parsed.or(old_tree)
+}
+
+/// Highlight spans for `range`, sorted and non-overlapping. The query only
+/// looks at the requested byte range, so the paint pass pays for the visible
+/// lines instead of the whole file.
+pub fn highlight(
+    language: Language,
+    buffer: &TextBuffer,
+    tree: &Tree,
+    range: Range<usize>,
+) -> Vec<Span> {
+    let end = range.end.min(buffer.byte_len());
+    let range = range.start.min(end)..end;
+    if range.is_empty() || !is_enabled(language) {
+        return Vec::new();
+    }
+    let mut spans = raw_highlight(language, buffer, tree, range.clone());
+    resolve_overlaps(&mut spans);
+    if tree.root_node().has_error() {
+        let mut errors = Vec::new();
+        collect_error_ranges_in(tree.root_node(), &range, &mut errors);
+        if !errors.is_empty() {
+            errors.sort_by_key(|error| error.0);
+            fallback_error_lines(language, buffer, &errors, range, &mut spans);
+            resolve_overlaps(&mut spans);
+        }
+    }
+    spans
+}
+
+fn grammar(language: Language) -> Option<GrammarSpec> {
+    #[cfg(feature = "lang-html")]
+    if language == Language::Html {
+        return Some(html_spec());
+    }
+    #[cfg(feature = "lang-css")]
+    if language == Language::Css {
+        return Some(css_spec());
+    }
+    #[cfg(feature = "lang-javascript")]
+    if language == Language::JavaScript {
+        return Some(javascript_spec());
+    }
+    #[cfg(feature = "lang-typescript")]
+    if language == Language::TypeScript {
+        return Some(typescript_spec());
+    }
+    #[cfg(feature = "lang-typescript")]
+    if language == Language::Tsx {
+        return Some(tsx_spec());
+    }
+    #[cfg(feature = "lang-python")]
+    if language == Language::Python {
+        return Some(python_spec());
+    }
+    #[cfg(feature = "lang-xml")]
+    if language == Language::Xml {
+        return Some(xml_spec());
+    }
+    #[cfg(feature = "lang-php")]
+    if language == Language::Php {
+        return Some(php_spec());
+    }
+    #[cfg(feature = "lang-json")]
+    if language == Language::Json {
+        return Some(json_spec());
+    }
+    #[cfg(feature = "lang-markdown")]
+    if language == Language::Markdown {
+        return Some(markdown_spec());
+    }
+    let _ = language;
+    None
+}
+
+struct GrammarSpec {
+    language: tree_sitter::Language,
+    name: &'static str,
+    queries: &'static [&'static str],
+    cache_key: &'static str,
+}
+
+/// Query +/or tree parse, returning spans in query-priority order (higher
+/// priority sources first, so they sort first for equal starts).
+fn raw_highlight(
+    language: Language,
+    buffer: &TextBuffer,
+    tree: &Tree,
+    range: Range<usize>,
+) -> Vec<Span> {
+    let Some(spec) = grammar(language) else {
+        return Vec::new();
+    };
+    let mut spans = query_spans(&spec, tree, buffer, range.clone());
+    #[cfg(feature = "lang-markdown")]
+    if language == Language::Markdown {
+        markdown_inline_spans(buffer, tree, range, &mut spans);
+    }
+    spans
+}
+
+/// Byte ranges of the outermost ERROR nodes intersecting `range`, pruning
+/// branches with no error and skipping children outside the range.
+fn collect_error_ranges_in(
+    node: tree_sitter::Node<'_>,
+    range: &Range<usize>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if !node.has_error() || node.end_byte() <= range.start || node.start_byte() >= range.end {
         return;
     }
     if node.is_error() {
@@ -228,114 +286,116 @@ fn collect_error_ranges(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize
         return;
     }
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_error_ranges(child, out);
+    if cursor.goto_first_child_for_byte(range.start).is_none() {
+        return;
+    }
+    loop {
+        let child = cursor.node();
+        if child.start_byte() >= range.end {
+            break;
+        }
+        if child.end_byte() > range.start {
+            collect_error_ranges_in(child, range, out);
+        }
+        if !cursor.goto_next_sibling() {
+            break;
+        }
     }
 }
 
-/// Re-highlight lines intersecting an ERROR node as standalone lines and
-/// append those spans after the whole-file ones (which keep priority).
-/// Incomplete code on one line (`<div class=`, `const x =`) makes
-/// tree-sitter's error recovery swallow following lines into a structure
-/// whose tokens the query no longer captures, so their colours changed while
-/// typing; parsed on their own those lines highlight normally.
+/// Re-highlight lines intersecting an ERROR node as standalone lines.
+/// Incomplete code on one line (`<div class=`, `<div class="`, `const x =`)
+/// makes tree-sitter's error recovery swallow following lines into the broken
+/// structure: tokens stop existing, or the next line becomes part of a quoted
+/// String span that starts on the unfinished line. Those whole-file spans
+/// cannot be trusted on an error line, so the parse's spans are cut out of
+/// every error line and replaced by the standalone parse of that line.
 fn fallback_error_lines(
     language: Language,
-    text: &str,
+    buffer: &TextBuffer,
     errors: &[(usize, usize)],
-    out: &mut Vec<Span>,
+    range: Range<usize>,
+    spans: &mut Vec<Span>,
 ) {
     const MAX_FALLBACK_LINES: usize = 100;
-    let bytes = text.as_bytes();
+    let mut error_lines: Vec<(usize, usize)> = Vec::new();
     let mut extra = Vec::new();
     let mut error_index = 0usize;
-    let mut done = 0usize;
-    let mut line_start = 0usize;
+    let start_char = buffer.char_of_byte(range.start);
+    let end_char = buffer.char_of_byte(range.end);
+    let first_line = buffer.line_of(start_char);
+    let last_line = buffer.line_of(end_char.saturating_sub(1).max(start_char));
+    let mut line = first_line;
     loop {
-        let line_end = text[line_start..]
-            .find('\n')
-            .map_or(text.len(), |offset| line_start + offset);
-        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
-            line_end - 1
-        } else {
-            line_end
-        };
+        let content = buffer.line_content_bounds(line);
+        let line_start = buffer.byte_of_char(content.start);
+        let content_end = buffer.byte_of_char(content.end);
         while error_index < errors.len() && errors[error_index].1 <= line_start {
             error_index += 1;
         }
         let intersects = error_index < errors.len()
             && errors[error_index].0 < content_end
             && errors[error_index].1 > line_start;
-        if intersects && content_end > line_start && done < MAX_FALLBACK_LINES {
-            let line_text = &text[line_start..content_end];
-            let (_, local) = parse_language(language, line_text, None);
-            for mut span in local {
-                span.start += line_start;
-                span.end += line_start;
-                extra.push(span);
+        if intersects && content_end > line_start && error_lines.len() < MAX_FALLBACK_LINES {
+            error_lines.push((line_start, content_end));
+            let line_buffer = TextBuffer::from_string(buffer.slice(content));
+            if let Some(local_tree) = parse_tree(language, &line_buffer, None) {
+                for mut span in raw_highlight(
+                    language,
+                    &line_buffer,
+                    &local_tree,
+                    0..line_buffer.byte_len(),
+                ) {
+                    span.start += line_start;
+                    span.end += line_start;
+                    extra.push(span);
+                }
             }
-            done += 1;
         }
-        if line_end >= text.len() {
+        if line >= last_line {
             break;
         }
-        line_start = line_end + 1;
+        line += 1;
     }
-    if !extra.is_empty() {
-        out.extend(extra);
-        out.sort_by_key(|span| span.start);
+    if error_lines.is_empty() {
+        return;
     }
-}
-
-/// Dispatch to the language's parser, returning raw spans in query-priority
-/// order (higher priority sources first, so they sort first for equal starts).
-fn parse_language(
-    language: Language,
-    text: &str,
-    old_tree: Option<Tree>,
-) -> (Option<Tree>, Vec<Span>) {
-    #[cfg(feature = "lang-html")]
-    if language == Language::Html {
-        return parse_html(text, old_tree);
+    // Keep only the parts of the whole-file spans that lie outside the error
+    // lines; inside those lines the standalone parse is the source of truth.
+    let mut rewritten: Vec<Span> = Vec::with_capacity(spans.len() + extra.len());
+    let mut range_index = 0usize;
+    for span in spans.iter().copied() {
+        while range_index < error_lines.len() && error_lines[range_index].1 <= span.start {
+            range_index += 1;
+        }
+        let mut cursor = span.start;
+        let mut index = range_index;
+        while index < error_lines.len() && error_lines[index].0 < span.end {
+            let (range_start, range_end) = error_lines[index];
+            if range_start > cursor {
+                rewritten.push(Span {
+                    start: cursor,
+                    end: range_start.min(span.end),
+                    key: span.key,
+                });
+            }
+            cursor = cursor.max(range_end);
+            if cursor >= span.end {
+                break;
+            }
+            index += 1;
+        }
+        if cursor < span.end {
+            rewritten.push(Span {
+                start: cursor,
+                end: span.end,
+                key: span.key,
+            });
+        }
     }
-    #[cfg(feature = "lang-css")]
-    if language == Language::Css {
-        return parse_css(text, old_tree);
-    }
-    #[cfg(feature = "lang-javascript")]
-    if language == Language::JavaScript {
-        return parse_javascript(text, old_tree);
-    }
-    #[cfg(feature = "lang-typescript")]
-    if language == Language::TypeScript {
-        return parse_typescript(text, old_tree);
-    }
-    #[cfg(feature = "lang-typescript")]
-    if language == Language::Tsx {
-        return parse_tsx(text, old_tree);
-    }
-    #[cfg(feature = "lang-python")]
-    if language == Language::Python {
-        return parse_python(text, old_tree);
-    }
-    #[cfg(feature = "lang-xml")]
-    if language == Language::Xml {
-        return parse_xml(text, old_tree);
-    }
-    #[cfg(feature = "lang-php")]
-    if language == Language::Php {
-        return parse_php(text, old_tree);
-    }
-    #[cfg(feature = "lang-json")]
-    if language == Language::Json {
-        return parse_json(text, old_tree);
-    }
-    #[cfg(feature = "lang-markdown")]
-    if language == Language::Markdown {
-        return parse_markdown(text, old_tree);
-    }
-    let _ = (language, text);
-    (old_tree, Vec::new())
+    rewritten.extend(extra);
+    rewritten.sort_by_key(|span| span.start);
+    *spans = rewritten;
 }
 
 /// Map a bundled-query capture name (nvim-tree-sitter conventions) to one of
@@ -396,9 +456,9 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
         "variable.parameter" => SyntaxKey::Invalid,
         "tag" => SyntaxKey::Tag,
         "attribute" => SyntaxKey::Attribute,
-        // CSS override captures (see parse_css).
+        // CSS override captures (see css_spec).
         "class" | "id" => SyntaxKey::Type,
-        // Markdown captures (block query; see parse_markdown).
+        // Markdown captures (block query; see markdown_spec).
         "text.title" => SyntaxKey::Heading,
         "text.literal" => SyntaxKey::String,
         "text.reference" | "text.uri" | "markup.link" => SyntaxKey::Link,
@@ -411,11 +471,6 @@ fn key_for_capture(name: &str) -> Option<SyntaxKey> {
     })
 }
 
-/// Parse with one grammar and its bundled highlight query, optionally followed
-/// by override queries (later sources win). An override span suppresses a
-/// lower-priority span over the exact same byte range — the common case for
-/// re-colouring one token kind — and the stable sort by start then puts the
-/// winning span first for the painter's first-span-wins segmentation.
 #[cfg(any(
     feature = "lang-html",
     feature = "lang-css",
@@ -444,7 +499,7 @@ static QUERY_CACHE: std::sync::OnceLock<std::sync::Mutex<QueryCache>> = std::syn
 
 /// Compiled queries per grammar/query set, built once per process: `Query::new`
 /// is expensive and used to run on every parse (and every error-line fallback
-/// parse), so caching it removes that cost from the background thread.
+/// parse), so caching it removes that cost.
 #[cfg(any(
     feature = "lang-html",
     feature = "lang-css",
@@ -484,46 +539,21 @@ fn queries_for(
     compiled
 }
 
-/// Parse with one grammar and its bundled highlight query, optionally followed
-/// by override queries (later sources win). An override span suppresses a
-/// lower-priority span over the exact same byte range — the common case for
-/// re-colouring one token kind — and the stable sort by start then puts the
-/// winning span first for the painter's first-span-wins segmentation.
-#[cfg(any(
-    feature = "lang-html",
-    feature = "lang-css",
-    feature = "lang-javascript",
-    feature = "lang-typescript",
-    feature = "lang-python",
-    feature = "lang-xml",
-    feature = "lang-php",
-    feature = "lang-json",
-    feature = "lang-markdown"
-))]
-fn parse_with_query(
-    language: &tree_sitter::Language,
-    grammar_name: &str,
-    query_sources: &[&str],
-    text: &str,
-    old_tree: Option<Tree>,
-    cache_key: &'static str,
-) -> (Option<Tree>, Vec<Span>) {
-    // Safety valve: never collect more spans than this per parse.
+/// Run a grammar's highlight queries over `range` only. Later sources win;
+/// capture ranges are clamped to `range` so a multi-line token started above
+/// still covers the visible part.
+fn query_spans(
+    spec: &GrammarSpec,
+    tree: &Tree,
+    buffer: &TextBuffer,
+    range: Range<usize>,
+) -> Vec<Span> {
+    // Safety valve: never collect more spans than this per range.
     const MAX_SPANS: usize = 2_000_000;
-    use tree_sitter::{Parser, QueryCursor};
-
-    let mut parser = Parser::new();
-    if parser.set_language(language).is_err() {
-        eprintln!("Fasditor: {grammar_name} grammar could not be loaded");
-        return (old_tree, Vec::new());
-    }
-    let Some(tree) = parser.parse(text, old_tree.as_ref()) else {
-        return (old_tree, Vec::new());
-    };
-    let root = tree.root_node();
+    use tree_sitter::QueryCursor;
     let mut spans: Vec<Span> = Vec::new();
-    let queries = queries_for(cache_key, grammar_name, language, query_sources);
-    // Highest priority (last source) first, so its spans claim their ranges.
+    let queries = queries_for(spec.cache_key, spec.name, &spec.language, spec.queries);
+    let root = tree.root_node();
     for query in queries.iter().rev() {
         let capture_keys: Vec<Option<SyntaxKey>> = query
             .capture_names()
@@ -531,21 +561,25 @@ fn parse_with_query(
             .map(|name| key_for_capture(name))
             .collect();
         let mut cursor = QueryCursor::new();
-        for query_match in cursor.matches(query, root, text.as_bytes()) {
+        cursor.set_byte_range(range.clone());
+        let provider = |node: tree_sitter::Node| {
+            let start = buffer.char_of_byte(node.start_byte());
+            let end = buffer.char_of_byte(node.end_byte());
+            std::iter::once(buffer.slice(start..end).into_bytes())
+        };
+        for query_match in cursor.matches(query, root, provider) {
             for capture in query_match.captures {
                 if let Some(key) = capture_keys[capture.index as usize] {
                     let span = Span {
-                        start: capture.node.start_byte(),
-                        end: capture.node.end_byte(),
+                        start: capture.node.start_byte().max(range.start),
+                        end: capture.node.end_byte().min(range.end),
                         key,
                     };
-                    // Empty captures (some grammars emit them) would
-                    // only confuse the painter's run segmentation.
+                    // Empty captures (some grammars emit them) would only
+                    // confuse the painter's run segmentation.
                     if span.end > span.start {
                         spans.push(span);
                     }
-                    // Safety valve for pathological files: partial
-                    // highlights beat a background thread that never ends.
                     if spans.len() >= MAX_SPANS {
                         break;
                     }
@@ -555,9 +589,12 @@ fn parse_with_query(
                 break;
             }
         }
+        if spans.len() >= MAX_SPANS {
+            break;
+        }
     }
     spans.sort_by_key(|span| span.start);
-    (Some(tree), spans)
+    spans
 }
 
 /// Resolve overlapping captures in place into the spans the painter expects:
@@ -585,20 +622,17 @@ fn resolve_overlaps(spans: &mut Vec<Span>) {
 }
 
 #[cfg(feature = "lang-html")]
-fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    let language = tree_sitter::Language::new(tree_sitter_html::LANGUAGE);
-    parse_with_query(
-        &language,
-        "HTML",
-        &[tree_sitter_html::HIGHLIGHTS_QUERY],
-        text,
-        old_tree,
-        "html",
-    )
+fn html_spec() -> GrammarSpec {
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_html::LANGUAGE),
+        name: "HTML",
+        queries: &[tree_sitter_html::HIGHLIGHTS_QUERY],
+        cache_key: "html",
+    }
 }
 
 #[cfg(feature = "lang-css")]
-fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn css_spec() -> GrammarSpec {
     // Overrides matching Athas: function names paint as builtins (pink), and
     // the universal selector as a constant (peach) instead of bundled @tag.
     // Class/id selectors also get their own capture so they can differ from
@@ -609,19 +643,16 @@ fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         (class_selector (class_name (identifier) @class))
         (id_selector (id_name) @id)
     "#;
-    let language = tree_sitter::Language::new(tree_sitter_css::LANGUAGE);
-    parse_with_query(
-        &language,
-        "CSS",
-        &[tree_sitter_css::HIGHLIGHTS_QUERY, OVERRIDE],
-        text,
-        old_tree,
-        "css",
-    )
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_css::LANGUAGE),
+        name: "CSS",
+        queries: &[tree_sitter_css::HIGHLIGHTS_QUERY, OVERRIDE],
+        cache_key: "css",
+    }
 }
 
 #[cfg(feature = "lang-javascript")]
-fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn javascript_spec() -> GrammarSpec {
     // Override matching Athas: colour formal parameters (the bundled query
     // leaves them plain) and namespace imports as types.
     const OVERRIDE: &str = r#"
@@ -640,19 +671,16 @@ fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Sp
         (arrow_function parameter: (identifier) @variable.parameter)
         (namespace_import (identifier) @namespace)
     "#;
-    let language = tree_sitter::Language::new(tree_sitter_javascript::LANGUAGE);
-    parse_with_query(
-        &language,
-        "JavaScript",
-        &[
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_javascript::LANGUAGE),
+        name: "JavaScript",
+        queries: &[
             tree_sitter_javascript::HIGHLIGHT_QUERY,
             tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
             OVERRIDE,
         ],
-        text,
-        old_tree,
-        "js",
-    )
+        cache_key: "js",
+    }
 }
 
 /// Athas-style TypeScript override (shared by TS and TSX): colour
@@ -674,33 +702,47 @@ const TS_OVERRIDE: &str = r#"
 "#;
 
 #[cfg(feature = "lang-typescript")]
-fn parse_typescript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn typescript_spec() -> GrammarSpec {
     // The bundled TS query covers only TS-specific nodes; the JavaScript
     // query underneath supplies the shared syntax (same layering Athas
-    // uses). Patterns the TS grammar rejects drop that source alone.
-    let language = tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT);
-    let mut sources = vec![tree_sitter_typescript::HIGHLIGHTS_QUERY];
+    // uses).
     #[cfg(feature = "lang-javascript")]
-    sources.insert(0, tree_sitter_javascript::HIGHLIGHT_QUERY);
-    sources.push(TS_OVERRIDE);
-    parse_with_query(&language, "TypeScript", &sources, text, old_tree, "ts")
+    const QUERIES: &[&str] = &[
+        tree_sitter_javascript::HIGHLIGHT_QUERY,
+        tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        TS_OVERRIDE,
+    ];
+    #[cfg(not(feature = "lang-javascript"))]
+    const QUERIES: &[&str] = &[tree_sitter_typescript::HIGHLIGHTS_QUERY, TS_OVERRIDE];
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        name: "TypeScript",
+        queries: QUERIES,
+        cache_key: "ts",
+    }
 }
 
 #[cfg(feature = "lang-typescript")]
-fn parse_tsx(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    let language = tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TSX);
-    let mut sources = vec![tree_sitter_typescript::HIGHLIGHTS_QUERY];
+fn tsx_spec() -> GrammarSpec {
     #[cfg(feature = "lang-javascript")]
-    {
-        sources.insert(0, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY);
-        sources.insert(0, tree_sitter_javascript::HIGHLIGHT_QUERY);
+    const QUERIES: &[&str] = &[
+        tree_sitter_javascript::HIGHLIGHT_QUERY,
+        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+        tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        TS_OVERRIDE,
+    ];
+    #[cfg(not(feature = "lang-javascript"))]
+    const QUERIES: &[&str] = &[tree_sitter_typescript::HIGHLIGHTS_QUERY, TS_OVERRIDE];
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TSX),
+        name: "TSX",
+        queries: QUERIES,
+        cache_key: "tsx",
     }
-    sources.push(TS_OVERRIDE);
-    parse_with_query(&language, "TSX", &sources, text, old_tree, "tsx")
 }
 
 #[cfg(feature = "lang-python")]
-fn parse_python(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn python_spec() -> GrammarSpec {
     // Override matching Athas: statement keywords as keyword.control
     // (the bundled query leaves some plain), class names as types,
     // imports as namespaces, parameters pink, self/cls as builtins.
@@ -732,23 +774,21 @@ fn parse_python(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>)
         ((identifier) @variable.builtin
          (#match? @variable.builtin "^(self|cls)$"))
     "#;
-    let language = tree_sitter::Language::new(tree_sitter_python::LANGUAGE);
-    parse_with_query(
-        &language,
-        "Python",
-        &[
-            tree_sitter_python::HIGHLIGHTS_QUERY,
-            OVERRIDE,
-            SELF_OVERRIDE,
-        ],
-        text,
-        old_tree,
-        "python",
-    )
+    const QUERIES: &[&str] = &[
+        tree_sitter_python::HIGHLIGHTS_QUERY,
+        OVERRIDE,
+        SELF_OVERRIDE,
+    ];
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_python::LANGUAGE),
+        name: "Python",
+        queries: QUERIES,
+        cache_key: "python",
+    }
 }
 
 #[cfg(feature = "lang-xml")]
-fn parse_xml(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn xml_spec() -> GrammarSpec {
     // tree-sitter-xml exports no query constant; this compact query
     // follows its node names (STag/ETag/Attribute/…).
     const QUERY: &str = r#"
@@ -766,44 +806,57 @@ fn parse_xml(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
         (doctypedecl (Name) @type)
         (PI (PITarget) @keyword)
     "#;
-    let language = tree_sitter::Language::new(tree_sitter_xml::LANGUAGE_XML);
-    parse_with_query(&language, "XML", &[QUERY], text, old_tree, "xml")
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_xml::LANGUAGE_XML),
+        name: "XML",
+        queries: &[QUERY],
+        cache_key: "xml",
+    }
 }
 
 #[cfg(feature = "lang-php")]
-fn parse_php(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
-    let language = tree_sitter::Language::new(tree_sitter_php::LANGUAGE_PHP);
-    parse_with_query(
-        &language,
-        "PHP",
-        &[tree_sitter_php::HIGHLIGHTS_QUERY],
-        text,
-        old_tree,
-        "php",
-    )
+fn php_spec() -> GrammarSpec {
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_php::LANGUAGE_PHP),
+        name: "PHP",
+        queries: &[tree_sitter_php::HIGHLIGHTS_QUERY],
+        cache_key: "php",
+    }
 }
 
 #[cfg(feature = "lang-json")]
-fn parse_json(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn json_spec() -> GrammarSpec {
     // Athas-style override: booleans/null as constants (the bundled
     // query captures them as @type.builtin, which paints yellow).
     const OVERRIDE: &str = r#"
         [(true) (false)] @constant.builtin.boolean
         (null) @constant.builtin.null
     "#;
-    let language = tree_sitter::Language::new(tree_sitter_json::LANGUAGE);
-    parse_with_query(
-        &language,
-        "JSON",
-        &[tree_sitter_json::HIGHLIGHTS_QUERY, OVERRIDE],
-        text,
-        old_tree,
-        "json",
-    )
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_json::LANGUAGE),
+        name: "JSON",
+        queries: &[tree_sitter_json::HIGHLIGHTS_QUERY, OVERRIDE],
+        cache_key: "json",
+    }
 }
 
 #[cfg(feature = "lang-markdown")]
-fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+fn markdown_spec() -> GrammarSpec {
+    GrammarSpec {
+        language: tree_sitter::Language::new(tree_sitter_md::LANGUAGE),
+        name: "Markdown",
+        queries: &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
+        cache_key: "md-block",
+    }
+}
+
+#[cfg(feature = "lang-markdown")]
+fn markdown_inline_spans(
+    buffer: &TextBuffer,
+    tree: &Tree,
+    range: Range<usize>,
+    spans: &mut Vec<Span>,
+) {
     // Two grammars: the block grammar sees headings, fences and
     // paragraphs; the text inside a paragraph is held in `inline`
     // nodes and belongs to a second grammar. Following the grammar's
@@ -811,55 +864,118 @@ fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span
     // inline grammar and its spans offset back into the document.
     // Block spans stay first after the sort, so block-level colour
     // (e.g. a whole heading) wins where the two overlap.
-    let language = tree_sitter::Language::new(tree_sitter_md::LANGUAGE);
-    let (tree, mut spans) = parse_with_query(
-        &language,
-        "Markdown",
-        &[tree_sitter_md::HIGHLIGHT_QUERY_BLOCK],
-        text,
-        old_tree,
-        "md-block",
-    );
-    if let Some(tree) = &tree {
-        let inline_language = tree_sitter::Language::new(tree_sitter_md::INLINE_LANGUAGE);
-        let mut inline_nodes = Vec::new();
-        collect_inline_nodes(tree.root_node(), &mut inline_nodes);
-        for (start, end) in inline_nodes {
-            let Some(slice) = text.get(start..end) else {
-                continue;
-            };
-            let (_, mut inline_spans) = parse_with_query(
-                &inline_language,
-                "MarkdownInline",
-                &[tree_sitter_md::HIGHLIGHT_QUERY_INLINE],
-                slice,
-                None,
-                "md-inline",
-            );
-            for span in &mut inline_spans {
-                span.start += start;
-                span.end += start;
-            }
-            spans.extend(inline_spans);
-        }
-        spans.sort_by_key(|span| span.start);
+    let mut inline_nodes = Vec::new();
+    collect_inline_nodes(tree.root_node(), &range, &mut inline_nodes);
+    if inline_nodes.is_empty() {
+        return;
     }
-    (tree, spans)
+    let inline_language = tree_sitter::Language::new(tree_sitter_md::INLINE_LANGUAGE);
+    let spec = GrammarSpec {
+        language: inline_language,
+        name: "MarkdownInline",
+        queries: &[tree_sitter_md::HIGHLIGHT_QUERY_INLINE],
+        cache_key: "md-inline",
+    };
+    for (start, end) in inline_nodes {
+        let start_char = buffer.char_of_byte(start);
+        let end_char = buffer.char_of_byte(end);
+        let line_buffer = TextBuffer::from_string(buffer.slice(start_char..end_char));
+        let Some(inline_tree) = parse_grammar(&spec, &line_buffer, None) else {
+            continue;
+        };
+        let local = query_spans(&spec, &inline_tree, &line_buffer, 0..line_buffer.byte_len());
+        for mut span in local {
+            span.start += start;
+            span.end += start;
+            spans.push(span);
+        }
+    }
+    spans.sort_by_key(|span| span.start);
 }
 
 /// Byte ranges of every `inline` node in the block tree (the injection
-/// points), without descending into them.
+/// points), without descending into them, limited to `range`.
 #[cfg(feature = "lang-markdown")]
-fn collect_inline_nodes(node: tree_sitter::Node<'_>, out: &mut Vec<(usize, usize)>) {
+fn collect_inline_nodes(
+    node: tree_sitter::Node<'_>,
+    range: &Range<usize>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if node.end_byte() <= range.start || node.start_byte() >= range.end {
+        return;
+    }
     if node.kind() == "inline" {
         out.push((node.start_byte(), node.end_byte()));
         return;
     }
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
-            collect_inline_nodes(child, out);
+            collect_inline_nodes(child, range, out);
         }
     }
+}
+
+#[cfg(test)]
+pub fn parse(language: Language, text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    let buffer = TextBuffer::from_string(text.to_string());
+    let tree = parse_tree(language, &buffer, old_tree);
+    let spans = match &tree {
+        Some(tree) if is_enabled(language) => {
+            highlight(language, &buffer, tree, 0..buffer.byte_len())
+        }
+        _ => Vec::new(),
+    };
+    (tree, spans)
+}
+
+#[cfg(all(test, feature = "lang-html"))]
+fn parse_html(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Html, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-css"))]
+fn parse_css(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Css, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-javascript"))]
+fn parse_javascript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::JavaScript, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+fn parse_typescript(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::TypeScript, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+fn parse_tsx(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Tsx, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-python"))]
+fn parse_python(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Python, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-xml"))]
+fn parse_xml(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Xml, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-php"))]
+fn parse_php(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Php, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-json"))]
+fn parse_json(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Json, text, old_tree)
+}
+
+#[cfg(all(test, feature = "lang-markdown"))]
+fn parse_markdown(text: &str, old_tree: Option<Tree>) -> (Option<Tree>, Vec<Span>) {
+    parse(Language::Markdown, text, old_tree)
 }
 
 #[cfg(all(test, feature = "lang-html"))]
@@ -913,6 +1029,67 @@ mod tests {
         let runs2 = line_runs(&spans, line2, line2_start);
         assert!(runs2.contains(&(3, Some(SyntaxKey::Tag))));
         assert!(runs2.contains(&(5, Some(SyntaxKey::Attribute))));
+    }
+
+    #[test]
+    fn html_unfinished_quote_does_not_recolour_the_next_line() {
+        // Repro from the real dashboard index.html: pressing Enter under
+        // `<div>` and retyping the brand-title line, while the new line ended
+        // in an open quote (`<div class="`), made the parser turn the line
+        // below into the attribute's String value. The whole line changed
+        // colour instead of keeping its own tokens.
+        let original = "            <div class=\"brand-title\">AETHON AI <span class=\"brand-badge-pill\">SNIPER PRO</span></div>";
+        let base = format!("<div>\n{original}\n");
+        let (_, base_spans) = parse(Language::Html, &base, None);
+        let base_runs = line_runs(
+            &base_spans,
+            original,
+            base.find(original).expect("base line"),
+        );
+        let typed = original.trim_start();
+        for end in 0..=typed.len() {
+            let prefix = &typed[..end];
+            let text = format!("<div>\n            {prefix}\n{original}\n");
+            let (_, spans) = parse(Language::Html, &text, None);
+            let runs = line_runs(
+                &spans,
+                original,
+                text.find(original).expect("original line"),
+            );
+            assert_eq!(runs, base_runs, "prefix {prefix:?}");
+        }
+    }
+
+    #[test]
+    fn range_highlight_matches_full_parse_on_a_visible_line() {
+        // The paint pass asks only for the visible line range; the error
+        // fallback must recover that line even when the broken tag starts on
+        // a line above the requested range.
+        let original = "            <div class=\"brand-title\">AETHON AI <span class=\"brand-badge-pill\">SNIPER PRO</span></div>";
+        let text = format!("<div>\n            <div class=\"\n{original}\n");
+        let buffer = TextBuffer::from_string(text.clone());
+        let tree = parse_tree(Language::Html, &buffer, None).expect("tree");
+        let start = text.find(original).expect("line start");
+        let spans = highlight(
+            Language::Html,
+            &buffer,
+            &tree,
+            start..start + original.len(),
+        );
+        let runs = line_runs(&spans, original, start);
+        let base = format!("<div>\n{original}\n");
+        let (_, base_spans) = parse(Language::Html, &base, None);
+        let base_runs = line_runs(
+            &base_spans,
+            original,
+            base.find(original).expect("base line"),
+        );
+        assert_eq!(runs, base_runs);
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.start >= start && span.end <= start + original.len())
+        );
     }
 
     #[test]
@@ -1004,163 +1181,6 @@ mod tests {
             runs.iter().map(|(len, _)| len).sum::<usize>(),
             "ab🎲cd".len()
         );
-    }
-
-    #[test]
-    fn line_runs_overlap_keeps_first_span() {
-        // Quoted attribute value (11..14) contains the inner value (12..13);
-        // the outer span wins and lengths still cover the line exactly.
-        let text = r#"<div class="x">hi</div>"#;
-        let spans = [
-            Span {
-                start: 11,
-                end: 14,
-                key: SyntaxKey::String,
-            },
-            Span {
-                start: 12,
-                end: 13,
-                key: SyntaxKey::String,
-            },
-        ];
-        let runs = line_runs(&spans, text, 0);
-        assert_eq!(runs.iter().map(|(len, _)| len).sum::<usize>(), text.len());
-        assert!(runs.contains(&(3, Some(SyntaxKey::String))));
-    }
-
-    fn adjusted(spans: &[Span], edit_start: usize, removed: usize, inserted: usize) -> Vec<Span> {
-        let mut spans = spans.to_vec();
-        adjust_spans_in_place(&mut spans, edit_start, removed, inserted);
-        spans
-    }
-
-    #[test]
-    fn adjust_spans_shifts_following_spans() {
-        let spans = [
-            Span {
-                start: 1,
-                end: 4,
-                key: SyntaxKey::Tag,
-            },
-            Span {
-                start: 10,
-                end: 14,
-                key: SyntaxKey::Tag,
-            },
-        ];
-        // Insert 2 bytes at 6: first span unchanged, second shifts by +2.
-        assert_eq!(
-            adjusted(&spans, 6, 0, 2),
-            vec![
-                Span {
-                    start: 1,
-                    end: 4,
-                    key: SyntaxKey::Tag
-                },
-                Span {
-                    start: 12,
-                    end: 16,
-                    key: SyntaxKey::Tag
-                },
-            ]
-        );
-        // Delete 3 bytes at 6: second span shifts by -3.
-        let shifted = adjusted(&spans, 6, 3, 0);
-        assert_eq!(shifted[1].start, 7);
-        assert_eq!(shifted[1].end, 11);
-    }
-
-    #[test]
-    fn adjust_spans_keeps_tokens_an_edit_touches() {
-        let spans = [
-            Span {
-                start: 1,
-                end: 4,
-                key: SyntaxKey::Tag,
-            },
-            Span {
-                start: 10,
-                end: 14,
-                key: SyntaxKey::String,
-            },
-        ];
-        // Typing inside the string grows the string span instead of dropping
-        // it: the other characters of the token keep their colour.
-        assert_eq!(
-            adjusted(&spans, 12, 0, 1),
-            vec![
-                Span {
-                    start: 1,
-                    end: 4,
-                    key: SyntaxKey::Tag
-                },
-                Span {
-                    start: 10,
-                    end: 15,
-                    key: SyntaxKey::String
-                },
-            ]
-        );
-        // Deleting inside the string shrinks it by the removed length.
-        assert_eq!(
-            adjusted(&spans, 12, 1, 0),
-            vec![
-                Span {
-                    start: 1,
-                    end: 4,
-                    key: SyntaxKey::Tag
-                },
-                Span {
-                    start: 10,
-                    end: 13,
-                    key: SyntaxKey::String
-                },
-            ]
-        );
-        // Replacing across the string keeps only the surviving tail.
-        assert_eq!(
-            adjusted(&spans, 12, 1, 3),
-            vec![
-                Span {
-                    start: 1,
-                    end: 4,
-                    key: SyntaxKey::Tag
-                },
-                Span {
-                    start: 10,
-                    end: 16,
-                    key: SyntaxKey::String
-                },
-            ]
-        );
-        // A span wholly inside the removed range collapses and is dropped.
-        let inner = [Span {
-            start: 2,
-            end: 3,
-            key: SyntaxKey::Tag,
-        }];
-        assert!(adjusted(&inner, 2, 1, 0).is_empty());
-    }
-
-    #[test]
-    fn adjust_spans_insertion_at_token_edges() {
-        let spans = [Span {
-            start: 5,
-            end: 9,
-            key: SyntaxKey::String,
-        }];
-        // Insert exactly at the token start: the token keeps covering the
-        // typed characters through editing until the reparse lands.
-        assert_eq!(
-            adjusted(&spans, 5, 0, 2),
-            vec![Span {
-                start: 5,
-                end: 11,
-                key: SyntaxKey::String
-            }]
-        );
-        // Insert exactly at the token end: token unchanged.
-        assert_eq!(adjusted(&spans, 9, 0, 2), spans);
     }
 
     #[test]
@@ -1493,6 +1513,28 @@ mod added_language_tests {
             }
             line_start += line.len() + 1;
         }
+    }
+
+    #[cfg(feature = "lang-python")]
+    #[test]
+    fn range_highlight_keeps_a_multiline_token_started_above() {
+        let text = "x = 1
+s = f\"\"\"first
+{some_call(a)} more
+third
+\"\"\"
+";
+        let buffer = TextBuffer::from_string(text.to_string());
+        let tree = parse_tree(Language::Python, &buffer, None).expect("tree");
+        let start = text.find("third").expect("line");
+        let spans = highlight(
+            Language::Python,
+            &buffer,
+            &tree,
+            start..start + "third".len(),
+        );
+        let runs = line_runs(&spans, "third", start);
+        assert_eq!(runs, vec![(5, Some(SyntaxKey::String))]);
     }
 
     #[cfg(feature = "lang-python")]

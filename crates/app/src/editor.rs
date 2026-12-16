@@ -1226,10 +1226,10 @@ pub struct Editor {
     /// Title-bar menu currently under the mouse (drives the hover
     /// pill; GPUI hover styles alone do not fire on plain hover here).
     hovered_menu: Option<MenuKind>,
-    /// Actual painted left edges of the five menu titles (window
-    /// coordinates), refreshed every frame by the title bar's
-    /// prepaint listener; the dropdown anchors to these.
-    menu_title_xs: std::rc::Rc<[std::cell::Cell<f32>; 5]>,
+    /// Actual painted `(left, bottom)` edges of the five menu hover
+    /// pills (window coordinates), refreshed every frame by each
+    /// title's prepaint listener; the dropdown anchors to these.
+    menu_pill_bounds: std::rc::Rc<[std::cell::Cell<(f32, f32)>; 5]>,
     /// Auto-hide scrollbar visibility (sidebar / editor vertical /
     /// editor horizontal), woken by scrolling or hover.
     sidebar_scrollbar_visible: bool,
@@ -1401,12 +1401,12 @@ impl Editor {
             window_bounds: None,
             open_menu: None,
             hovered_menu: None,
-            menu_title_xs: std::rc::Rc::new([
-                std::cell::Cell::new(0.0),
-                std::cell::Cell::new(0.0),
-                std::cell::Cell::new(0.0),
-                std::cell::Cell::new(0.0),
-                std::cell::Cell::new(0.0),
+            menu_pill_bounds: std::rc::Rc::new([
+                std::cell::Cell::new((0.0, 0.0)),
+                std::cell::Cell::new((0.0, 0.0)),
+                std::cell::Cell::new((0.0, 0.0)),
+                std::cell::Cell::new((0.0, 0.0)),
+                std::cell::Cell::new((0.0, 0.0)),
             ]),
             sidebar_scrollbar_visible: false,
             editor_scrollbar_v_visible: false,
@@ -7320,20 +7320,8 @@ impl Editor {
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let error_color = crate::theme::to_rgba(self.theme.ui.error);
 
-        let menu_title_xs = self.menu_title_xs.clone();
+        let menu_pill_bounds = self.menu_pill_bounds.clone();
         let mut bar = gpui::div()
-            // Record each menu title's actual painted left edge so
-            // the dropdown can anchor to the button itself. Bar
-            // children: logo, the five titles, drag region, window
-            // buttons — the titles start at index 1. (Applied before
-            // .id(): the method lives on Div, not Stateful<Div>.)
-            .on_children_prepainted(move |bounds, _window, _cx| {
-                for (slot, cell) in menu_title_xs.iter().enumerate() {
-                    if let Some(bound) = bounds.get(slot + 1) {
-                        cell.set(f32::from(bound.origin.x));
-                    }
-                }
-            })
             .id("title-bar")
             .flex()
             .flex_none()
@@ -7376,7 +7364,19 @@ impl Editor {
             if is_open || self.hovered_menu == Some(kind) {
                 pill = pill.bg(hover_bg);
             }
+            let pill_bounds = menu_pill_bounds.clone();
             let title = gpui::div()
+                // Record the pill's actual painted left and bottom
+                // edges so the dropdown opens right under the hover
+                // area. The title's only child is the pill. (Applied
+                // before .id(): the method lives on Div, not
+                // Stateful<Div>.)
+                .on_children_prepainted(move |bounds, _window, _cx| {
+                    if let Some(bound) = bounds.first() {
+                        pill_bounds[index]
+                            .set((f32::from(bound.left()), f32::from(bound.bottom())));
+                    }
+                })
                 .id(("menu-title", index))
                 .flex()
                 .flex_none()
@@ -7616,10 +7616,9 @@ impl Editor {
     }
 
     /// The open menu's dropdown, painted as a top layer (last in the root)
-    /// so it floats over the workspace. X is measured from the real
-    /// titles (logo slot + preceding titles at their shaped widths),
-    /// aligned to the open title's pill edge — the dropdown opens
-    /// right under its menu text, like VS Code.
+    /// so it floats over the workspace. Its left edge and top follow the
+    /// clicked title's actual painted hover pill, so it opens right under
+    /// the hover area, like VS Code.
     fn menu_dropdown_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(kind) = self.open_menu else {
             return gpui::div().into_any_element();
@@ -7627,26 +7626,29 @@ impl Editor {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let border = crate::theme::to_rgba(self.theme.ui.border);
 
-        // The card's left edge aligns with the clicked title's
-        // actual painted left edge (recorded by the title bar's
-        // prepaint listener). The measured-width estimate is only
-        // a fallback for before the first frame has painted.
-        let mut x = MenuKind::ALL
+        // The measured pill bounds are recorded by the titles' prepaint
+        // listeners; the estimates cover only the pre-first-frame case.
+        let (mut x, mut top) = MenuKind::ALL
             .iter()
             .position(|k| *k == kind)
-            .and_then(|index| self.menu_title_xs.get(index))
-            .map_or(0.0, |cell| cell.get());
+            .and_then(|index| self.menu_pill_bounds.get(index))
+            .map_or((0.0, 0.0), |cell| cell.get());
         if x <= 0.0 {
-            x = 34.0;
+            // Logo slot + the title's px_1 inset, then preceding titles.
+            x = 38.0;
             for preceding in MenuKind::ALL.iter().take_while(|k| **k != kind) {
                 x += 24.0
                     + ui_text_width_w(window, preceding.title(), 12.0, gpui::FontWeight::SEMIBOLD);
             }
         }
+        if top <= 0.0 {
+            // The 12 px pill is about 23 px tall, centred in the bar.
+            top = TITLE_BAR_HEIGHT - 5.0;
+        }
         let mut card = gpui::div()
             .id("menu-dropdown")
             .absolute()
-            .top(gpui::px(TITLE_BAR_HEIGHT))
+            .top(gpui::px(top))
             .left(gpui::px(x))
             .flex()
             .flex_col()
@@ -7711,7 +7713,7 @@ impl Editor {
                 .id("menu-appearance-flyout")
                 .absolute()
                 .left(gpui::px(x + 220.0))
-                .top(gpui::px(TITLE_BAR_HEIGHT + 2.0))
+                .top(gpui::px(top + 2.0))
                 .flex()
                 .flex_col()
                 .flex_none()

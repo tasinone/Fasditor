@@ -601,6 +601,15 @@ Consequences, accepted knowingly:
   fallback. Also per owner: the active tab's label weight returns
   to **Normal** (accent colour kept); menu titles stay SemiBold.
   AGENTS.md section 8 fonts line updated.
+- Third follow-up (owner report, after the compact hover pill): the
+  dropdown opened at the title bar's bottom instead of right under
+  the hover pill. Structural cause: it still anchored to the
+  full-height title container (fixed 32 px top). Each title's
+  prepaint listener now records its pill's painted left and bottom
+  edges (`menu_pill_bounds`), and the card anchors there, so it opens
+  right under the hover area as in VS Code; the Appearance flyout
+  follows the card top. Fallbacks cover only before first paint.
+  (Supersedes the title-left / titlebar-bottom anchoring above.)
 - Follow-up (owner request): VS Code-style hover boxes on the
   tab-bar holder icons and the sidebar header icons — a small
   22 px rounded highlight (`ui.hover`) hugging the glyph, icon

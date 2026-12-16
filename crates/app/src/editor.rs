@@ -1174,6 +1174,11 @@ pub struct Editor {
     selected_path: Option<PathBuf>,
     /// First visible tree row (sidebar scroll offset, in rows).
     tree_scroll_line: usize,
+    /// Sidebar list's laid-out height in px, recorded by the body
+    /// row's prepaint listener. Visible-row counts derive from this
+    /// (falling back to a viewport estimate before first paint), so
+    /// wheel clamp, render window, and thumb geometry agree.
+    sidebar_list_height: std::rc::Rc<std::cell::Cell<f32>>,
     sidebar_visible: bool,
     sidebar_width: f32,
     divider_dragging: bool,
@@ -1376,6 +1381,7 @@ impl Editor {
             tree_loaded: false,
             selected_path: None,
             tree_scroll_line: 0,
+            sidebar_list_height: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             sidebar_visible,
             sidebar_width,
             divider_dragging: false,
@@ -5257,7 +5263,7 @@ impl Editor {
         // Over the sidebar the wheel scrolls the tree by whole rows
         // (same sign convention as the editor: subtract).
         if self.sidebar_visible && f32::from(position.x) < self.sidebar_width {
-            let max = count_visible(&self.tree_roots).saturating_sub(1);
+            let max = count_visible(&self.tree_roots).saturating_sub(self.sidebar_visible_rows());
             let next = (self.tree_scroll_line as f32 - dy).clamp(0.0, max as f32) as usize;
             self.tree_scroll_line = next;
             self.wake_scrollbar(ScrollbarKind::Sidebar, cx);
@@ -5489,8 +5495,7 @@ impl Editor {
             && x < self.sidebar_width
             && y >= TITLE_BAR_HEIGHT + 30.0
             && y < TITLE_BAR_HEIGHT + self.viewport.1
-            && count_visible(&self.tree_roots)
-                > (((self.viewport.1 - 30.0) / 24.0).max(1.0) as usize)
+            && count_visible(&self.tree_roots) > self.sidebar_visible_rows()
         {
             return Some(ScrollbarKind::Sidebar);
         }
@@ -5571,10 +5576,17 @@ impl Editor {
         let delta = pos - drag.start_pos;
         match drag.kind {
             ScrollbarKind::Sidebar => {
-                let track = self.viewport.1 - 30.0;
+                // Measured list height (fallback: viewport estimate
+                // before first paint), same basis as the thumb canvas.
+                let measured = self.sidebar_list_height.get();
+                let track = if measured > 0.0 {
+                    measured
+                } else {
+                    self.viewport.1 - 30.0
+                };
                 let total = count_visible(&self.tree_roots) as f32;
                 if track > 0.0 && total > 0.0 {
-                    let visible = ((self.viewport.1 - 30.0) / 24.0).max(1.0);
+                    let visible = self.sidebar_visible_rows() as f32;
                     let max_line = (total - visible).max(0.0);
                     self.tree_scroll_line =
                         (drag.start_scroll + delta * total / track).clamp(0.0, max_line) as usize;
@@ -6386,6 +6398,22 @@ impl Editor {
             .child(actions)
     }
 
+    /// Tree rows that fit the sidebar list: from its measured
+    /// laid-out height (24 px rows), falling back to the editor
+    /// viewport estimate before the first paint records it. Every
+    /// sidebar scroll consumer (render window, wheel clamp, thumb
+    /// geometry, drag, hover hit-test) shares this count so they
+    /// cannot disagree by a row — the old `(viewport.1 − 30) / 24`
+    /// estimate bottomed the thumb with rows still clipped below.
+    fn sidebar_visible_rows(&self) -> usize {
+        let height = self.sidebar_list_height.get();
+        if height > 0.0 {
+            ((height / 24.0) as usize).max(1)
+        } else {
+            (((self.viewport.1 - 30.0) / 24.0) as usize).max(1)
+        }
+    }
+
     /// The sidebar: header (project name, collapse-all button) over the lazy
     /// file tree. Only the visible window of rows renders; the wheel over
     /// the sidebar scrolls by whole rows.
@@ -6540,7 +6568,7 @@ impl Editor {
         let mut rows: Vec<(&TreeNode, usize)> = Vec::new();
         collect_visible(&self.tree_roots, 0, &mut rows);
         // Rows are 24 px under the 30 px header; render only the window.
-        let visible = (((self.viewport.1 - 30.0) / 24.0) as usize).max(1);
+        let visible = self.sidebar_visible_rows();
         let offset = self
             .tree_scroll_line
             .min(rows.len().saturating_sub(visible));
@@ -6646,7 +6674,19 @@ impl Editor {
         // the 12 px scrollbar strip. The thumb is painted by a canvas
         // from its own exact bounds — never from estimated heights —
         // so it cannot spill below the sidebar into the status bar.
-        let mut body = gpui::div().flex().flex_1().min_h(gpui::px(0.0)).child(list);
+        // The first child's (the list's) painted height is recorded
+        // for sidebar_visible_rows.
+        let list_height = self.sidebar_list_height.clone();
+        let mut body = gpui::div()
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                if let Some(first) = bounds.first() {
+                    list_height.set(f32::from(first.size.height));
+                }
+            })
+            .flex()
+            .flex_1()
+            .min_h(gpui::px(0.0))
+            .child(list);
         if total_rows > visible_rows {
             let hovered = self.scrollbar_hover == Some(ScrollbarKind::Sidebar);
             let show = self.sidebar_scrollbar_visible || hovered;

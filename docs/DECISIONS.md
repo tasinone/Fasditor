@@ -814,6 +814,15 @@ Consequences, accepted knowingly:
   text or Nerd Font glyphs (icons are SVG), so they stay out of
   the binary until a feature actually asks for them — the rule is
   "bundle only what is requested" (also recorded in `font.rs`).
+- Twelfth follow-up (owner report): the sidebar thumb reached the
+  track bottom while files below remained unreachable. Visible-row
+  counts were estimated from the *editor's* viewport height minus
+  a magic 30 px, so render window, wheel clamp, and thumb geometry
+  could disagree by a row or two. The list's own laid-out height is
+  now recorded in prepaint (`sidebar_list_height`) and every
+  consumer shares `sidebar_visible_rows()`; the wheel clamp also
+  stops at the last full page instead of the last row, so stored
+  scroll never dead-travels past the render cap.
 
 ## 0022 — Tree level reloads preserve expanded folders
 

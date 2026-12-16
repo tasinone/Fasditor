@@ -772,6 +772,17 @@ Consequences, accepted knowingly:
   element-side thumb suppression (~130 lines net removed in this
   round). Icons, active-group semantics, and the hidden-when-no-
   tabs rule are unchanged.
+- Tenth follow-up (owner report, DBG-assisted): horizontal wheel
+  and drag scrolling fought an invisible reset. `on_resize` runs
+  from the element prepaint every frame and unconditionally
+  reclamped `scroll_x` to keep the caret in view — so a wheel notch
+  scrolled right and the very next repaint snapped it back toward
+  the caret (flicker, "stuck" values, thumb stationary while the
+  drag math in flight showed large offsets). It also made
+  tab-switch/click readings jump. `on_resize` now reclamps only
+  when the group's size actually changed; genuine resizes still
+  drop dead space, and tab-switch caret-into-view (its own call
+  site) is unchanged.
 
 ## 0022 — Tree level reloads preserve expanded folders
 

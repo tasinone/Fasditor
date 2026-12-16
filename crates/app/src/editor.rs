@@ -5064,10 +5064,18 @@ impl Editor {
 
     /// Re-clamp after a resize so no dead space is left on the left edge.
     pub fn on_resize(&mut self, width: f32, height: f32, group_index: usize) {
+        // Prepaint calls this every frame with the same size; only an
+        // actual change may reclamp (below), otherwise the caret
+        // reclamp would undo wheel/drag horizontal scrolling on the
+        // very next repaint (scroll right, snap back to the caret).
+        let changed = self
+            .groups
+            .get(group_index)
+            .is_none_or(|group| group.viewport != (width, height));
         if let Some(group) = self.groups.get_mut(group_index) {
             group.viewport = (width, height);
         }
-        if group_index != self.active_group {
+        if !changed || group_index != self.active_group {
             return;
         }
         self.viewport = (width, height);
@@ -6382,6 +6390,12 @@ impl Editor {
     /// file tree. Only the visible window of rows renders; the wheel over
     /// the sidebar scrolls by whole rows.
     fn sidebar_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // An open dropdown/context menu paints over the sidebar, but
+        // GPUI still hit-tests (and fires on_hover on) the rows and
+        // header buttons beneath it — their hover highlight showed
+        // through beside the card. Suppress sidebar hover paint
+        // while a menu overlays the sidebar.
+        let overlay_open = self.open_menu.is_some() || self.context_menu.is_some();
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let border = crate::theme::to_rgba(self.theme.ui.border);
         let text = crate::theme::to_rgba(self.theme.ui.text);
@@ -6433,7 +6447,8 @@ impl Editor {
                                 &mut Window,
                                 &mut Context<Self>,
                             )| {
-                                let is_hovered = self.hovered_toolbar_button == Some(id);
+                                let is_hovered =
+                                    !overlay_open && self.hovered_toolbar_button == Some(id);
                                 gpui::div()
                                     .id(id)
                                     .flex()
@@ -6539,7 +6554,8 @@ impl Editor {
             let menu_path = path.clone();
             let hover_path = path.clone();
             let is_dir = node.is_dir;
-            let is_hovered = self.hovered_tree_path.as_deref() == Some(node.path.as_path());
+            let is_hovered =
+                !overlay_open && self.hovered_tree_path.as_deref() == Some(node.path.as_path());
             let row = gpui::div()
                 .id(("tree-row", index))
                 .flex()

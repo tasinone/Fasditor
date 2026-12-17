@@ -40,9 +40,22 @@ cargo build --release
 
 Use the release build for real work and for any speed/memory measurement — debug builds are slower and larger.
 
-### Install on Windows (optional)
+### Windows installers
 
-`target\release\fasditor.exe` is standalone and can be run from anywhere. To install it for the current user (no administrator rights) with a Start Menu shortcut, Explorer context menu entries and file associations:
+`scripts\build-installers.ps1` builds both installers into `dist\` (per-user, no admin prompt):
+
+- `Fasditor-Setup-<version>.exe` — Inno Setup wizard (Start Menu shortcut, optional desktop shortcut, Explorer context-menu and file-association checkboxes, uninstaller in Settings > Apps).
+- `Fasditor-<version>.msi` — WiX 3 package with the same payload and registry entries.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installers.ps1
+```
+
+Rebuilding needs Inno Setup (7 or 6) and the WiX 3 binaries (`wix314-binaries.zip` extracted to `%LOCALAPPDATA%\fasditor-tools\wix314`). The release exe is built first unless `-SkipBuild` is passed; `-InnoOnly` and `-MsiOnly` build one.
+
+### Install without an installer (optional)
+
+`target\release\fasditor.exe` is standalone and can be run from anywhere. To install it for the current user without a wizard:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1

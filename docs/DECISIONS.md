@@ -1156,3 +1156,19 @@ ruling in DECISIONS 0018)
 - A directory passed on the command line (the folder context-menu
   entries) opens as the project folder instead of being treated as a
   file.
+
+## 0037 - Windows installers (Inno Setup and WiX)
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- `scripts/build-installers.ps1` produces both a per-user Inno Setup
+  `Fasditor-Setup-<version>.exe` and a per-user WiX 3 `Fasditor-<version>.msi`
+  in `dist/` (git-ignored). Both install to
+  `%LOCALAPPDATA%\Programs\Fasditor`, add the Start Menu shortcut, and write
+  the same HKCU context-menu and file-association keys as
+  `scripts/install-windows.ps1`; both uninstall cleanly (the Inno wizard
+  lets the user skip the Explorer integration tasks, the MSI always writes
+  them). No installer tooling is bundled with the app: Inno Setup and the
+  WiX 3 binaries are build-machine prerequisites only, and the app itself
+  still performs no registry writes.

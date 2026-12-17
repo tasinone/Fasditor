@@ -33,9 +33,26 @@ the crate sources.
 
 - Files: `assets/icons/*.svg` (`chevron-right`, `chevron-down`,
   `collapse-all`, `file-plus`, `folder-plus`, `maximize`, `minus`,
-  `panel-left`, `play`, `restore`, `split`, `stop`, `terminal`, `x`)
+  `panel-left`, `play`, `restore`, `split`, `stop`, `terminal`, `x`,
+  `file-exclamation`, `file-text`)
 - From Lucide (https://lucide.dev)
 - License: ISC. Lucide icons are embedded in the binary as SVG assets.
+
+### Material Icon Theme
+
+- Files: `assets/icons/*.svg` (`audio`, `config`, `css`, `font`, `git`,
+  `html`, `image`, `javascript`, `json`, `key`, `php`, `python`,
+  `readme`, `typescript`, `video`, `xml`)
+- Based on Material Icon Theme by Philipp Kief
+  (https://github.com/PKief/vscode-material-icon-theme), from the 3.6.0
+  enhanced fork (https://github.com/somq/pkief.material-icon-theme-3.6.0-enhanced)
+- License: MIT. Icons are embedded in the binary as SVG assets.
+
+### Bootstrap Icons
+
+- Files: `assets/icons/markdown.svg`
+- From Bootstrap Icons (https://icons.getbootstrap.com)
+- License: MIT. Embedded in the binary as an SVG asset.
 
 ## Libraries
 

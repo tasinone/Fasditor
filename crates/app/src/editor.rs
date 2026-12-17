@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    Change, DirEntryInfo, EditKind, FileError, FoldRange, History, Indent, Language, LoadedText,
-    SearchOptions, Selection, Settings, TextBuffer, Theme, ThemeKind, create_folder,
-    create_new_file, detect_indent, edit, fold_ranges, is_line_break, list_dir, movement,
-    normalize_line_endings, read_text_file, rename_path, save_text_file, validate_name,
+    Change, DirEntryInfo, EditKind, FileError, FileIcon, FoldRange, History, Indent, Language,
+    LoadedText, SearchOptions, Selection, Settings, TextBuffer, Theme, ThemeKind, create_folder,
+    create_new_file, detect_indent, edit, file_icon, fold_ranges, is_line_break, list_dir,
+    movement, normalize_line_endings, read_text_file, rename_path, save_text_file, validate_name,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
@@ -505,6 +505,63 @@ struct Tab {
 
 /// One row of the sidebar file tree. Children load lazily on first expand
 /// and stay cached while collapsed.
+fn file_icon_asset(kind: FileIcon) -> &'static [u8] {
+    match kind {
+        FileIcon::Html => include_bytes!("../../../assets/icons/html.svg"),
+        FileIcon::Css => include_bytes!("../../../assets/icons/css.svg"),
+        FileIcon::JavaScript => include_bytes!("../../../assets/icons/javascript.svg"),
+        FileIcon::TypeScript => include_bytes!("../../../assets/icons/typescript.svg"),
+        FileIcon::Python => include_bytes!("../../../assets/icons/python.svg"),
+        FileIcon::Xml => include_bytes!("../../../assets/icons/xml.svg"),
+        FileIcon::Php => include_bytes!("../../../assets/icons/php.svg"),
+        FileIcon::Json => include_bytes!("../../../assets/icons/json.svg"),
+        FileIcon::Markdown => include_bytes!("../../../assets/icons/markdown.svg"),
+        FileIcon::Image => include_bytes!("../../../assets/icons/image.svg"),
+        FileIcon::Video => include_bytes!("../../../assets/icons/video.svg"),
+        FileIcon::Audio => include_bytes!("../../../assets/icons/audio.svg"),
+        FileIcon::Font => include_bytes!("../../../assets/icons/font.svg"),
+        FileIcon::Config => include_bytes!("../../../assets/icons/config.svg"),
+        FileIcon::Git => include_bytes!("../../../assets/icons/git.svg"),
+        FileIcon::Readme => include_bytes!("../../../assets/icons/readme.svg"),
+        FileIcon::License => include_bytes!("../../../assets/icons/key.svg"),
+        FileIcon::Text => include_bytes!("../../../assets/icons/file-text.svg"),
+        FileIcon::Unsupported => include_bytes!("../../../assets/icons/file-exclamation.svg"),
+    }
+}
+
+/// Icon colour from the active theme: syntax colours for language/file kinds,
+/// muted for plain text and the error colour for unsupported binaries.
+fn file_icon_color(kind: FileIcon, theme: &Theme) -> gpui::Rgba {
+    use fasditor_core::SyntaxKey;
+    let key = match kind {
+        FileIcon::Html => Some(SyntaxKey::Tag),
+        FileIcon::Css => Some(SyntaxKey::Function),
+        FileIcon::JavaScript => Some(SyntaxKey::Constant),
+        FileIcon::TypeScript => Some(SyntaxKey::Type),
+        FileIcon::Python => Some(SyntaxKey::Operator),
+        FileIcon::Xml => Some(SyntaxKey::String),
+        FileIcon::Php => Some(SyntaxKey::Property),
+        FileIcon::Json => Some(SyntaxKey::Number),
+        FileIcon::Markdown => Some(SyntaxKey::Heading),
+        FileIcon::Image => Some(SyntaxKey::Property),
+        FileIcon::Video => Some(SyntaxKey::Constant),
+        FileIcon::Audio => Some(SyntaxKey::Keyword),
+        FileIcon::Font => Some(SyntaxKey::Type),
+        FileIcon::Config => Some(SyntaxKey::Function),
+        FileIcon::Git => Some(SyntaxKey::Constant),
+        FileIcon::Readme => Some(SyntaxKey::Heading),
+        FileIcon::License => Some(SyntaxKey::Type),
+        FileIcon::Text | FileIcon::Unsupported => None,
+    };
+    if let Some(key) = key {
+        return crate::theme::to_rgba(theme.syntax_color(key).color);
+    }
+    match kind {
+        FileIcon::Unsupported => crate::theme::to_rgba(theme.ui.error),
+        _ => crate::theme::to_rgba(theme.ui.text_muted),
+    }
+}
+
 struct TreeNode {
     path: PathBuf,
     name: String,
@@ -6649,6 +6706,7 @@ impl Editor {
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let selected_bg = crate::theme::to_rgba(self.theme.ui.selected);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
+        let tree_guide = crate::theme::to_rgba(self.theme.ui.line_number);
 
         let header_title = self
             .project_root
@@ -6803,15 +6861,16 @@ impl Editor {
             let is_dir = node.is_dir;
             let is_hovered =
                 !overlay_open && self.hovered_tree_path.as_deref() == Some(node.path.as_path());
-            let row = gpui::div()
+            let mut row = gpui::div()
                 .id(("tree-row", index))
+                .relative()
                 .flex()
                 .items_center()
                 .flex_none()
                 .w_full()
                 .overflow_hidden()
                 .h(gpui::px(24.0))
-                .pl(gpui::px(6.0 + depth as f32 * 14.0))
+                .pl(gpui::px(12.0 + depth as f32 * 14.0))
                 .pr_2()
                 .cursor_pointer()
                 .bg(if is_selected {
@@ -6852,7 +6911,19 @@ impl Editor {
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.click_node(path.clone(), is_dir, cx);
-                }))
+                }));
+            for level in 0..depth {
+                row = row.child(
+                    gpui::div()
+                        .absolute()
+                        .left(gpui::px(12.0 + level as f32 * 14.0 + 7.0))
+                        .top(gpui::px(0.0))
+                        .w(gpui::px(1.0))
+                        .h(gpui::px(24.0))
+                        .bg(tree_guide),
+                );
+            }
+            let row = row
                 .child(
                     gpui::div()
                         .flex()
@@ -6861,6 +6932,7 @@ impl Editor {
                         .h_full()
                         .items_center()
                         .justify_center()
+                        .mr(gpui::px(5.0))
                         .child(if is_dir {
                             gpui::svg()
                                 .data(if node.expanded {
@@ -6871,10 +6943,15 @@ impl Editor {
                                         as &[u8]
                                 })
                                 .size(gpui::px(14.0))
-                                .text_color(muted)
+                                .text_color(tree_guide)
                                 .into_any_element()
                         } else {
-                            gpui::div().into_any_element()
+                            let kind = file_icon(&node.name);
+                            gpui::svg()
+                                .data(file_icon_asset(kind))
+                                .size(gpui::px(14.0))
+                                .text_color(file_icon_color(kind, &self.theme))
+                                .into_any_element()
                         }),
                 )
                 // The name gets the row's remaining width and clips at

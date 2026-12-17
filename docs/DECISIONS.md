@@ -1000,3 +1000,37 @@ Consequences, accepted knowingly:
   lines) and with a selection, Backspace behaves as before.
 - The app passes `document.indent` on the Backspace path; undo coalescing still
   works because consecutive removals touch adjacent ranges.
+
+## 0028 — Sidebar file-type icons
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Added the 19 icons supplied by the owner to `assets/icons/` (11.3 KB
+  total): 17 from the Material Icon Theme 3.6.0 enhanced fork (MIT) and 2
+  Lucide icons (`file-exclamation`, `file-text`, ISC), with licence entries
+  added to `THIRD_PARTY_LICENSES.md`.
+- Pure mapping in `core::file_icon` selects the kind from filename and
+  extension: 9 language icons (including jsx -> JavaScript, mts/cts/tsx ->
+  TypeScript, jsonl -> JSON), image/video/audio/font, config files, git
+  dotfiles, readme and license names, `file-text` for openable unknown files
+  (e.g. `.env.example`), and `file-exclamation` for known binary/unsupported
+  types (e.g. `.zip`, `.jks`). `.svg` uses the image icon; `.env` is config.
+- File rows paint the icon in the existing 14 px leading slot (folders keep
+  their chevron there). GPUI renders SVGs as alpha masks tinted with
+  `text_color`, so each kind maps to an existing theme syntax colour (muted
+  for text, error for unsupported) — no hard-coded colours or new font.
+
+## 0029 — Sidebar tree guides and updated JS/Markdown icons
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Replaced `javascript.svg` and `markdown.svg` with the owner's newer icons;
+  the new Bootstrap Icons Markdown SVG was given the previous icon's
+  `#42a5f5` fill (licence entry added).
+- Sidebar rows now draw 1 px vertical guide lines at each ancestor depth
+  (`x = 12 + level*14 + 7`) using the `ui.lineNumber` colour (the same tint as
+  folder chevrons), for both folders and files, so nesting stays subtle but
+  readable through the active-row highlight in both themes. Painted only for
+  visible rows; the tree starts at 12 px left padding.

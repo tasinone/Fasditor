@@ -44,8 +44,9 @@ fn segments_of(
     wrap: bool,
     max_chars: usize,
 ) -> Vec<Range<usize>> {
-    let content = document.buffer.line_content_bounds(line);
-    let text = document.buffer.slice(content);
+    let buffer = document.buffer();
+    let content = buffer.line_content_bounds(line);
+    let text = buffer.slice(content);
     if wrap {
         fasditor_core::wrap_line_ranges(&text, max_chars)
     } else {
@@ -149,35 +150,23 @@ struct VisibleHighlights {
     spans: Arc<Vec<crate::highlight::Span>>,
 }
 
-pub struct Document {
-    pub buffer: TextBuffer,
-    pub history: History,
-    pub selection: Selection,
+/// State shared by every view (split tab) of the same file: text, undo
+/// history, identity and syntax state. Held behind an `Rc<RefCell<..>>` so
+/// splits see edits and saves live instead of keeping diverging copies.
+struct SharedFile {
+    buffer: TextBuffer,
+    history: History,
     /// File this document saves to, or `None` for an untitled tab.
-    pub path: Option<PathBuf>,
+    path: Option<PathBuf>,
     /// Tab label: the file name, or "Untitled-1", "Untitled-2", ...
-    pub title: String,
+    title: String,
     /// Whether the file started with a UTF-8 BOM, so saving restores it exactly.
-    pub has_bom: bool,
+    has_bom: bool,
     /// Indentation style detected when the file opened; Tab uses it.
-    pub indent: Indent,
+    indent: Indent,
     /// Language detected from the file extension; drives syntax highlighting.
-    pub language: Language,
-    /// UTF-16 range of an in-progress IME composition, when the platform marks one.
-    pub marked_utf16: Option<Range<usize>>,
-    /// First visible line, kept per tab so switching tabs restores the view.
-    pub scroll_line: usize,
-    /// First visible wrapped segment within `scroll_line` (word wrap only;
-    /// ignored when wrap is off).
-    pub scroll_seg: usize,
-    /// Horizontal scroll offset in pixels, kept per tab like `scroll_line`.
-    pub scroll_x: f32,
-    /// Fold ranges for `folds_revision`, recomputed lazily in render.
-    pub folds: Vec<FoldRange>,
-    /// Start lines currently folded (their bodies are hidden).
-    pub folded: std::collections::HashSet<usize>,
-    folds_revision: Option<u64>,
-    /// True while a background save of this tab is running.
+    language: Language,
+    /// True while a background save of this file is running.
     save_in_flight: bool,
     /// Previous syntax tree, handed to the next background parse so it only
     /// re-analyzes what changed. `None` while a parse is running.
@@ -187,8 +176,6 @@ pub struct Document {
     /// Bumped whenever the syntax tree or text changes, for the visible-range
     /// highlight cache.
     syntax_generation: u64,
-    /// Cached visible-range highlight spans, read by the paint pass.
-    visible_highlights: Option<VisibleHighlights>,
     /// True while a background parse is running.
     parse_in_flight: bool,
     /// Set when syntax state was dropped after the file had been parsed
@@ -207,29 +194,43 @@ pub struct Document {
     longest_cache: Option<(u64, usize)>,
 }
 
-impl Document {
-    fn blank(title: String) -> Document {
-        Document {
+/// One tab's view of a [`SharedFile`]: caret, scroll, folds and highlight
+/// cache are independent per split, while the buffer/history are shared.
+pub struct Document {
+    shared: std::rc::Rc<std::cell::RefCell<SharedFile>>,
+    pub selection: Selection,
+    /// UTF-16 range of an in-progress IME composition, when the platform marks one.
+    pub marked_utf16: Option<Range<usize>>,
+    /// First visible line, kept per tab so switching tabs restores the view.
+    pub scroll_line: usize,
+    /// First visible wrapped segment within `scroll_line` (word wrap only;
+    /// ignored when wrap is off).
+    pub scroll_seg: usize,
+    /// Horizontal scroll offset in pixels, kept per tab like `scroll_line`.
+    pub scroll_x: f32,
+    /// Fold ranges for `folds_revision`, recomputed lazily in render.
+    pub folds: Vec<FoldRange>,
+    /// Start lines currently folded (their bodies are hidden).
+    pub folded: std::collections::HashSet<usize>,
+    folds_revision: Option<u64>,
+    /// Cached visible-range highlight spans, read by the paint pass.
+    visible_highlights: Option<VisibleHighlights>,
+}
+
+impl SharedFile {
+    fn new(title: String) -> SharedFile {
+        SharedFile {
             buffer: TextBuffer::from_string(String::new()),
             history: History::new(),
-            selection: Selection::caret(0),
             path: None,
             title,
             has_bom: false,
             indent: Indent::Spaces(4),
             language: Language::PlainText,
-            marked_utf16: None,
-            scroll_line: 0,
-            scroll_seg: 0,
-            scroll_x: 0.0,
-            folds: Vec::new(),
-            folded: std::collections::HashSet::new(),
-            folds_revision: None,
             save_in_flight: false,
             syntax_tree: None,
             parsed_revision: None,
             syntax_generation: 0,
-            visible_highlights: None,
             parse_in_flight: false,
             sync_parse_needed: false,
             parse_epoch: 0,
@@ -238,32 +239,16 @@ impl Document {
         }
     }
 
-    /// Replace the buffer with freshly loaded text (file revert, or a
-    /// sister split copy syncing to text another copy just saved):
-    /// undo history resets to clean, indentation is re-detected, folds
-    /// and syntax state are dropped so the new text re-parses, and the
-    /// caret/scroll are kept but clamped into the new text.
+    /// Replace the shared text from disk (revert): undo history resets to
+    /// clean, indentation is re-detected and syntax state is dropped so the
+    /// new text reparses. Views clamp their own caret/scroll afterwards.
     fn reload_from_text(&mut self, text: String, has_bom: bool) {
         self.indent = detect_indent(&text);
         self.buffer = TextBuffer::from_string(text);
         self.has_bom = has_bom;
         self.history.reset_clean();
-        let len = self.buffer.len_chars();
-        self.selection = Selection::new(
-            self.selection.anchor().min(len),
-            self.selection.head().min(len),
-        );
-        let last_line = self.buffer.line_count().saturating_sub(1);
-        if self.scroll_line > last_line {
-            self.scroll_line = last_line;
-            self.scroll_seg = 0;
-        }
-        self.folds.clear();
-        self.folded.clear();
-        self.folds_revision = None;
         self.invalidate_syntax();
         self.longest_cache = None;
-        self.marked_utf16 = None;
     }
 
     /// Drop syntax and highlight state and make any in-flight parse result
@@ -273,54 +258,14 @@ impl Document {
         self.syntax_tree = None;
         self.pending_tree_edits.clear();
         self.parsed_revision = None;
-        self.visible_highlights = None;
         self.syntax_generation = self.syntax_generation.wrapping_add(1);
         self.parse_epoch = self.parse_epoch.wrapping_add(1);
         self.sync_parse_needed = true;
     }
 
-    /// Highlight spans for `range`, cached until the text, tree or range
-    /// changes. Only the requested range is queried, so the paint pass never
-    /// walks the whole file.
-    fn highlight_spans_for_range(
-        &mut self,
-        range: Range<usize>,
-    ) -> Arc<Vec<crate::highlight::Span>> {
-        if range.is_empty() || !crate::highlight::is_enabled(self.language) {
-            return Arc::new(Vec::new());
-        }
-        let revision = self.history.revision();
-        if let Some(cache) = &self.visible_highlights
-            && cache.revision == revision
-            && cache.generation == self.syntax_generation
-            && cache.range == range
-        {
-            return cache.spans.clone();
-        }
-        let Some(tree) = self.syntax_tree.as_ref() else {
-            return Arc::new(Vec::new());
-        };
-        let spans = Arc::new(crate::highlight::highlight(
-            self.language,
-            &self.buffer,
-            tree,
-            range.clone(),
-        ));
-        self.visible_highlights = Some(VisibleHighlights {
-            revision,
-            generation: self.syntax_generation,
-            range,
-            spans: spans.clone(),
-        });
-        spans
-    }
-
-    /// Fold a finished background parse back into the document. Returns false
-    /// when the result was discarded because the syntax state was invalidated
-    /// while the parse ran. A parse that finished behind the buffer keeps the
-    /// spans already adjusted by later edits; mapping the stale spans through
-    /// every queued edit here cost O(spans × edits) on the UI thread at once,
-    /// and only the next exact parse can be trusted anyway.
+    /// Fold a finished background parse back into the shared file. Returns
+    /// false when the result was discarded because the syntax state was
+    /// invalidated while the parse ran.
     fn apply_parse_result(
         &mut self,
         revision: u64,
@@ -343,13 +288,196 @@ impl Document {
             }
         }
         self.syntax_generation = self.syntax_generation.wrapping_add(1);
-        self.visible_highlights = None;
         self.sync_parse_needed = false;
         let current = self.history.revision();
         if current == revision {
             self.parsed_revision = Some(revision);
         }
         true
+    }
+}
+
+impl Document {
+    fn blank(title: String) -> Document {
+        Document::from_shared(std::rc::Rc::new(std::cell::RefCell::new(SharedFile::new(
+            title,
+        ))))
+    }
+
+    fn from_shared(shared: std::rc::Rc<std::cell::RefCell<SharedFile>>) -> Document {
+        Document {
+            shared,
+            selection: Selection::caret(0),
+            marked_utf16: None,
+            scroll_line: 0,
+            scroll_seg: 0,
+            scroll_x: 0.0,
+            folds: Vec::new(),
+            folded: std::collections::HashSet::new(),
+            folds_revision: None,
+            visible_highlights: None,
+        }
+    }
+
+    /// A new split view of the same shared file, starting from this view's
+    /// caret/scroll/folds but with independent view state.
+    fn duplicate_view(&self) -> Document {
+        Document {
+            shared: std::rc::Rc::clone(&self.shared),
+            selection: self.selection,
+            marked_utf16: None,
+            scroll_line: self.scroll_line,
+            scroll_seg: self.scroll_seg,
+            scroll_x: self.scroll_x,
+            folds: self.folds.clone(),
+            folded: self.folded.clone(),
+            folds_revision: self.folds_revision,
+            visible_highlights: None,
+        }
+    }
+
+    fn shared(&self) -> std::cell::Ref<'_, SharedFile> {
+        self.shared.borrow()
+    }
+
+    fn shared_mut(&self) -> std::cell::RefMut<'_, SharedFile> {
+        self.shared.borrow_mut()
+    }
+
+    pub fn buffer(&self) -> std::cell::Ref<'_, TextBuffer> {
+        std::cell::Ref::map(self.shared.borrow(), |shared| &shared.buffer)
+    }
+
+    fn buffer_mut(&self) -> std::cell::RefMut<'_, TextBuffer> {
+        std::cell::RefMut::map(self.shared.borrow_mut(), |shared| &mut shared.buffer)
+    }
+
+    fn history(&self) -> std::cell::Ref<'_, History> {
+        std::cell::Ref::map(self.shared.borrow(), |shared| &shared.history)
+    }
+
+    fn history_mut(&self) -> std::cell::RefMut<'_, History> {
+        std::cell::RefMut::map(self.shared.borrow_mut(), |shared| &mut shared.history)
+    }
+
+    fn path_clone(&self) -> Option<PathBuf> {
+        self.shared().path.clone()
+    }
+
+    fn title_string(&self) -> String {
+        self.shared().title.clone()
+    }
+
+    fn language(&self) -> Language {
+        self.shared().language
+    }
+
+    pub fn indent(&self) -> Indent {
+        self.shared().indent
+    }
+
+    fn is_modified(&self) -> bool {
+        self.history().is_modified()
+    }
+
+    /// Clamp this view's caret/scroll into the shared buffer and drop view
+    /// caches after external text replacement.
+    fn clamp_view(&mut self) {
+        let (len, last_line) = {
+            let shared = self.shared();
+            (
+                shared.buffer.len_chars(),
+                shared.buffer.line_count().saturating_sub(1),
+            )
+        };
+        self.selection = Selection::new(
+            self.selection.anchor().min(len),
+            self.selection.head().min(len),
+        );
+        if self.scroll_line > last_line {
+            self.scroll_line = last_line;
+            self.scroll_seg = 0;
+        }
+        self.folds.clear();
+        self.folded.clear();
+        self.folds_revision = None;
+        self.visible_highlights = None;
+        self.marked_utf16 = None;
+    }
+
+    /// Replace the shared text for every view and clamp this one; callers
+    /// that share the model clamp the sister views separately.
+    #[cfg(test)]
+    fn reload_from_text(&mut self, text: String, has_bom: bool) {
+        self.shared.borrow_mut().reload_from_text(text, has_bom);
+        self.clamp_view();
+    }
+
+    /// Drop syntax/highlight state in the shared model and this view's cache.
+    fn invalidate_syntax(&mut self) {
+        self.shared.borrow_mut().invalidate_syntax();
+        self.visible_highlights = None;
+    }
+
+    /// Highlight spans for `range`, cached until the text, tree or range
+    /// changes. Only the requested range is queried, so the paint pass never
+    /// walks the whole file.
+    fn highlight_spans_for_range(
+        &mut self,
+        range: Range<usize>,
+    ) -> Arc<Vec<crate::highlight::Span>> {
+        if range.is_empty() {
+            return Arc::new(Vec::new());
+        }
+        let (revision, generation, spans) = {
+            let shared = self.shared();
+            if !crate::highlight::is_enabled(shared.language) {
+                return Arc::new(Vec::new());
+            }
+            let revision = shared.history.revision();
+            let generation = shared.syntax_generation;
+            if let Some(cache) = &self.visible_highlights
+                && cache.revision == revision
+                && cache.generation == generation
+                && cache.range == range
+            {
+                return cache.spans.clone();
+            }
+            let Some(tree) = shared.syntax_tree.as_ref() else {
+                return Arc::new(Vec::new());
+            };
+            let spans = Arc::new(crate::highlight::highlight(
+                shared.language,
+                &shared.buffer,
+                tree,
+                range.clone(),
+            ));
+            (revision, generation, spans)
+        };
+        self.visible_highlights = Some(VisibleHighlights {
+            revision,
+            generation,
+            range,
+            spans: spans.clone(),
+        });
+        spans
+    }
+
+    #[cfg(test)]
+    fn apply_parse_result(
+        &mut self,
+        revision: u64,
+        epoch: u64,
+        tree: Option<tree_sitter::Tree>,
+    ) -> bool {
+        let applied = self
+            .shared
+            .borrow_mut()
+            .apply_parse_result(revision, epoch, tree);
+        if applied {
+            self.visible_highlights = None;
+        }
+        applied
     }
 
     /// The largest first-visible (line, segment) that still fills a
@@ -367,7 +495,7 @@ impl Document {
         max_chars: usize,
         visible_rows: usize,
     ) -> (usize, usize) {
-        let last_line = self.buffer.line_count().saturating_sub(1);
+        let last_line = self.buffer().line_count().saturating_sub(1);
         let mut remaining = visible_rows.max(1);
         let mut line = last_line;
         loop {
@@ -413,7 +541,7 @@ impl Document {
     /// First visible line at or after `line` (falling back to the last
     /// visible line when everything below is folded).
     pub fn visible_line_forward(&self, line: usize) -> usize {
-        let last = self.buffer.line_count().saturating_sub(1);
+        let last = self.buffer().line_count().saturating_sub(1);
         let mut probe = line.min(last);
         while probe <= last && self.is_hidden_line(probe) {
             probe += 1;
@@ -431,7 +559,7 @@ impl Document {
     /// Last visible line at or before `line` (line 0 is never hidden, so
     /// the walk always ends on a visible line).
     pub fn visible_line_backward(&self, line: usize) -> usize {
-        let mut probe = line.min(self.buffer.line_count().saturating_sub(1));
+        let mut probe = line.min(self.buffer().line_count().saturating_sub(1));
         while probe > 0 && self.is_hidden_line(probe) {
             probe -= 1;
         }
@@ -443,28 +571,29 @@ impl Document {
     /// only changes one line's length; when that line may have shrunk from
     /// the cached maximum, the cache is dropped so the next scan re-derives it.
     fn note_edit_longest(&mut self, info: &EditInfo) {
-        let new_revision = self.history.revision();
-        let Some((cached_revision, longest)) = self.longest_cache else {
+        let mut shared = self.shared_mut();
+        let new_revision = shared.history.revision();
+        let Some((cached_revision, longest)) = shared.longest_cache else {
             return;
         };
         if cached_revision.wrapping_add(1) != new_revision
             || info.removed.chars().any(is_line_break)
             || info.inserted.chars().any(is_line_break)
         {
-            self.longest_cache = None;
+            shared.longest_cache = None;
             return;
         }
-        let bounds = self.buffer.line_content_bounds(info.start_point.row);
+        let bounds = shared.buffer.line_content_bounds(info.start_point.row);
         let new_len = bounds.end - bounds.start;
         let old_len = new_len
             .saturating_sub(info.inserted.chars().count())
             .saturating_add(info.removed.chars().count());
         if new_len >= longest {
-            self.longest_cache = Some((new_revision, new_len));
+            shared.longest_cache = Some((new_revision, new_len));
         } else if old_len >= longest {
-            self.longest_cache = None;
+            shared.longest_cache = None;
         } else {
-            self.longest_cache = Some((new_revision, longest));
+            shared.longest_cache = Some((new_revision, longest));
         }
     }
 
@@ -472,26 +601,35 @@ impl Document {
     /// blankness or indentation: typing inside a line leaves the fold
     /// structure identical, so the next render skips the full fold scan.
     fn note_edit_folds(&mut self, info: &EditInfo) {
-        let new_revision = self.history.revision();
-        if self.folds_revision.map(|rev| rev.wrapping_add(1)) != Some(new_revision)
-            || info.removed.chars().any(is_line_break)
-            || info.inserted.chars().any(is_line_break)
-        {
-            return;
-        }
-        let line = info.start_point.row;
-        let new_line = self.buffer.slice(self.buffer.line_content_bounds(line));
-        let col = info.start_point.column;
-        let after = col + info.inserted.len();
-        let (Some(prefix), Some(tail)) = (new_line.get(..col), new_line.get(after..)) else {
-            return;
+        let valid_revision = {
+            let shared = self.shared();
+            let new_revision = shared.history.revision();
+            if self.folds_revision.map(|rev| rev.wrapping_add(1)) != Some(new_revision)
+                || info.removed.chars().any(is_line_break)
+                || info.inserted.chars().any(is_line_break)
+            {
+                return;
+            }
+            let line = info.start_point.row;
+            let new_line = shared.buffer.slice(shared.buffer.line_content_bounds(line));
+            let col = info.start_point.column;
+            let after = col + info.inserted.len();
+            let (Some(prefix), Some(tail)) = (new_line.get(..col), new_line.get(after..)) else {
+                return;
+            };
+            let mut old_line =
+                String::with_capacity(prefix.len() + info.removed.len() + tail.len());
+            old_line.push_str(prefix);
+            old_line.push_str(&info.removed);
+            old_line.push_str(tail);
+            if fold_line_indent(&old_line) == fold_line_indent(&new_line) {
+                Some(new_revision)
+            } else {
+                None
+            }
         };
-        let mut old_line = String::with_capacity(prefix.len() + info.removed.len() + tail.len());
-        old_line.push_str(prefix);
-        old_line.push_str(&info.removed);
-        old_line.push_str(tail);
-        if fold_line_indent(&old_line) == fold_line_indent(&new_line) {
-            self.folds_revision = Some(new_revision);
+        if let Some(revision) = valid_revision {
+            self.folds_revision = Some(revision);
         }
     }
 }
@@ -1912,19 +2050,19 @@ impl Editor {
     }
 
     fn untitled_title(&self) -> String {
-        let taken: Vec<&str> = self
+        let taken: Vec<String> = self
             .groups
             .iter()
             .flat_map(|group| group.tabs.iter())
             .filter_map(|tab| match &tab.state {
-                TabState::Ready(document) => Some(document.title.as_str()),
+                TabState::Ready(document) => Some(document.shared().title.clone()),
                 _ => None,
             })
             .collect();
         let mut n = 1;
         loop {
             let candidate = format!("Untitled-{n}");
-            if !taken.contains(&candidate.as_str()) {
+            if !taken.contains(&candidate) {
                 return candidate;
             }
             n += 1;
@@ -1967,7 +2105,7 @@ impl Editor {
             return;
         };
         let (tab_id, modified) = match &tab.state {
-            TabState::Ready(document) => (tab.id, document.history.is_modified()),
+            TabState::Ready(document) => (tab.id, document.history().is_modified()),
             _ => (tab.id, false),
         };
         if modified {
@@ -2059,38 +2197,18 @@ impl Editor {
     /// two or more tabs in the source group its active tab moves over
     /// (keeping undo history and unsaved state); otherwise the new group
     /// starts empty. The new group takes focus.
-    /// A copy of a group's active tab for split view: same text, path,
-    /// title, language, indent and caret, with its own fresh undo
-    /// history. The copies are independent buffers — editing or
-    /// saving one does not touch the other (sharing one Document
-    /// between tabs would be a bigger refactor). `None` when the
-    /// active tab is not ready (loading/error) or absent.
+    /// A copy of a group's active tab for split view. The new view shares
+    /// the same [`SharedFile`] (buffer, undo history, save state) and gets
+    /// its own caret/scroll/fold state. `None` when the active tab is not
+    /// ready (loading/error) or absent.
     fn duplicate_active_tab(&mut self, group_index: usize) -> Option<Tab> {
         let group = self.groups.get(group_index)?;
         let tab = group.tabs.get(group.active)?;
         let TabState::Ready(document) = &tab.state else {
             return None;
         };
-        let (title, buffer, path, language, indent, selection, scroll_line, modified) = (
-            document.title.clone(),
-            document.buffer.clone(),
-            tab.path.clone(),
-            document.language,
-            document.indent,
-            document.selection,
-            document.scroll_line,
-            document.history.is_modified(),
-        );
-        let mut copy = Document::blank(title);
-        copy.buffer = buffer;
-        copy.path = path.clone();
-        copy.language = language;
-        copy.indent = indent;
-        copy.selection = selection;
-        copy.scroll_line = scroll_line;
-        if modified {
-            copy.history.mark_modified();
-        }
+        let copy = document.duplicate_view();
+        let path = tab.path.clone();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         Some(Tab {
@@ -2625,7 +2743,7 @@ impl Editor {
         }
         let root = self.project_root.clone().or_else(|| {
             self.document()
-                .and_then(|document| document.path.clone())
+                .and_then(|document| document.path_clone())
                 .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
         });
         let Some(root) = root else {
@@ -2653,12 +2771,12 @@ impl Editor {
         let Some(document) = self.document_mut() else {
             return;
         };
-        let next = match document.buffer.line_ending() {
+        let next = match document.buffer().line_ending() {
             fasditor_core::LineEnding::Lf => fasditor_core::LineEnding::CrLf,
             fasditor_core::LineEnding::CrLf => fasditor_core::LineEnding::Lf,
         };
-        document.buffer.set_line_ending(next);
-        document.history.mark_modified();
+        document.buffer_mut().set_line_ending(next);
+        document.history_mut().mark_modified();
         cx.notify();
     }
 
@@ -2881,7 +2999,7 @@ impl Editor {
     fn open_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let line = self
             .document()
-            .map(|document| document.buffer.line_of(document.selection.head()) + 1)
+            .map(|document| document.buffer().line_of(document.selection.head()) + 1)
             .unwrap_or(1);
         self.open_input(
             PromptAction::GoToLine,
@@ -3094,27 +3212,32 @@ impl Editor {
                 tab.path = Some(new_tab_path);
             }
             if let TabState::Ready(document) = &mut tab.state
-                && let Some(path) = &document.path
-                && let Some(new_doc_path) = remap(path)
+                && let Some(path) = document.path_clone()
+                && let Some(new_doc_path) = remap(&path)
             {
                 let is_file = new_doc_path.is_file();
-                document.path = Some(new_doc_path);
-                document.title = document
-                    .path
-                    .as_deref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
+                let title = new_doc_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
                     .unwrap_or("Untitled")
                     .to_string();
-                if is_file {
-                    document.language = Language::from_extension(
-                        document
-                            .path
-                            .as_deref()
-                            .and_then(|p| p.extension())
+                let language = is_file.then(|| {
+                    Language::from_extension(
+                        new_doc_path
+                            .extension()
                             .and_then(|ext| ext.to_str())
                             .unwrap_or(""),
-                    );
+                    )
+                });
+                {
+                    let mut shared = document.shared_mut();
+                    shared.path = Some(new_doc_path);
+                    shared.title = title;
+                    if let Some(language) = language {
+                        shared.language = language;
+                    }
+                }
+                if is_file {
                     document.invalidate_syntax();
                 }
             }
@@ -3129,11 +3252,11 @@ impl Editor {
 
     fn goto_line_col(&mut self, line_1based: usize, col_1based: usize, cx: &mut Context<Self>) {
         if let Some(document) = self.document_mut() {
-            let last = document.buffer.line_count().saturating_sub(1);
+            let last = document.buffer().line_count().saturating_sub(1);
             let line = (line_1based - 1).min(last);
-            let bounds = document.buffer.line_content_bounds(line);
+            let bounds = document.buffer().line_content_bounds(line);
             let col = (col_1based - 1).min(bounds.end - bounds.start);
-            document.history.break_coalescing();
+            document.history_mut().break_coalescing();
             document.selection = Selection::caret(bounds.start + col);
             document.marked_utf16 = None;
         }
@@ -3153,10 +3276,10 @@ impl Editor {
             return;
         };
         let before = document.selection;
-        let change = edit::replace(&mut document.buffer, range, text);
-        let info = edit_info(&document.buffer, &change);
+        let change = edit::replace(&mut document.buffer_mut(), range, text);
+        let info = edit_info(&document.buffer(), &change);
         document
-            .history
+            .history_mut()
             .record(change, EditKind::Other, before, after);
         document.selection = after;
         document.marked_utf16 = None;
@@ -3224,8 +3347,8 @@ impl Editor {
         let (tab_id, revision, text, head) = match (self.active_tab_id(), self.document()) {
             (Some(tab_id), Some(document)) => (
                 tab_id,
-                document.history.revision(),
-                document.buffer.to_string(),
+                document.history().revision(),
+                document.buffer().to_string(),
                 document.selection.head(),
             ),
             _ => (0, 0, String::new(), 0),
@@ -3288,7 +3411,7 @@ impl Editor {
             prompt.current_match = Some(index);
         }
         if let Some(document) = self.document_mut() {
-            document.history.break_coalescing();
+            document.history_mut().break_coalescing();
             document.selection = Selection::new(range.start, range.end);
             document.marked_utf16 = None;
         }
@@ -3367,8 +3490,8 @@ impl Editor {
         let Some(document) = self.document() else {
             return;
         };
-        let text = document.buffer.to_string();
-        let total = document.buffer.len_chars();
+        let text = document.buffer().to_string();
+        let total = document.buffer().len_chars();
         let head = document.selection.head();
         let new_text = fasditor_core::apply_replacements(&text, &matches, &replacement);
         let caret = head.min(new_text.chars().count());
@@ -3660,14 +3783,14 @@ impl Editor {
             document,
             line,
             self.settings.word_wrap,
-            self.wrap_max_chars(document.buffer.line_count()),
+            self.wrap_max_chars(document.buffer().line_count()),
         )
     }
 
     /// The scroll position clamped into the buffer: (line, segment), with
     /// the line snapped forward out of any folded block.
     fn clamped_scroll(&self, document: &Document) -> (usize, usize) {
-        let last = document.buffer.line_count().saturating_sub(1);
+        let last = document.buffer().line_count().saturating_sub(1);
         let snapped = document.visible_line_forward(document.scroll_line.min(last));
         let forward = snapped == document.scroll_line.min(last);
         let seg = if forward {
@@ -3691,7 +3814,7 @@ impl Editor {
         seg: usize,
         delta: isize,
     ) -> (usize, usize) {
-        let last = document.buffer.line_count().saturating_sub(1);
+        let last = document.buffer().line_count().saturating_sub(1);
         let (mut line, mut seg) = (line.min(last), seg);
         // Stepping treats folded lines as nonexistent: crossing between
         // visible lines jumps over hidden blocks in the same step.
@@ -3753,7 +3876,7 @@ impl Editor {
         delta: isize,
         visible_rows: usize,
     ) {
-        let last = document.buffer.line_count().saturating_sub(1);
+        let last = document.buffer().line_count().saturating_sub(1);
         let mut line = document.visible_line_forward(document.scroll_line.min(last));
         let seg_reset = line != document.scroll_line.min(last);
         let mut seg = if seg_reset {
@@ -3805,11 +3928,11 @@ impl Editor {
     /// caret exactly at a segment end belongs to the next segment.
     fn caret_visual(&self, document: &Document) -> (usize, usize, Range<usize>, usize) {
         let head = document.selection.head();
-        let line = document.buffer.line_of(head);
-        let content = document.buffer.line_content_bounds(line);
-        let text = document.buffer.slice(content.clone());
+        let line = document.buffer().line_of(head);
+        let content = document.buffer().line_content_bounds(line);
+        let text = document.buffer().slice(content.clone());
         let head_byte =
-            document.buffer.byte_of_char(head) - document.buffer.byte_of_char(content.start);
+            document.buffer().byte_of_char(head) - document.buffer().byte_of_char(content.start);
         let segments = self.line_segments(document, line);
         let seg_index = segments
             .iter()
@@ -3828,8 +3951,8 @@ impl Editor {
         seg_range: &Range<usize>,
         visual_col: usize,
     ) -> usize {
-        let content = document.buffer.line_content_bounds(line);
-        let text = document.buffer.slice(content.clone());
+        let content = document.buffer().line_content_bounds(line);
+        let text = document.buffer().slice(content.clone());
         let seg_start_char = text[..seg_range.start].chars().count();
         let seg_char_len = text[seg_range.clone()].chars().count();
         content.start + seg_start_char + visual_col.min(seg_char_len)
@@ -3984,6 +4107,25 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let restore = self.tab_restore.remove(&tab_id);
+        // Session restore can list the same file in several groups; share
+        // the first ready model instead of loading an independent copy.
+        let existing = if result.is_ok() {
+            self.groups
+                .iter()
+                .flat_map(|group| group.tabs.iter())
+                .find_map(|tab| {
+                    if tab.id != tab_id
+                        && tab.path.as_deref() == Some(path.as_path())
+                        && let TabState::Ready(document) = &tab.state
+                    {
+                        Some(std::rc::Rc::clone(&document.shared))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let Some(tab) = self
             .groups
             .iter_mut()
@@ -3994,24 +4136,30 @@ impl Editor {
         };
         tab.state = match result {
             Ok(loaded) => {
-                let indent = detect_indent(&loaded.text);
-                let language = Language::from_extension(
-                    path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
-                );
-                let title = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("Untitled")
-                    .to_string();
-                let mut document = Document::blank(title);
-                document.buffer = TextBuffer::from_string(loaded.text);
-                document.path = Some(path);
-                document.has_bom = loaded.has_bom;
-                document.indent = indent;
-                document.language = language;
+                let mut document = if let Some(shared) = existing {
+                    Document::from_shared(shared)
+                } else {
+                    let indent = detect_indent(&loaded.text);
+                    let language = Language::from_extension(
+                        path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
+                    );
+                    let title = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let mut shared = SharedFile::new(title);
+                    shared.buffer = TextBuffer::from_string(loaded.text);
+                    shared.path = Some(path);
+                    shared.has_bom = loaded.has_bom;
+                    shared.indent = indent;
+                    shared.language = language;
+                    Document::from_shared(std::rc::Rc::new(std::cell::RefCell::new(shared)))
+                };
                 if let Some((scroll_line, caret)) = restore {
                     document.scroll_line = scroll_line;
-                    let caret = caret.min(document.buffer.len_chars());
+                    let len = document.buffer().len_chars();
+                    let caret = caret.min(len);
                     document.selection = Selection::new(caret, caret);
                 }
                 TabState::Ready(Box::new(document))
@@ -4027,15 +4175,16 @@ impl Editor {
             return;
         };
         let before = document.selection;
-        if let Some(change) = edit::insert(&mut document.buffer, before, text) {
+        let inserted = edit::insert(&mut document.buffer_mut(), before, text);
+        if let Some(change) = inserted {
             let kind = if text.chars().count() == 1 {
                 EditKind::Typing
             } else {
                 EditKind::Other
             };
             let after = Selection::caret(change.end());
-            let edit_info = edit_info(&document.buffer, &change);
-            document.history.record(change, kind, before, after);
+            let edit_info = edit_info(&document.buffer(), &change);
+            document.history_mut().record(change, kind, before, after);
             document.selection = after;
             document.marked_utf16 = None;
             self.note_edit(&edit_info);
@@ -4049,24 +4198,24 @@ impl Editor {
         };
         let before = document.selection;
         let caret = before.head();
-        let line = document.buffer.line_of(caret);
-        let bounds = document.buffer.line_content_bounds(line);
-        let text = document.buffer.slice(bounds.clone());
+        let line = document.buffer().line_of(caret);
+        let bounds = document.buffer().line_content_bounds(line);
+        let text = document.buffer().slice(bounds.clone());
         let indent_end = text
             .chars()
             .take_while(|c| matches!(*c, ' ' | '\t'))
             .count();
         let indent = &text[..indent_end];
-        let ending = document.buffer.line_ending().as_str();
+        let ending = document.buffer().line_ending().as_str();
         let change = edit::replace(
-            &mut document.buffer,
+            &mut document.buffer_mut(),
             before.range(),
             &format!("{}{}", ending, indent),
         );
         let after = Selection::caret(change.end());
-        let edit_info = edit_info(&document.buffer, &change);
+        let edit_info = edit_info(&document.buffer(), &change);
         document
-            .history
+            .history_mut()
             .record(change, EditKind::Other, before, after);
         document.selection = after;
         document.marked_utf16 = None;
@@ -4083,7 +4232,7 @@ impl Editor {
         if document.selection.is_empty() {
             return;
         }
-        let text = document.buffer.slice(document.selection.range());
+        let text = document.buffer().slice(document.selection.range());
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
@@ -4109,7 +4258,7 @@ impl Editor {
         };
         let Some(ending) = self
             .document()
-            .map(|document| document.buffer.line_ending())
+            .map(|document| document.buffer().line_ending())
         else {
             return;
         };
@@ -4124,15 +4273,16 @@ impl Editor {
             return;
         };
         let before = document.selection;
+        let indent = document.indent();
         let result = if unindent {
-            edit::unindent(&mut document.buffer, before, document.indent)
+            edit::unindent(&mut document.buffer_mut(), before, indent)
         } else {
-            Some(edit::indent(&mut document.buffer, before, document.indent))
+            Some(edit::indent(&mut document.buffer_mut(), before, indent))
         };
         if let Some((change, after)) = result {
-            let edit_info = edit_info(&document.buffer, &change);
+            let edit_info = edit_info(&document.buffer(), &change);
             document
-                .history
+                .history_mut()
                 .record(change, EditKind::Other, before, after);
             document.selection = after;
             document.marked_utf16 = None;
@@ -4146,11 +4296,12 @@ impl Editor {
             return;
         };
         let before = document.selection;
+        let indent = document.indent();
         let change = match (word, forward) {
-            (false, false) => edit::backspace(&mut document.buffer, before, document.indent),
-            (false, true) => edit::delete(&mut document.buffer, before),
-            (true, false) => edit::delete_word_left(&mut document.buffer, before),
-            (true, true) => edit::delete_word_right(&mut document.buffer, before),
+            (false, false) => edit::backspace(&mut document.buffer_mut(), before, indent),
+            (false, true) => edit::delete(&mut document.buffer_mut(), before),
+            (true, false) => edit::delete_word_left(&mut document.buffer_mut(), before),
+            (true, true) => edit::delete_word_right(&mut document.buffer_mut(), before),
         };
         if let Some(change) = change {
             let kind = match (word, forward) {
@@ -4159,8 +4310,8 @@ impl Editor {
                 _ => EditKind::Other,
             };
             let after = Selection::caret(change.range.start);
-            let edit_info = edit_info(&document.buffer, &change);
-            document.history.record(change, kind, before, after);
+            let edit_info = edit_info(&document.buffer(), &change);
+            document.history_mut().record(change, kind, before, after);
             document.selection = after;
             self.note_edit(&edit_info);
         }
@@ -4171,8 +4322,17 @@ impl Editor {
         let Some(document) = self.document_mut() else {
             return;
         };
-        if let Some(selection) = document.history.undo(&mut document.buffer) {
-            document.selection = selection;
+        let selection = {
+            let mut shared = document.shared_mut();
+            let SharedFile {
+                history, buffer, ..
+            } = &mut *shared;
+            history.undo(buffer)
+        };
+        if let Some(selection) = selection {
+            let len = document.buffer().len_chars();
+            document.selection =
+                Selection::new(selection.anchor().min(len), selection.head().min(len));
             document.marked_utf16 = None;
             cx.notify();
         }
@@ -4180,18 +4340,29 @@ impl Editor {
         // until the background reparse lands. Any parse still in flight was
         // started from the pre-undo text and must be discarded.
         document.invalidate_syntax();
+        self.clamp_sister_views_after_change();
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
         let Some(document) = self.document_mut() else {
             return;
         };
-        if let Some(selection) = document.history.redo(&mut document.buffer) {
-            document.selection = selection;
+        let selection = {
+            let mut shared = document.shared_mut();
+            let SharedFile {
+                history, buffer, ..
+            } = &mut *shared;
+            history.redo(buffer)
+        };
+        if let Some(selection) = selection {
+            let len = document.buffer().len_chars();
+            document.selection =
+                Selection::new(selection.anchor().min(len), selection.head().min(len));
             document.marked_utf16 = None;
             cx.notify();
         }
         document.invalidate_syntax();
+        self.clamp_sister_views_after_change();
     }
 
     /// Save the active document to its file in the background, so the UI thread
@@ -4204,7 +4375,7 @@ impl Editor {
         // Untitled tabs have nowhere to write yet: Ctrl+S opens Save As.
         if self
             .tab_document(tab_id)
-            .and_then(|d| d.path.clone())
+            .and_then(|d| d.path_clone())
             .is_none()
         {
             self.save_as_tab(tab_id, cx);
@@ -4219,24 +4390,30 @@ impl Editor {
         let Some(document) = self.tab_document(tab_id) else {
             return false;
         };
-        if document.save_in_flight {
+        let shared = std::rc::Rc::clone(&document.shared);
+        let (in_flight, path, text, has_bom) = {
+            let shared = document.shared();
+            (
+                shared.save_in_flight,
+                shared.path.clone(),
+                shared.buffer.to_string(),
+                shared.has_bom,
+            )
+        };
+        if in_flight {
             return false;
         }
-        let Some(path) = document.path.clone() else {
+        let Some(path) = path else {
             return false;
         };
-        let text = document.buffer.to_string();
-        let has_bom = document.has_bom;
-        if let Some(document) = self.tab_by_id_mut(tab_id) {
-            document.save_in_flight = true;
-        }
+        shared.borrow_mut().save_in_flight = true;
         cx.spawn(async move |this, cx| {
             let written = text.clone();
             let result = cx
                 .background_spawn(async move { save_text_file(&path, &written, has_bom) })
                 .await;
             this.update(cx, |view, cx| {
-                view.apply_save_result(tab_id, text, result, cx)
+                view.apply_save_result(tab_id, shared, text, result, cx)
             })
             .ok();
         })
@@ -4244,22 +4421,23 @@ impl Editor {
         true
     }
 
-    /// Fold a finished background save back into its tab. The saved marker
-    /// only advances when the buffer still holds exactly what was written, so
-    /// typing during the save keeps the document marked modified. A failed save
-    /// leaves the modified flag set, logs the technical detail, and shows a
-    /// short message in the modal or the status bar. When the save
+    /// Fold a finished background save back into the shared file. The saved
+    /// marker only advances when the buffer still holds exactly what was
+    /// written, so typing during the save keeps the file marked modified. A
+    /// failed save leaves the modified flag set, logs the technical detail,
+    /// and shows a short message in the modal or the status bar. When the save
     /// belonged to a pending close confirmation, success completes the close.
     fn apply_save_result(
         &mut self,
         tab_id: u64,
+        shared: std::rc::Rc<std::cell::RefCell<SharedFile>>,
         saved_text: String,
         result: Result<(), FileError>,
         cx: &mut Context<Self>,
     ) {
-        let saved_in_project = self
-            .tab_document(tab_id)
-            .and_then(|document| document.path.as_deref())
+        let path = shared.borrow().path.clone();
+        let saved_in_project = path
+            .as_deref()
             .zip(self.project_root.as_deref())
             .is_some_and(|(path, root)| path.starts_with(root));
         if result.is_ok() && saved_in_project {
@@ -4270,33 +4448,26 @@ impl Editor {
             ChangedDuringSave,
             Failed(FileError),
         }
-        let outcome = match self.tab_by_id_mut(tab_id) {
-            Some(document) => {
-                document.save_in_flight = false;
-                match result {
-                    Ok(()) if document.buffer.to_string() == saved_text => {
-                        document.history.mark_saved();
-                        Outcome::Saved
-                    }
-                    Ok(()) => Outcome::ChangedDuringSave,
-                    Err(error) => Outcome::Failed(error),
+        let outcome = {
+            let mut shared = shared.borrow_mut();
+            shared.save_in_flight = false;
+            match result {
+                Ok(()) if shared.buffer.to_string() == saved_text => {
+                    shared.history.mark_saved();
+                    Outcome::Saved
                 }
+                Ok(()) => Outcome::ChangedDuringSave,
+                Err(error) => Outcome::Failed(error),
             }
-            None => return, // Tab closed while saving; the write already landed.
         };
         match outcome {
             Outcome::Saved => {
-                // Split copies of the same file are independent buffers
-                // (DECISIONS 0018); bring clean ones up to date with
-                // what was just written so they cannot silently diverge
-                // or overwrite this save later.
-                let sister_skipped = self.sync_sister_tabs(tab_id, &saved_text);
                 if let Some(server) = &self.live_server {
                     server.bump();
                 }
                 // A Save As may have created this file inside the project:
                 // reload its folder level when the tree doesn't show it yet.
-                if let Some(path) = self.tab_document(tab_id).and_then(|d| d.path.clone())
+                if let Some(path) = path
                     && self
                         .project_root
                         .as_deref()
@@ -4321,15 +4492,8 @@ impl Editor {
                     if self.close_all_pending {
                         self.resume_close_all = true;
                     }
-                } else if let Some(title) = self.tab_document(tab_id).map(|d| d.title.clone()) {
-                    let message = if sister_skipped {
-                        format!(
-                            "Saved {title}; a sister copy has unsaved changes and was not updated"
-                        )
-                    } else {
-                        format!("Saved {title}")
-                    };
-                    self.set_status_message(message, false, cx);
+                } else if let Some(title) = self.tab_document(tab_id).map(|d| d.title_string()) {
+                    self.set_status_message(format!("Saved {title}"), false, cx);
                 }
             }
             Outcome::ChangedDuringSave => {}
@@ -4359,14 +4523,22 @@ impl Editor {
         let Some(document) = self.tab_document(tab_id) else {
             return;
         };
-        if document.path.is_none() {
+        let (has_path, save_in_flight, modified) = {
+            let shared = document.shared();
+            (
+                shared.path.is_some(),
+                shared.save_in_flight,
+                shared.history.is_modified(),
+            )
+        };
+        if !has_path {
             return;
         }
-        if document.save_in_flight {
+        if save_in_flight {
             self.set_status_message("Wait for the save to finish, then revert", false, cx);
             return;
         }
-        if document.history.is_modified() {
+        if modified {
             self.pending_revert = Some(PendingRevert {
                 tab_id,
                 error: None,
@@ -4400,10 +4572,10 @@ impl Editor {
         let Some(document) = self.tab_document(tab_id) else {
             return;
         };
-        let Some(path) = document.path.clone() else {
+        let Some(path) = document.path_clone() else {
             return;
         };
-        let before = document.buffer.to_string();
+        let before = document.buffer().to_string();
         cx.spawn(async move |this, cx| {
             let read_path = path.clone();
             let result = cx
@@ -4434,13 +4606,13 @@ impl Editor {
             .unwrap_or(false);
         match result {
             Ok(loaded) => {
-                let Some(document) = self.tab_by_id_mut(tab_id) else {
+                let Some(document) = self.tab_document(tab_id) else {
                     if modal_covers {
                         self.pending_revert = None;
                     }
                     return; // Tab closed while reading; drop the result.
                 };
-                if !modal_covers && document.buffer.to_string() != before {
+                if !modal_covers && document.buffer().to_string() != before {
                     self.set_status_message(
                         "Revert cancelled: the tab changed while reading the file",
                         true,
@@ -4449,9 +4621,10 @@ impl Editor {
                     cx.notify();
                     return;
                 }
-                document.reload_from_text(loaded.text, loaded.has_bom);
-                let title = document.title.clone();
-                self.clamp_tab_scroll(tab_id);
+                let shared = std::rc::Rc::clone(&document.shared);
+                let title = document.title_string();
+                self.reload_shared_from_text(&shared, loaded.text, loaded.has_bom);
+                self.clamp_tabs_sharing(&shared);
                 if modal_covers {
                     self.pending_revert = None;
                     self.refocus_editor = true;
@@ -4472,78 +4645,85 @@ impl Editor {
         cx.notify();
     }
 
-    /// After a successful save, reload every other clean copy of the
-    /// same file (split copies in other groups) from the text just
-    /// written. A copy with unsaved changes is never touched — it
-    /// would lose work — and is reported so the caller can say so.
-    /// Returns true when a modified sister was skipped.
-    fn sync_sister_tabs(&mut self, saved_tab_id: u64, saved_text: &str) -> bool {
-        let Some(path) = self.tab_document(saved_tab_id).and_then(|d| d.path.clone()) else {
-            return false;
-        };
-        let sister_ids: Vec<u64> = self
-            .groups
-            .iter()
-            .flat_map(|group| group.tabs.iter())
-            .filter_map(|tab| {
-                if tab.id != saved_tab_id
-                    && matches!(&tab.path, Some(p) if p == &path)
-                    && matches!(tab.state, TabState::Ready(_))
-                {
-                    Some(tab.id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut skipped_modified = false;
-        let mut synced_any = false;
-        for id in sister_ids {
-            {
-                let Some(document) = self.tab_by_id_mut(id) else {
-                    continue;
-                };
-                if document.history.is_modified() {
-                    skipped_modified = true;
-                    continue;
-                }
-                if document.save_in_flight {
-                    continue;
-                }
-                let has_bom = document.has_bom;
-                document.reload_from_text(saved_text.to_string(), has_bom);
-            }
-            self.clamp_tab_scroll(id);
-            synced_any = true;
-        }
-        if synced_any {
-            self.title_cache = None;
-        }
-        skipped_modified
-    }
-
-    /// Give a tab a path (Save As for untitled tabs) and fresh detection.
-    fn assign_path(&mut self, tab_id: u64, path: PathBuf) {
-        let tab_path = path.clone();
-        if let Some(document) = self.tab_by_id_mut(tab_id) {
-            document.title = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Untitled")
-                .to_string();
-            document.language = Language::from_extension(
-                path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
-            );
-            document.path = Some(path);
-            document.has_bom = false;
-        }
-        if let Some(tab) = self
+    /// Reload every view sharing a model from replacement text (Revert),
+    /// clamping each view's caret/scroll into the new buffer.
+    fn reload_shared_from_text(
+        &mut self,
+        shared: &std::rc::Rc<std::cell::RefCell<SharedFile>>,
+        text: String,
+        has_bom: bool,
+    ) {
+        shared.borrow_mut().reload_from_text(text, has_bom);
+        for tab in self
             .groups
             .iter_mut()
             .flat_map(|group| group.tabs.iter_mut())
-            .find(|tab| tab.id == tab_id)
         {
-            tab.path = Some(tab_path);
+            if let TabState::Ready(document) = &mut tab.state
+                && std::rc::Rc::ptr_eq(&document.shared, shared)
+            {
+                document.clamp_view();
+            }
+        }
+    }
+
+    /// Clamp scroll for every view sharing a model after its text changed.
+    fn clamp_tabs_sharing(&mut self, shared: &std::rc::Rc<std::cell::RefCell<SharedFile>>) {
+        let ids: Vec<u64> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.tabs.iter())
+            .filter_map(|tab| match &tab.state {
+                TabState::Ready(document) if std::rc::Rc::ptr_eq(&document.shared, shared) => {
+                    Some(tab.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in ids {
+            self.clamp_tab_scroll(id);
+        }
+    }
+
+    /// Give a tab a path (Save As for untitled tabs) and fresh detection.
+    /// Every split view sharing the file gets the same path/title/language.
+    fn assign_path(&mut self, tab_id: u64, path: PathBuf) {
+        let tab_path = path.clone();
+        let shared = match self.tab_by_id_mut(tab_id) {
+            Some(document) => {
+                let title = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let language = Language::from_extension(
+                    path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
+                );
+                let shared = std::rc::Rc::clone(&document.shared);
+                {
+                    let mut model = document.shared_mut();
+                    model.title = title;
+                    model.language = language;
+                    model.path = Some(path);
+                    model.has_bom = false;
+                }
+                document.invalidate_syntax();
+                shared
+            }
+            None => return,
+        };
+        for tab in self
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.tabs.iter_mut())
+        {
+            let same = match &tab.state {
+                TabState::Ready(document) => std::rc::Rc::ptr_eq(&document.shared, &shared),
+                _ => false,
+            };
+            if same {
+                tab.path = Some(tab_path.clone());
+            }
         }
         self.title_cache = None;
     }
@@ -4553,7 +4733,7 @@ impl Editor {
     fn save_as_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let suggested = self
             .tab_document(tab_id)
-            .map(|document| document.title.clone())
+            .map(|document| document.title_string())
             .unwrap_or_default();
         let dir = self
             .project_root
@@ -4582,7 +4762,7 @@ impl Editor {
         let tab_id = pending.tab_id;
         let has_path = self
             .tab_document(tab_id)
-            .map(|document| document.path.is_some())
+            .map(|document| document.path_clone().is_some())
             .unwrap_or(false);
         if has_path {
             self.start_save(tab_id, cx);
@@ -4802,10 +4982,10 @@ impl Editor {
         for id in ids {
             match self.tab_document(id) {
                 // Untitled tabs are asked for a path one by one below.
-                Some(document) if document.path.is_none() && document.history.is_modified() => {
+                Some(document) if document.path_clone().is_none() && document.is_modified() => {
                     untitled_modified.push(id);
                 }
-                Some(document) if document.path.is_none() => {}
+                Some(document) if document.path_clone().is_none() => {}
                 _ => {
                     if !self.start_save(id, cx) {
                         skipped += 1;
@@ -4835,7 +5015,7 @@ impl Editor {
         let Some(document) = self.document() else {
             return;
         };
-        let next = movement::select_all(&document.buffer, document.selection, false);
+        let next = movement::select_all(&document.buffer(), document.selection, false);
         self.move_selection(next, cx);
         self.scroll_caret_into_view();
     }
@@ -4920,11 +5100,12 @@ impl Editor {
             let TabState::Ready(document) = &mut tab.state else {
                 continue;
             };
-            let revision = document.history.revision();
+            let revision = document.history().revision();
             if document.folds_revision == Some(revision) {
                 continue;
             }
-            document.folds = fold_ranges(&document.buffer);
+            let ranges = fold_ranges(&document.buffer());
+            document.folds = ranges;
             document.folds_revision = Some(revision);
             let folds = &document.folds;
             document
@@ -4946,9 +5127,9 @@ impl Editor {
             } else {
                 document.folded.insert(line);
                 if let Some(head) = caret {
-                    let caret_line = document.buffer.line_of(head);
+                    let caret_line = document.buffer().line_of(head);
                     if caret_line > line && caret_line <= end {
-                        let target = document.buffer.line_content_bounds(line).end;
+                        let target = document.buffer().line_content_bounds(line).end;
                         document.selection = Selection::caret(target);
                     }
                 }
@@ -4962,7 +5143,7 @@ impl Editor {
     /// the caret can only sit in an unfolded block or on a fold's start.
     fn fold_at_caret(&mut self, cx: &mut Context<Self>) {
         let start = self.document().and_then(|document| {
-            let line = document.buffer.line_of(document.selection.head());
+            let line = document.buffer().line_of(document.selection.head());
             document
                 .folds
                 .iter()
@@ -4984,7 +5165,7 @@ impl Editor {
     /// folded blocks, the outermost one opens first.
     fn unfold_at_caret(&mut self, cx: &mut Context<Self>) {
         let start = self.document().and_then(|document| {
-            let line = document.buffer.line_of(document.selection.head());
+            let line = document.buffer().line_of(document.selection.head());
             document
                 .folds
                 .iter()
@@ -5014,7 +5195,7 @@ impl Editor {
             return next;
         }
         let head = next.head();
-        let line = document.buffer.line_of(head);
+        let line = document.buffer().line_of(head);
         if !document.is_hidden_line(line) {
             return next;
         }
@@ -5023,7 +5204,7 @@ impl Editor {
         } else {
             document.visible_line_forward(line)
         };
-        let bounds = document.buffer.line_content_bounds(target_line);
+        let bounds = document.buffer().line_content_bounds(target_line);
         let target = if direction < 0 {
             bounds.end
         } else {
@@ -5040,7 +5221,7 @@ impl Editor {
             .clone()
             .or_else(|| {
                 self.document()
-                    .and_then(|document| document.path.clone())
+                    .and_then(|document| document.path_clone())
                     .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
             })
             .unwrap_or_else(home_dir);
@@ -5100,7 +5281,7 @@ impl Editor {
                 .tabs
                 .iter()
                 .position(|tab| {
-                    matches!(&tab.state, TabState::Ready(document) if document.history.is_modified())
+                    matches!(&tab.state, TabState::Ready(document) if document.history().is_modified())
                 })
                 .map(|index| (group_index, index))
         })
@@ -5158,7 +5339,9 @@ impl Editor {
         let mut any_modified = false;
         for tab in self.groups.iter().flat_map(|group| group.tabs.iter()) {
             match &tab.state {
-                TabState::Ready(document) if document.history.is_modified() => any_modified = true,
+                TabState::Ready(document) if document.history().is_modified() => {
+                    any_modified = true
+                }
                 _ => clean_ids.push(tab.id),
             }
         }
@@ -5196,7 +5379,7 @@ impl Editor {
             .iter()
             .flat_map(|group| group.tabs.iter())
             .find_map(|tab| match &tab.state {
-                TabState::Ready(document) if document.history.is_modified() => Some(tab.id),
+                TabState::Ready(document) if document.history().is_modified() => Some(tab.id),
                 _ => None,
             });
         match next {
@@ -5230,47 +5413,49 @@ impl Editor {
         let Some(document) = group.document() else {
             return;
         };
-        if document.parse_in_flight || !crate::highlight::is_enabled(document.language) {
+        let shared = std::rc::Rc::clone(&document.shared);
+        let (parse_in_flight, language, revision, parsed, has_tree, sync_needed, byte_len) = {
+            let shared = shared.borrow();
+            (
+                shared.parse_in_flight,
+                shared.language,
+                shared.history.revision(),
+                shared.parsed_revision,
+                shared.syntax_tree.is_some(),
+                shared.sync_parse_needed,
+                shared.buffer.byte_len(),
+            )
+        };
+        if parse_in_flight || !crate::highlight::is_enabled(language) {
             return;
         }
-        let revision = document.history.revision();
-        if document.parsed_revision == Some(revision) {
+        if parsed == Some(revision) {
             return;
         }
-        let language = document.language;
-        let Some(tab_id) = group.active_tab().map(|tab| tab.id) else {
-            return;
-        };
-        let group = &mut self.groups[group_index];
-        let Some(tab) = group.tabs.get_mut(group.active) else {
-            return;
-        };
-        let TabState::Ready(document) = &mut tab.state else {
-            return;
-        };
-        if (document.syntax_tree.is_some() || document.sync_parse_needed)
-            && document.buffer.byte_len() <= SYNC_PARSE_LIMIT
-        {
-            let old_tree = document.syntax_tree.take();
-            document.syntax_tree =
-                crate::highlight::parse_tree(language, &document.buffer, old_tree);
-            document.pending_tree_edits.clear();
-            document.parsed_revision = Some(revision);
-            document.syntax_generation = document.syntax_generation.wrapping_add(1);
-            document.visible_highlights = None;
-            document.sync_parse_needed = false;
+        if (has_tree || sync_needed) && byte_len <= SYNC_PARSE_LIMIT {
+            let old_tree = shared.borrow_mut().syntax_tree.take();
+            let new_tree = {
+                let shared = shared.borrow();
+                crate::highlight::parse_tree(language, &shared.buffer, old_tree)
+            };
+            let mut shared = shared.borrow_mut();
+            shared.syntax_tree = new_tree;
+            shared.pending_tree_edits.clear();
+            shared.parsed_revision = Some(revision);
+            shared.syntax_generation = shared.syntax_generation.wrapping_add(1);
+            shared.sync_parse_needed = false;
             return;
         }
         // Clone the rope and tree (cheap, shared handles) and parse on the
         // background thread, so a large file is never copied or flattened on
         // the UI thread and the stored tree keeps painting while it runs.
-        let buffer = document.buffer.clone();
-        let tree = document.syntax_tree.clone();
-        // Pending edits describe changes already contained in this parse's
-        // text; nothing older may be applied when its result comes back.
-        document.pending_tree_edits.clear();
-        let epoch = document.parse_epoch;
-        document.parse_in_flight = true;
+        let (buffer, tree, epoch) = {
+            let mut shared = shared.borrow_mut();
+            shared.pending_tree_edits.clear();
+            let epoch = shared.parse_epoch;
+            shared.parse_in_flight = true;
+            (shared.buffer.clone(), shared.syntax_tree.clone(), epoch)
+        };
         cx.spawn(async move |this, cx| {
             let tree = cx
                 .background_spawn(
@@ -5278,29 +5463,30 @@ impl Editor {
                 )
                 .await;
             this.update(cx, |view, cx| {
-                view.apply_parse(tab_id, revision, epoch, tree, cx)
+                view.apply_parse(shared, revision, epoch, tree, cx)
             })
             .ok();
         })
         .detach();
     }
 
-    /// Fold a finished parse back into its tab. The tree is the incremental
-    /// base for the next parse; visible lines are re-queried from it when the
-    /// paint pass asks for spans.
+    /// Fold a finished parse back into the shared file. The tree is the
+    /// incremental base for the next parse; visible lines are re-queried from
+    /// it when the paint pass asks for spans.
     fn apply_parse(
         &mut self,
-        tab_id: u64,
+        shared: std::rc::Rc<std::cell::RefCell<SharedFile>>,
         revision: u64,
         epoch: u64,
         tree: Option<tree_sitter::Tree>,
         cx: &mut Context<Self>,
     ) {
-        let Some(document) = self.tab_by_id_mut(tab_id) else {
-            return; // Tab closed while parsing; drop the result.
-        };
-        document.apply_parse_result(revision, epoch, tree);
-        cx.notify();
+        let applied = shared
+            .borrow_mut()
+            .apply_parse_result(revision, epoch, tree);
+        if applied {
+            cx.notify();
+        }
     }
 
     /// Highlight spans for one group's visible lines, queried from the rope
@@ -5320,13 +5506,18 @@ impl Editor {
         let TabState::Ready(document) = &mut tab.state else {
             return Arc::new(Vec::new());
         };
-        let last_line = document.buffer.line_count().saturating_sub(1);
-        let first_line = document.scroll_line.min(last_line);
-        let last_visible = (first_line + rows_visible.max(1).saturating_sub(1)).min(last_line);
-        let start_char = document.buffer.line_content_bounds(first_line).start;
-        let end_char = document.buffer.line_content_bounds(last_visible).end;
-        let start_byte = document.buffer.byte_of_char(start_char);
-        let end_byte = document.buffer.byte_of_char(end_char);
+        let (start_byte, end_byte) = {
+            let buffer = document.buffer();
+            let last_line = buffer.line_count().saturating_sub(1);
+            let first_line = document.scroll_line.min(last_line);
+            let last_visible = (first_line + rows_visible.max(1).saturating_sub(1)).min(last_line);
+            let start_char = buffer.line_content_bounds(first_line).start;
+            let end_char = buffer.line_content_bounds(last_visible).end;
+            (
+                buffer.byte_of_char(start_char),
+                buffer.byte_of_char(end_char),
+            )
+        };
         document.highlight_spans_for_range(start_byte..end_byte)
     }
 
@@ -5345,16 +5536,65 @@ impl Editor {
         let Some(document) = self.document_mut() else {
             return;
         };
-        if let Some(tree) = &mut document.syntax_tree {
-            tree.edit(&edit);
-            document.syntax_generation = document.syntax_generation.wrapping_add(1);
-        }
-        if document.parse_in_flight {
-            document.pending_tree_edits.push(edit);
+        {
+            let mut shared = document.shared_mut();
+            if let Some(tree) = &mut shared.syntax_tree {
+                tree.edit(&edit);
+                shared.syntax_generation = shared.syntax_generation.wrapping_add(1);
+            }
+            if shared.parse_in_flight {
+                shared.pending_tree_edits.push(edit);
+            }
         }
         document.visible_highlights = None;
         document.note_edit_longest(info);
         document.note_edit_folds(info);
+        self.clamp_sister_views_after_change();
+    }
+
+    /// After an edit or undo/redo in one view, keep every other view of the
+    /// same file valid: clamp caret/scroll into the new buffer and drop view
+    /// highlight caches (their carets must never point past the text).
+    fn clamp_sister_views_after_change(&mut self) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        let Some(shared) = self
+            .tab_document(tab_id)
+            .map(|document| std::rc::Rc::clone(&document.shared))
+        else {
+            return;
+        };
+        let (len, last_line) = {
+            let shared = shared.borrow();
+            (
+                shared.buffer.len_chars(),
+                shared.buffer.line_count().saturating_sub(1),
+            )
+        };
+        for tab in self
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.tabs.iter_mut())
+        {
+            if tab.id == tab_id {
+                continue;
+            }
+            if let TabState::Ready(document) = &mut tab.state
+                && std::rc::Rc::ptr_eq(&document.shared, &shared)
+            {
+                document.selection = Selection::new(
+                    document.selection.anchor().min(len),
+                    document.selection.head().min(len),
+                );
+                if document.scroll_line > last_line {
+                    document.scroll_line = last_line;
+                    document.scroll_seg = 0;
+                }
+                document.marked_utf16 = None;
+                document.visible_highlights = None;
+            }
+        }
     }
 
     fn move_selection(&mut self, next: Selection, cx: &mut Context<Self>) {
@@ -5362,7 +5602,7 @@ impl Editor {
             return;
         };
         if document.selection != next {
-            document.history.break_coalescing();
+            document.history_mut().break_coalescing();
             document.selection = next;
             cx.notify();
         }
@@ -5403,7 +5643,7 @@ impl Editor {
             let Some(document) = group.document() else {
                 return;
             };
-            let line_count = document.buffer.line_count();
+            let line_count = document.buffer().line_count();
             let max_chars = if self.settings.word_wrap {
                 self.wrap_max_chars_at(group_index, line_count, group.viewport.0)
             } else {
@@ -5433,8 +5673,8 @@ impl Editor {
         // Vertical first: keep a few lines of margin around the caret.
         let longest_chars = self.active_longest_chars();
         let Some((caret_line, caret_col, max_line)) = self.document().map(|document| {
-            let caret_line = document.buffer.line_of(document.selection.head());
-            let content = document.buffer.line_content_bounds(caret_line);
+            let caret_line = document.buffer().line_of(document.selection.head());
+            let content = document.buffer().line_content_bounds(caret_line);
             let caret_col = document.selection.head().saturating_sub(content.start);
             let max_line = document
                 .max_scroll_start(false, 0, self.paint_rows(self.active_group))
@@ -5468,7 +5708,7 @@ impl Editor {
         let Some(document) = self.document() else {
             return;
         };
-        let line_count = document.buffer.line_count();
+        let line_count = document.buffer().line_count();
         let max_chars = self.wrap_max_chars(line_count);
         let from = self.clamped_scroll(document);
         let (caret_line, caret_seg, _range, _col) = self.caret_visual(document);
@@ -5503,7 +5743,7 @@ impl Editor {
         }
         let Some((gutter, current_x)) = self.document().map(|document| {
             (
-                self.gutter_width(document.buffer.line_count()),
+                self.gutter_width(document.buffer().line_count()),
                 document.scroll_x,
             )
         }) else {
@@ -5546,7 +5786,7 @@ impl Editor {
     fn active_longest_chars(&mut self) -> usize {
         self.refresh_scrollbar_longest(self.active_group);
         self.document()
-            .and_then(|document| document.longest_cache.map(|(_, longest)| longest))
+            .and_then(|document| document.shared().longest_cache.map(|(_, longest)| longest))
             .unwrap_or(0)
     }
 
@@ -5554,8 +5794,8 @@ impl Editor {
     fn caret_and_longest(&mut self) -> Option<(usize, usize, usize)> {
         let longest = self.active_longest_chars();
         let document = self.document()?;
-        let caret_line = document.buffer.line_of(document.selection.head());
-        let content = document.buffer.line_content_bounds(caret_line);
+        let caret_line = document.buffer().line_of(document.selection.head());
+        let content = document.buffer().line_content_bounds(caret_line);
         let caret_col = document.selection.head().saturating_sub(content.start);
         Some((caret_col, longest, caret_line))
     }
@@ -5586,12 +5826,12 @@ impl Editor {
         }
         if let Some(caret_line) = self
             .document()
-            .map(|document| document.buffer.line_of(document.selection.head()))
+            .map(|document| document.buffer().line_of(document.selection.head()))
         {
             let caret_col = self
                 .document()
                 .map(|document| {
-                    let content = document.buffer.line_content_bounds(caret_line);
+                    let content = document.buffer().line_content_bounds(caret_line);
                     document.selection.head().saturating_sub(content.start)
                 })
                 .unwrap_or(0);
@@ -5647,57 +5887,48 @@ impl Editor {
             self.dispatch_command(id, window, cx);
             return true;
         }
+        if self.handle_edit_key(key, control, extend, cx) {
+            self.scroll_caret_into_view();
+            return true;
+        }
         let Some(document) = self.document() else {
             return false;
         };
-        let buffer = &document.buffer;
         let selection = document.selection;
         let rows = self.viewport_rows();
-
         let next = if let Some(wrapped) = self.wrap_motion(document, key, control, extend, rows) {
-            wrapped
+            Some(wrapped)
         } else {
+            let buffer = document.buffer();
             match (key, control) {
-                ("left", false) => movement::left(buffer, selection, extend),
-                ("right", false) => movement::right(buffer, selection, extend),
-                ("left", true) => movement::word_left(buffer, selection, extend),
-                ("right", true) => movement::word_right(buffer, selection, extend),
-                ("up", _) => movement::up(buffer, selection, extend),
-                ("down", _) => movement::down(buffer, selection, extend),
-                ("pageup", _) => {
-                    movement::page_up(buffer, selection, extend, rows.saturating_sub(1))
-                }
-                ("pagedown", _) => {
-                    movement::page_down(buffer, selection, extend, rows.saturating_sub(1))
-                }
-                ("home", false) => movement::line_start(buffer, selection, extend),
-                ("end", false) => movement::line_end(buffer, selection, extend),
-                ("home", true) => movement::document_start(buffer, selection, extend),
-                ("end", true) => movement::document_end(buffer, selection, extend),
-                ("a", true) => movement::select_all(buffer, selection, extend),
-                _ => {
-                    let mut consumed = true;
-                    match (key, control) {
-                        ("backspace", false) => self.delete_unit(false, false, cx),
-                        ("backspace", true) => self.delete_unit(true, false, cx),
-                        ("delete", false) => self.delete_unit(false, true, cx),
-                        ("delete", true) => self.delete_unit(true, true, cx),
-                        ("enter", false) => self.newline(cx),
-                        ("z", true) => self.undo(cx),
-                        ("y", true) => self.redo(cx),
-                        ("s", true) => self.save_document(cx),
-                        ("c", true) => self.copy_selection(cx),
-                        ("x", true) => self.cut_selection(cx),
-                        ("v", true) => self.paste(cx),
-                        ("tab", false) => self.indent_selection(extend, cx),
-                        _ => consumed = false,
-                    }
-                    if consumed {
-                        self.scroll_caret_into_view();
-                    }
-                    return consumed;
-                }
+                ("left", false) => Some(movement::left(&buffer, selection, extend)),
+                ("right", false) => Some(movement::right(&buffer, selection, extend)),
+                ("left", true) => Some(movement::word_left(&buffer, selection, extend)),
+                ("right", true) => Some(movement::word_right(&buffer, selection, extend)),
+                ("up", _) => Some(movement::up(&buffer, selection, extend)),
+                ("down", _) => Some(movement::down(&buffer, selection, extend)),
+                ("pageup", _) => Some(movement::page_up(
+                    &buffer,
+                    selection,
+                    extend,
+                    rows.saturating_sub(1),
+                )),
+                ("pagedown", _) => Some(movement::page_down(
+                    &buffer,
+                    selection,
+                    extend,
+                    rows.saturating_sub(1),
+                )),
+                ("home", false) => Some(movement::line_start(&buffer, selection, extend)),
+                ("end", false) => Some(movement::line_end(&buffer, selection, extend)),
+                ("home", true) => Some(movement::document_start(&buffer, selection, extend)),
+                ("end", true) => Some(movement::document_end(&buffer, selection, extend)),
+                ("a", true) => Some(movement::select_all(&buffer, selection, extend)),
+                _ => None,
             }
+        };
+        let Some(next) = next else {
+            return false;
         };
         let direction = match key {
             "up" | "pageup" => -1,
@@ -5710,10 +5941,38 @@ impl Editor {
         true
     }
 
+    fn handle_edit_key(
+        &mut self,
+        key: &str,
+        control: bool,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.document().is_none() {
+            return false;
+        }
+        match (key, control) {
+            ("backspace", false) => self.delete_unit(false, false, cx),
+            ("backspace", true) => self.delete_unit(true, false, cx),
+            ("delete", false) => self.delete_unit(false, true, cx),
+            ("delete", true) => self.delete_unit(true, true, cx),
+            ("enter", false) => self.newline(cx),
+            ("z", true) => self.undo(cx),
+            ("y", true) => self.redo(cx),
+            ("s", true) => self.save_document(cx),
+            ("c", true) => self.copy_selection(cx),
+            ("x", true) => self.cut_selection(cx),
+            ("v", true) => self.paste(cx),
+            ("tab", false) => self.indent_selection(extend, cx),
+            _ => return false,
+        }
+        true
+    }
+
     /// Convert a char offset to a UTF-16 offset (O(log n) on the rope).
     fn char_to_utf16(&self, offset: usize) -> usize {
         match self.document() {
-            Some(document) => document.buffer.char_to_utf16(offset),
+            Some(document) => document.buffer().char_to_utf16(offset),
             None => offset,
         }
     }
@@ -5721,7 +5980,7 @@ impl Editor {
     /// Convert a UTF-16 offset back to a char offset, clamped to the buffer.
     fn utf16_to_char(&self, offset: usize) -> usize {
         match self.document() {
-            Some(document) => document.buffer.utf16_to_char(offset),
+            Some(document) => document.buffer().utf16_to_char(offset),
             None => offset,
         }
     }
@@ -5781,7 +6040,7 @@ impl Editor {
             let steps = (-dy) as isize;
             if steps != 0 {
                 let max_chars = self.document().map_or(1, |document| {
-                    self.wrap_max_chars(document.buffer.line_count())
+                    self.wrap_max_chars(document.buffer().line_count())
                 });
                 let visible_rows = self.paint_rows(self.active_group);
                 if let Some(document) = self.document_mut() {
@@ -5800,9 +6059,11 @@ impl Editor {
         // either convention scrolls sideways exactly once.
         let horizontal = dx + if shift { dy } else { 0.0 };
         if horizontal != 0.0 {
-            let text_x0 = self
-                .gutter_width(self.document().map(|d| d.buffer.line_count()).unwrap_or(1))
-                + TEXT_PADDING;
+            let text_x0 = self.gutter_width(
+                self.document()
+                    .map(|d| d.buffer().line_count())
+                    .unwrap_or(1),
+            ) + TEXT_PADDING;
             let longest_px = self
                 .caret_and_longest()
                 .map(|(_, longest, _)| text_x0 + longest as f32 * advance);
@@ -5913,15 +6174,16 @@ impl Editor {
         let Some(document) = self.group_document_mut(group_index) else {
             return;
         };
-        let revision = document.history.revision();
-        if document
-            .longest_cache
-            .is_some_and(|(cached, _)| cached == revision)
-        {
+        let shared = std::rc::Rc::clone(&document.shared);
+        let (revision, cached) = {
+            let shared = shared.borrow();
+            (shared.history.revision(), shared.longest_cache)
+        };
+        if cached.is_some_and(|(cached, _)| cached == revision) {
             return;
         }
-        let longest = document.buffer.longest_line_chars();
-        document.longest_cache = Some((revision, longest));
+        let longest = shared.borrow().buffer.longest_line_chars();
+        shared.borrow_mut().longest_cache = Some((revision, longest));
     }
 
     /// Thumb offset/length along each track for one editor column.
@@ -5942,7 +6204,7 @@ impl Editor {
         if vw <= 0.0 || vh <= 0.0 {
             return empty;
         }
-        let total = document.buffer.line_count();
+        let total = document.buffer().line_count();
         let visible_rows = self.paint_rows(group_index);
         let vertical = (total > visible_rows).then(|| {
             let thumb = (vh * visible_rows as f32 / total as f32).clamp(SCROLLBAR_MIN_THUMB, vh);
@@ -5955,7 +6217,7 @@ impl Editor {
         } else {
             let text_x0 = self.gutter_width_for(group_index, total) + TEXT_PADDING;
             let view_px = vw - text_x0;
-            match document.longest_cache {
+            match document.shared().longest_cache {
                 Some((_, longest)) if view_px > 0.0 => {
                     // Content measured from the text start, so
                     // content - view is exactly the clamp's maximum
@@ -6009,7 +6271,7 @@ impl Editor {
             let (vw, vh) = group.viewport;
             if vw > 0.0 && x >= col_x && x < col_x + vw && y >= origin_y && y < origin_y + vh {
                 let geometry = self.editor_scrollbar_geometry(index);
-                let line_count = group.document().map_or(1, |d| d.buffer.line_count());
+                let line_count = group.document().map_or(1, |d| d.buffer().line_count());
                 let gutter = self.gutter_width_for(index, line_count);
                 if y >= origin_y + vh - SCROLLBAR_HIT
                     && x >= col_x + gutter
@@ -6084,7 +6346,7 @@ impl Editor {
             ScrollbarKind::EditorV(group_index) => {
                 let info = self.groups.get(group_index).and_then(|group| {
                     group.document().map(|document| {
-                        let line_count = document.buffer.line_count();
+                        let line_count = document.buffer().line_count();
                         let max_chars = if self.settings.word_wrap {
                             self.wrap_max_chars_at(group_index, line_count, group.viewport.0)
                         } else {
@@ -6129,8 +6391,8 @@ impl Editor {
                     group.document().map(|document| {
                         (
                             group.viewport.0,
-                            self.gutter_width_for(group_index, document.buffer.line_count()),
-                            document.longest_cache.map(|(_, longest)| longest),
+                            self.gutter_width_for(group_index, document.buffer().line_count()),
+                            document.shared().longest_cache.map(|(_, longest)| longest),
                         )
                     })
                 });
@@ -6210,7 +6472,7 @@ impl Editor {
                 } else {
                     0.0
                 };
-            let line_count = group.document().map_or(1, |d| d.buffer.line_count());
+            let line_count = group.document().map_or(1, |d| d.buffer().line_count());
             if x >= col_x
                 && x < col_x + group.viewport.0
                 && y >= origin_y
@@ -6259,7 +6521,7 @@ impl Editor {
             let (line, seg) = self.step_visual(document, from.0, from.1, rel_row as isize);
             let segments = self.line_segments(document, line);
             let range = &segments[seg];
-            let text_x0 = self.gutter_width(document.buffer.line_count()) + TEXT_PADDING;
+            let text_x0 = self.gutter_width(document.buffer().line_count()) + TEXT_PADDING;
             let rel_x = f32::from(point.x) - origin_x - text_x0;
             let col = if rel_x <= 0.0 {
                 0
@@ -6271,9 +6533,9 @@ impl Editor {
         let (origin_x, origin_y) = self.editor_origin();
         let rel_y = (f32::from(point.y) - origin_y).max(0.0);
         let row = (document.scroll_line + (rel_y / self.line_height()) as usize)
-            .min(document.buffer.line_count().saturating_sub(1));
-        let bounds = document.buffer.line_content_bounds(row);
-        let text_x0 = self.gutter_width(document.buffer.line_count()) + TEXT_PADDING;
+            .min(document.buffer().line_count().saturating_sub(1));
+        let bounds = document.buffer().line_content_bounds(row);
+        let text_x0 = self.gutter_width(document.buffer().line_count()) + TEXT_PADDING;
         let rel_x = f32::from(point.x) - origin_x - text_x0 + document.scroll_x;
         let col = if rel_x <= 0.0 {
             0
@@ -6286,9 +6548,9 @@ impl Editor {
     /// Word range around `index` within its line (word chars are
     /// alphanumeric or '_'). Empty when the click lands on whitespace.
     fn word_range_at(document: &Document, index: usize) -> Range<usize> {
-        let line = document.buffer.line_of(index);
-        let bounds = document.buffer.line_content_bounds(line);
-        let chars: Vec<char> = document.buffer.slice(bounds.clone()).chars().collect();
+        let line = document.buffer().line_of(index);
+        let bounds = document.buffer().line_content_bounds(line);
+        let chars: Vec<char> = document.buffer().slice(bounds.clone()).chars().collect();
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
         let mut lo = (index - bounds.start).min(chars.len());
         let mut hi = lo;
@@ -6315,7 +6577,7 @@ impl Editor {
                     .0,
             )
         } else {
-            let last = document.buffer.line_count().saturating_sub(1);
+            let last = document.buffer().line_count().saturating_sub(1);
             let mut line = document.visible_line_forward(document.scroll_line);
             for _ in 0..rel_row {
                 if line >= last {
@@ -6373,7 +6635,7 @@ impl Editor {
         // A press on a fold chevron in the gutter toggles the fold instead
         // of placing the caret.
         let fold_line = self.document().and_then(|document| {
-            let gutter = self.gutter_width(document.buffer.line_count());
+            let gutter = self.gutter_width(document.buffer().line_count());
             (rel_x < gutter && (gutter - 20.0..gutter - 4.0).contains(&rel_x))
                 .then(|| self.visible_line_at(event.position))
                 .flatten()
@@ -6399,8 +6661,8 @@ impl Editor {
                 let range = self
                     .document()
                     .map(|document| {
-                        let line = document.buffer.line_of(index);
-                        document.buffer.line_content_bounds(line)
+                        let line = document.buffer().line_of(index);
+                        document.buffer().line_content_bounds(line)
                     })
                     .unwrap_or(index..index);
                 Selection::new(range.start, range.end)
@@ -6412,7 +6674,7 @@ impl Editor {
             None
         };
         if let Some(document) = self.document_mut() {
-            document.history.break_coalescing();
+            document.history_mut().break_coalescing();
             document.selection = selection;
         }
         self.scroll_caret_into_view();
@@ -6432,7 +6694,7 @@ impl Editor {
         let rel_y = f32::from(position.y) - origin_y;
         let Some(text_x0) = self
             .document()
-            .map(|d| self.gutter_width(d.buffer.line_count()) + TEXT_PADDING)
+            .map(|d| self.gutter_width(d.buffer().line_count()) + TEXT_PADDING)
         else {
             return;
         };
@@ -6460,7 +6722,7 @@ impl Editor {
         }
         let wrap = self.settings.word_wrap;
         let max_chars = self.document().map_or(1, |document| {
-            self.wrap_max_chars(document.buffer.line_count())
+            self.wrap_max_chars(document.buffer().line_count())
         });
         let visible_rows = self.paint_rows(self.active_group);
         let max_line = self.document().map_or(0, |document| {
@@ -6519,12 +6781,12 @@ impl Editor {
     fn window_title(&self) -> String {
         match self.document() {
             Some(document) => {
-                let marker = if document.history.is_modified() {
+                let marker = if document.history().is_modified() {
                     "• "
                 } else {
                     ""
                 };
-                format!("{marker}{} - Fasditor", document.title)
+                format!("{marker}{} - Fasditor", document.title_string())
             }
             None => "Fasditor".to_string(),
         }
@@ -6532,7 +6794,7 @@ impl Editor {
 
     fn tab_label(&self, tab: &Tab) -> (String, bool) {
         match &tab.state {
-            TabState::Ready(document) => (document.title.clone(), document.history.is_modified()),
+            TabState::Ready(document) => (document.title_string(), document.is_modified()),
             TabState::Loading => {
                 let name = tab
                     .path
@@ -8127,7 +8389,7 @@ impl Editor {
         match id {
             Some(CommandId::RevertFile) => self
                 .document()
-                .map(|document| document.path.is_some())
+                .map(|document| document.path_clone().is_some())
                 .unwrap_or(false),
             Some(CommandId::CloseFile) => !self.groups[self.active_group].tabs.is_empty(),
             _ => true,
@@ -8558,13 +8820,13 @@ impl Editor {
 
         let doc_segments = self.document().map(|document| {
             let head = document.selection.head();
-            let line = document.buffer.line_of(head);
-            let column = head - document.buffer.line_content_bounds(line).start + 1;
-            let indent = match &document.indent {
+            let line = document.buffer().line_of(head);
+            let column = head - document.buffer().line_content_bounds(line).start + 1;
+            let indent = match document.indent() {
                 fasditor_core::Indent::Spaces(n) => format!("Spaces: {n}"),
                 fasditor_core::Indent::Tabs => "Tabs".to_string(),
             };
-            let ending = match document.buffer.line_ending() {
+            let ending = match document.buffer().line_ending() {
                 fasditor_core::LineEnding::Lf => "LF",
                 fasditor_core::LineEnding::CrLf => "CRLF",
             };
@@ -8572,7 +8834,7 @@ impl Editor {
                 format!("Line {}, Column {}", line + 1, column),
                 ending,
                 indent,
-                document.language.display_name().to_string(),
+                document.language().display_name().to_string(),
             )
         });
         if let Some((line_col, ..)) = &doc_segments {
@@ -8892,7 +9154,7 @@ impl Editor {
             .flat_map(|group| group.tabs.iter())
             .any(|tab| match &tab.state {
                 TabState::Ready(document) => {
-                    document.history.is_modified()
+                    document.history().is_modified()
                         && tab
                             .path
                             .as_deref()
@@ -9020,7 +9282,7 @@ impl Editor {
 
         let name = self
             .tab_document(pending.tab_id)
-            .map(|document| document.title.clone())
+            .map(|document| document.title_string())
             .unwrap_or_else(|| "The file".to_string());
         let message =
             format!("\"{name}\" will be reloaded from disk. Unsaved changes will be lost.");
@@ -9143,10 +9405,10 @@ impl Editor {
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
         let error_color = crate::theme::to_rgba(self.theme.ui.error);
 
-        let message = if document.path.is_some() {
+        let message = if document.path_clone().is_some() {
             format!(
                 "\"{}\" has unsaved changes. Do you want to save before closing?",
-                document.title
+                document.title_string()
             )
         } else {
             "Your untitled document has unsaved changes. Do you want to save it before closing?"
@@ -9598,7 +9860,7 @@ impl EntityInputHandler for Editor {
         let end = self.utf16_to_char(range_utf16.end).max(start);
         adjusted_range.replace(range_utf16);
         self.document()
-            .map(|document| document.buffer.slice(start..end))
+            .map(|document| document.buffer().slice(start..end))
     }
 
     fn selected_text_range(
@@ -9715,19 +9977,19 @@ impl EntityInputHandler for Editor {
             return;
         };
         let before = document.selection;
-        let change = edit::replace(&mut document.buffer, start..end, new_text);
+        let change = edit::replace(&mut document.buffer_mut(), start..end, new_text);
         let head = start + new_text.chars().count();
         let after = Selection::caret(head);
-        let edit_info = edit_info(&document.buffer, &change);
+        let edit_info = edit_info(&document.buffer(), &change);
         document.selection = after;
         // Each composition update is its own step, so undo never leaves a gap.
         document
-            .history
+            .history_mut()
             .record(change, EditKind::Other, before, after);
         document.marked_utf16 = if new_text.is_empty() {
             None
         } else {
-            let start16 = document.buffer.char_to_utf16(start);
+            let start16 = document.buffer().char_to_utf16(start);
             Some(start16..start16 + new_text.encode_utf16().count())
         };
         self.note_edit(&edit_info);
@@ -9843,19 +10105,28 @@ mod edit_cache_tests {
 
     fn document(text: &str) -> Document {
         let mut doc = Document::blank("t".to_string());
-        doc.buffer = TextBuffer::from_string(text.to_string());
-        doc.longest_cache = Some((doc.history.revision(), doc.buffer.longest_line_chars()));
-        doc.folds = fold_ranges(&doc.buffer);
-        doc.folds_revision = Some(doc.history.revision());
+        {
+            let mut shared = doc.shared_mut();
+            shared.buffer = TextBuffer::from_string(text.to_string());
+            shared.longest_cache = Some((
+                shared.history.revision(),
+                shared.buffer.longest_line_chars(),
+            ));
+        }
+        let revision = doc.history().revision();
+        let ranges = fold_ranges(&doc.buffer());
+        doc.folds = ranges;
+        doc.folds_revision = Some(revision);
         doc
     }
 
     fn apply(doc: &mut Document, range: Range<usize>, text: &str) {
         let before = doc.selection;
-        let change = edit::replace(&mut doc.buffer, range, text);
+        let change = edit::replace(&mut doc.buffer_mut(), range, text);
         let after = Selection::caret(change.end());
-        let info = edit_info(&doc.buffer, &change);
-        doc.history.record(change, EditKind::Other, before, after);
+        let info = edit_info(&doc.buffer(), &change);
+        doc.history_mut()
+            .record(change, EditKind::Other, before, after);
         doc.note_edit_longest(&info);
         doc.note_edit_folds(&info);
     }
@@ -9875,16 +10146,22 @@ mod edit_cache_tests {
         let mut doc = document("short\nlongest line\nx");
         // Typing on a line that is not the longest keeps the cache valid.
         apply(&mut doc, 5..5, "x");
-        assert_eq!(doc.longest_cache, Some((doc.history.revision(), 12)));
+        assert_eq!(
+            doc.shared().longest_cache,
+            Some((doc.history().revision(), 12))
+        );
         // Growing line 0 past the old maximum updates it in place.
         apply(&mut doc, 6..6, "1234567");
-        assert_eq!(doc.buffer.line(0), "shortx1234567");
-        assert_eq!(doc.longest_cache, Some((doc.history.revision(), 13)));
+        assert_eq!(doc.buffer().line(0), "shortx1234567");
+        assert_eq!(
+            doc.shared().longest_cache,
+            Some((doc.history().revision(), 13))
+        );
         // Shrinking the longest line drops the cache so the next scan
         // re-derives the true maximum.
         apply(&mut doc, 12..13, "");
-        assert_eq!(doc.buffer.line(0), "shortx123456");
-        assert_eq!(doc.longest_cache, None);
+        assert_eq!(doc.buffer().line(0), "shortx123456");
+        assert_eq!(doc.shared().longest_cache, None);
     }
 
     #[test]
@@ -9892,14 +10169,42 @@ mod edit_cache_tests {
         let mut doc = document("fn a() {\n  x\n}");
         // Typing inside a line cannot change any indent or blankness.
         apply(&mut doc, 12..12, "y");
-        assert_eq!(doc.folds_revision, Some(doc.history.revision()));
+        assert_eq!(doc.folds_revision, Some(doc.history().revision()));
         // Changing a line's leading whitespace changes the fold shape.
         apply(&mut doc, 9..9, "  ");
-        assert_ne!(doc.folds_revision, Some(doc.history.revision()));
+        assert_ne!(doc.folds_revision, Some(doc.history().revision()));
         // A newline can split or join blocks, so folds are recomputed too.
         let mut doc = document("fn a() {\n  x\n}");
         apply(&mut doc, 12..12, "\n");
-        assert_ne!(doc.folds_revision, Some(doc.history.revision()));
+        assert_ne!(doc.folds_revision, Some(doc.history().revision()));
+    }
+
+    #[test]
+    fn duplicate_view_shares_text_and_history_but_not_view_state() {
+        let mut source = Document::blank("t".to_string());
+        let view = source.duplicate_view();
+        let before = source.selection;
+        let change = edit::replace(&mut source.buffer_mut(), 0..0, "shared");
+        let after = Selection::caret(change.end());
+        source
+            .history_mut()
+            .record(change, EditKind::Other, before, after);
+        source.selection = after;
+        source.scroll_line = 7;
+        assert_eq!(view.buffer().to_string(), "shared");
+        assert_eq!(view.history().revision(), source.history().revision());
+        assert_ne!(view.selection, source.selection);
+        assert_ne!(view.scroll_line, source.scroll_line);
+        // Undo through the shared history reaches both views.
+        let selection = {
+            let mut shared = view.shared_mut();
+            let SharedFile {
+                history, buffer, ..
+            } = &mut *shared;
+            history.undo(buffer)
+        };
+        assert!(selection.is_some());
+        assert_eq!(source.buffer().to_string(), "");
     }
 }
 
@@ -9908,21 +10213,24 @@ mod parse_pipeline_tests {
     use super::*;
 
     fn push_edit(doc: &mut Document, range: Range<usize>, text: &str) {
-        let change = edit::replace(&mut doc.buffer, range, text);
-        let info = edit_info(&doc.buffer, &change);
+        let change = edit::replace(&mut doc.buffer_mut(), range, text);
+        let info = edit_info(&doc.buffer(), &change);
         let edit = crate::highlight::input_edit(
             info.start_byte,
             info.start_point,
             &info.removed,
             &info.inserted,
         );
-        doc.history
+        doc.history_mut()
             .record(change, EditKind::Other, doc.selection, doc.selection);
-        if let Some(tree) = &mut doc.syntax_tree {
-            tree.edit(&edit);
-            doc.syntax_generation = doc.syntax_generation.wrapping_add(1);
-        } else if doc.parse_in_flight {
-            doc.pending_tree_edits.push(edit);
+        {
+            let mut shared = doc.shared_mut();
+            if let Some(tree) = &mut shared.syntax_tree {
+                tree.edit(&edit);
+                shared.syntax_generation = shared.syntax_generation.wrapping_add(1);
+            } else if shared.parse_in_flight {
+                shared.pending_tree_edits.push(edit);
+            }
         }
         doc.visible_highlights = None;
     }
@@ -9931,44 +10239,50 @@ mod parse_pipeline_tests {
     fn stale_parse_results_cannot_leak_pending_edits() {
         let text0 = "const a = 1;\nconst b = 2;\n";
         let mut doc = Document::blank("t".to_string());
-        doc.buffer = TextBuffer::from_string(text0.to_string());
-        let (tree, _) = crate::highlight::parse(Language::JavaScript, text0, None);
-        doc.syntax_tree = tree;
-        doc.parsed_revision = Some(0);
+        {
+            let mut shared = doc.shared_mut();
+            shared.buffer = TextBuffer::from_string(text0.to_string());
+            let (tree, _) = crate::highlight::parse(Language::JavaScript, text0, None);
+            shared.syntax_tree = tree;
+            shared.parsed_revision = Some(0);
+        }
 
         // A parse of revision 0 is in flight (tree checked out).
-        let tree_in_flight = doc.syntax_tree.take();
-        let epoch0 = doc.parse_epoch;
-        doc.parse_in_flight = true;
+        let tree_in_flight = doc.shared_mut().syntax_tree.take();
+        let epoch0 = doc.shared().parse_epoch;
+        doc.shared_mut().parse_in_flight = true;
 
         // Undo/reload-like invalidation, then typing while the parse runs.
         doc.invalidate_syntax();
         push_edit(&mut doc, 10..10, "x");
-        assert_eq!(doc.pending_tree_edits.len(), 1);
+        assert_eq!(doc.shared().pending_tree_edits.len(), 1);
 
         // The stale result lands: discarded and its pending edits cleared.
         assert!(!doc.apply_parse_result(0, epoch0, tree_in_flight));
-        assert!(doc.pending_tree_edits.is_empty());
-        assert!(!doc.parse_in_flight);
+        assert!(doc.shared().pending_tree_edits.is_empty());
+        assert!(!doc.shared().parse_in_flight);
 
         // Fresh parse starts at the current revision (no old tree); another
         // edit lands while it runs.
-        let text1 = doc.buffer.to_string();
-        let epoch1 = doc.parse_epoch;
-        let rev1 = doc.history.revision();
-        doc.parse_in_flight = true;
+        let text1 = doc.buffer().to_string();
+        let epoch1 = doc.shared().parse_epoch;
+        let rev1 = doc.history().revision();
+        doc.shared_mut().parse_in_flight = true;
         push_edit(&mut doc, 12..12, "y");
-        assert_eq!(doc.pending_tree_edits.len(), 1);
+        assert_eq!(doc.shared().pending_tree_edits.len(), 1);
 
         let (tree1, _) = crate::highlight::parse(Language::JavaScript, &text1, None);
         assert!(doc.apply_parse_result(rev1, epoch1, tree1));
-        assert!(doc.pending_tree_edits.is_empty());
+        assert!(doc.shared().pending_tree_edits.is_empty());
 
         // The stored tree had only the later edit applied; reusing it must
         // give the same result as a fresh parse (a leaked old edit would not).
-        let text2 = doc.buffer.to_string();
-        let (_, reused) =
-            crate::highlight::parse(Language::JavaScript, &text2, doc.syntax_tree.take());
+        let text2 = doc.buffer().to_string();
+        let (_, reused) = crate::highlight::parse(
+            Language::JavaScript,
+            &text2,
+            doc.shared_mut().syntax_tree.take(),
+        );
         let (_, fresh) = crate::highlight::parse(Language::JavaScript, &text2, None);
         assert_eq!(reused, fresh);
     }
@@ -9977,13 +10291,17 @@ mod parse_pipeline_tests {
     fn exact_parse_result_replaces_spans() {
         let text = "const a = 1;\n";
         let mut doc = Document::blank("t".to_string());
-        doc.buffer = TextBuffer::from_string(text.to_string());
-        doc.language = Language::JavaScript;
-        doc.parse_in_flight = true;
+        {
+            let mut shared = doc.shared_mut();
+            shared.buffer = TextBuffer::from_string(text.to_string());
+            shared.language = Language::JavaScript;
+            shared.parse_in_flight = true;
+        }
         let (tree, _) = crate::highlight::parse(Language::JavaScript, text, None);
-        assert!(doc.apply_parse_result(0, doc.parse_epoch, tree));
-        assert_eq!(doc.parsed_revision, Some(0));
-        let range = 0..doc.buffer.byte_len();
+        let epoch = doc.shared().parse_epoch;
+        assert!(doc.apply_parse_result(0, epoch, tree));
+        assert_eq!(doc.shared().parsed_revision, Some(0));
+        let range = 0..doc.buffer().byte_len();
         let spans = doc.highlight_spans_for_range(range);
         let (_, expected) = crate::highlight::parse(Language::JavaScript, text, None);
         assert_eq!(*spans, expected);
@@ -9993,12 +10311,16 @@ mod parse_pipeline_tests {
     fn visible_highlight_cache_keeps_only_the_requested_range() {
         let text = "const a = 1;\nconst b = 2;\n";
         let mut doc = Document::blank("t".to_string());
-        doc.buffer = TextBuffer::from_string(text.to_string());
-        doc.language = Language::JavaScript;
-        doc.parse_in_flight = true;
+        {
+            let mut shared = doc.shared_mut();
+            shared.buffer = TextBuffer::from_string(text.to_string());
+            shared.language = Language::JavaScript;
+            shared.parse_in_flight = true;
+        }
         let (tree, _) = crate::highlight::parse(Language::JavaScript, text, None);
-        assert!(doc.apply_parse_result(0, doc.parse_epoch, tree));
-        let whole = 0..doc.buffer.byte_len();
+        let epoch = doc.shared().parse_epoch;
+        assert!(doc.apply_parse_result(0, epoch, tree));
+        let whole = 0..doc.buffer().byte_len();
         let first = doc.highlight_spans_for_range(whole.clone());
         let second = doc.highlight_spans_for_range(whole.clone());
         assert!(
@@ -10028,16 +10350,21 @@ mod parse_pipeline_tests {
     #[test]
     fn reload_requests_sync_parse_and_parse_result_clears_it() {
         let mut doc = Document::blank("t".to_string());
-        doc.language = Language::JavaScript;
-        let (tree, _) = crate::highlight::parse(Language::JavaScript, "const a = 1;\n", None);
-        doc.syntax_tree = tree;
-        doc.parsed_revision = Some(0);
+        {
+            let mut shared = doc.shared_mut();
+            shared.language = Language::JavaScript;
+            let (tree, _) = crate::highlight::parse(Language::JavaScript, "const a = 1;\n", None);
+            shared.syntax_tree = tree;
+            shared.parsed_revision = Some(0);
+        }
         doc.reload_from_text("const b = 2;\n".to_string(), false);
-        assert!(doc.sync_parse_needed);
-        assert!(doc.syntax_tree.is_none());
-        doc.parse_in_flight = true;
+        assert!(doc.shared().sync_parse_needed);
+        assert!(doc.shared().syntax_tree.is_none());
+        doc.shared_mut().parse_in_flight = true;
         let (tree, _) = crate::highlight::parse(Language::JavaScript, "const b = 2;\n", None);
-        assert!(doc.apply_parse_result(doc.history.revision(), doc.parse_epoch, tree));
-        assert!(!doc.sync_parse_needed);
+        let revision = doc.history().revision();
+        let epoch = doc.shared().parse_epoch;
+        assert!(doc.apply_parse_result(revision, epoch, tree));
+        assert!(!doc.shared().sync_parse_needed);
     }
 }

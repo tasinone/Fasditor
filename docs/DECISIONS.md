@@ -535,7 +535,7 @@ belong on the tab bar, not the title bar)
 
 **Date:** 2026-12-14
 **Status:** Accepted (owner ruling; supersedes the move/fresh-untitled
-split rules in 0017)
+split rules in 0017). Buffer sharing superseded by 0033.
 
 Split Right now opens a **copy of the active tab** in the new group —
 file or untitled — and the source tab stays put (VS Code behaviour
@@ -1086,7 +1086,29 @@ Consequences, accepted knowingly:
   parse on the background thread.
 - Help > View License now opens
   `https://github.com/tasinone/Fasditor/blob/main/LICENSE`.
-- Split copies remain independent buffers per DECISIONS 0018: saving one with
-  a dirty sister leaves the sister untouched (data safety), and a later save
-  of that sister overwrites the file; true live sharing needs a shared-buffer
-  refactor and was not implemented here.
+- Split copies were independent buffers at this point (DECISIONS 0018); this
+  was superseded by DECISIONS 0033 (shared live file model).
+
+## 0033 — Split views share one live file model
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request; supersedes the independent-buffer
+ruling in DECISIONS 0018)
+
+- Every tab (`Document`) is now a per-view wrapper around
+  `Rc<RefCell<SharedFile>>`. `SharedFile` holds the text buffer, undo/redo
+  history, path/title/language/indent/BOM, save-in-progress flag, syntax
+  tree/parse state and longest-line cache. `Document` keeps per-view
+  selection, IME marked range, scroll position, folds and visible-highlight
+  cache.
+- Split Right duplicates the shared handle + view state instead of cloning
+  the buffer/history. Session restore shares a ready model when the same
+  path appears in several groups. Save As and rename update the shared
+  identity and every matching tab path.
+- Editing in one view updates all views live; undo/redo is shared; saving
+  from any view saves the one buffer. `sync_sister_tabs` and the
+  dirty-sister status warning are removed. Sister views clamp caret/scroll
+  into the new text after edits/undo/revert and keep their own folds/scroll.
+- Background parse/save callbacks address the shared model directly (via
+  its `Rc`), so closing one view never strands the other view's parse or
+  save state.

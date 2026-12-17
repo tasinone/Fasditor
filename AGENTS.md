@@ -136,7 +136,7 @@ Colors are validated hex values (`#rgb`, `#rrggbb`, `#rrggbbaa`). Missing keys f
 
 - One tab per file, with an unsaved dot and drag-to-reorder inside its group.
 - Opening a file that is already open activates its first tab, in whichever group it is. (Split copies, below, are the one way a file gets a second tab.)
-- Split view has **at most 3 columns**. Split Right creates a group to the right of the active group, opening a **copy of the active tab** there (file or untitled; the source tab stays put). With no active tab the new group starts empty. Copies are independent buffers with their own undo history: editing or saving one does not change the other (DECISIONS 0018). Closing the last tab of a group removes that group.
+- Split view has **at most 3 columns**. Split Right creates a group to the right of the active group, opening a **copy of the active tab** there (file or untitled; the source tab stays put). With no active tab the new group starts empty. Views of the same file share one live file model (text, undo history, save state) and keep independent caret/selection, scroll and folds: edits, undo and saves in one view update every view immediately (DECISIONS 0033). Closing the last tab of a group removes that group.
 - `Ctrl+1`, `Ctrl+2`, `Ctrl+3` focus a group. `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs.
 - Every command (save, close, search, status bar, zoom) acts on the active group's active tab.
 

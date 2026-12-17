@@ -176,7 +176,7 @@ impl Element for EditorElement {
             let EditorStateView::Ready(state, document) = editor.state_for(self.group) else {
                 return;
             };
-            let line_count = document.buffer.line_count();
+            let line_count = document.buffer().line_count();
             // Per-group gutter width and hover: chevrons paint only while
             // THIS column's gutter is hovered.
             let gutter_w = editor.gutter_width_for(self.group, line_count);
@@ -195,7 +195,7 @@ impl Element for EditorElement {
             // RIGHT of the numbers; numbers must end before that slot.
             let has_folds = !document.folds.is_empty();
             let last_line = line_count.saturating_sub(1);
-            let caret_line = document.buffer.line_of(document.selection.head());
+            let caret_line = document.buffer().line_of(document.selection.head());
             let caret_empty = document.selection.is_empty();
             let selection = document.selection.range();
             // Matches overlapping the visible window, picked once so each row
@@ -203,8 +203,8 @@ impl Element for EditorElement {
             let search_window: Vec<(usize, std::ops::Range<usize>)> = {
                 let lo_line = state.scroll_line.min(last_line);
                 let hi_line = (state.scroll_line + rows_visible - 1).min(last_line);
-                let lo = document.buffer.line_content_bounds(lo_line).start;
-                let hi = document.buffer.line_content_bounds(hi_line).end;
+                let lo = document.buffer().line_content_bounds(lo_line).start;
+                let hi = document.buffer().line_content_bounds(hi_line).end;
                 search_matches
                     .iter()
                     .enumerate()
@@ -232,15 +232,15 @@ impl Element for EditorElement {
                     seg = 0;
                     continue;
                 }
-                let content = document.buffer.line_content_bounds(line);
-                let text = document.buffer.slice(content.clone());
+                let content = document.buffer().line_content_bounds(line);
+                let text = document.buffer().slice(content.clone());
                 // Highlight runs for the whole logical line (byte lengths,
                 // clamped to char boundaries of the actual line text);
                 // each segment slices its share below.
                 let runs = crate::highlight::line_runs(
                     &spans,
                     &text,
-                    document.buffer.byte_of_char(content.start),
+                    document.buffer().byte_of_char(content.start),
                 );
                 let segments: Vec<std::ops::Range<usize>> = if wrap {
                     fasditor_core::wrap_line_ranges(&text, max_chars)
@@ -248,7 +248,7 @@ impl Element for EditorElement {
                     std::iter::once(0..text.len()).collect()
                 };
                 let continuation_columns = if wrap {
-                    indentation(&text, document.indent).columns
+                    indentation(&text, document.indent()).columns
                 } else {
                     0
                 };
@@ -321,7 +321,7 @@ impl Element for EditorElement {
                         None
                     };
                     indents.push(if seg_idx == 0 {
-                        indentation(&seg_text, document.indent)
+                        indentation(&seg_text, document.indent())
                     } else {
                         IndentState {
                             columns: continuation_columns,
@@ -351,7 +351,7 @@ impl Element for EditorElement {
                 line += 1;
                 seg = 0;
             }
-            fill_blank_guides(&mut indents, document.indent);
+            fill_blank_guides(&mut indents, document.indent());
             for (row, indent) in rows.iter_mut().zip(indents) {
                 row.indent_guides = indent.guides;
             }

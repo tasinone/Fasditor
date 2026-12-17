@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- WiX 3 script for Fasditor (per-user MSI). Built by scripts\build-installers.ps1. -->
+<!-- WiX 3 script for Fasditor (per-machine MSI). Built by scripts\build-installers.ps1. -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
            Name="Fasditor"
@@ -9,7 +9,7 @@
            UpgradeCode="B7E4B2F1-3C1D-4C6E-9A5B-2F8E6C1D4A78">
     <Package InstallerVersion="500"
              Compressed="yes"
-             InstallScope="perUser"
+             InstallScope="perMachine"
              Platform="x64"
              Description="Fasditor - a small, fast code editor"
              Comments="https://github.com/tasinone/Fasditor" />
@@ -21,117 +21,142 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/tasinone/Fasditor" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/tasinone/Fasditor" />
 
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Fasditor" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="LaunchApplication" Impersonate="yes" FileKey="FasditorExe" ExeCommand="" Return="asyncNoWait" />
+
+    <UI>
+      <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">1</Publish>
+    </UI>
+    <UIRef Id="WixUI_InstallDir" />
+
     <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="DesktopFolder" Name="Desktop" />
       <Directory Id="ProgramMenuFolder" />
-      <Directory Id="LocalAppDataFolder">
-        <Directory Id="ProgramsDir" Name="Programs">
-          <Directory Id="INSTALLDIR" Name="Fasditor">
-
-            <Component Id="MainExe" Guid="7FED8CFB-054C-43D2-95F2-2B31B559C592">
-              <File Id="FasditorExe" Source="..\..\target\release\fasditor.exe" />
-              <RegistryValue Root="HKCU" Key="Software\Fasditor" Name="InstallDir"
-                             Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
-              <Shortcut Id="StartMenuShortcut"
-                        Directory="ProgramMenuFolder"
-                        Name="Fasditor"
-                        WorkingDirectory="INSTALLDIR"
-                        Icon="AppIcon.ico" />
-              <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall" />
-              <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
-            </Component>
-
-            <Component Id="Docs" Guid="FD6975EF-FF00-4935-B0BF-8E478D4B7950">
-              <File Id="LicenseTxt" Source="..\..\LICENSE" />
-              <RegistryValue Root="HKCU" Key="Software\Fasditor" Name="License"
-                             Type="string" Value="[INSTALLDIR]LICENSE" KeyPath="yes" />
-            </Component>
-            <Component Id="Readme" Guid="D94CB343-5B18-42DD-A005-A62358313A13">
-              <File Id="ReadmeMd" Source="..\..\README.md" />
-              <RegistryValue Root="HKCU" Key="Software\Fasditor" Name="Readme"
-                             Type="string" Value="[INSTALLDIR]README.md" KeyPath="yes" />
-            </Component>
-
-            <Component Id="ContextMenu" Guid="*">
-              <RegistryKey Root="HKCU" Key="Software\Classes\*\shell\Fasditor">
-                <RegistryValue Type="string" Value="Open with Fasditor" KeyPath="yes" />
-                <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]fasditor.exe" />
-                <RegistryKey Key="command">
-                  <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
-                </RegistryKey>
-              </RegistryKey>
-              <RegistryKey Root="HKCU" Key="Software\Classes\Directory\shell\Fasditor">
-                <RegistryValue Type="string" Value="Open with Fasditor" />
-                <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]fasditor.exe" />
-                <RegistryKey Key="command">
-                  <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
-                </RegistryKey>
-              </RegistryKey>
-              <RegistryKey Root="HKCU" Key="Software\Classes\Directory\Background\shell\Fasditor">
-                <RegistryValue Type="string" Value="Open with Fasditor" />
-                <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]fasditor.exe" />
-                <RegistryKey Key="command">
-                  <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%V&quot;" />
-                </RegistryKey>
-              </RegistryKey>
-            </Component>
-
-            <Component Id="Associations" Guid="*">
-              <RegistryKey Root="HKCU" Key="Software\Classes\Applications\fasditor.exe">
-                <RegistryValue Name="FriendlyAppName" Type="string" Value="Fasditor" KeyPath="yes" />
-                <RegistryKey Key="DefaultIcon">
-                  <RegistryValue Type="string" Value="[INSTALLDIR]fasditor.exe,0" />
-                </RegistryKey>
-                <RegistryKey Key="shell\open\command">
-                  <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
-                </RegistryKey>
-              </RegistryKey>
-              <RegistryKey Root="HKCU" Key="Software\Classes\Fasditor.Text">
-                <RegistryValue Type="string" Value="Text file" />
-                <RegistryKey Key="DefaultIcon">
-                  <RegistryValue Type="string" Value="[INSTALLDIR]fasditor.exe,0" />
-                </RegistryKey>
-                <RegistryKey Key="shell\open\command">
-                  <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
-                </RegistryKey>
-              </RegistryKey>
-              <RegistryKey Root="HKCU" Key="Software\Fasditor\Capabilities">
-                <RegistryValue Name="ApplicationName" Type="string" Value="Fasditor" />
-                <RegistryValue Name="ApplicationDescription" Type="string" Value="A small, fast code editor." />
-                <RegistryValue Name="ApplicationIcon" Type="string" Value="[INSTALLDIR]fasditor.exe,0" />
-                <RegistryKey Key="FileAssociations">
-                  <RegistryValue Name=".txt" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".md" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".json" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".js" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".ts" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".html" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".css" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".py" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".rs" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".toml" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".xml" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".php" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".yml" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".yaml" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".ini" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".log" Type="string" Value="Fasditor.Text" />
-                  <RegistryValue Name=".csv" Type="string" Value="Fasditor.Text" />
-                </RegistryKey>
-              </RegistryKey>
-              <RegistryKey Root="HKCU" Key="Software\RegisteredApplications">
-                <RegistryValue Name="Fasditor" Type="string" Value="Software\Fasditor\Capabilities" />
-              </RegistryKey>
-            </Component>
-
-          </Directory>
-        </Directory>
+      <Directory Id="PerMachineDesktopFolder" Name="Desktop">
+        <Component Id="DesktopShortcutComponent" Guid="*">
+          <Shortcut Id="DesktopShortcut"
+                    Name="Fasditor"
+                    Target="[INSTALLDIR]fasditor.exe"
+                    WorkingDirectory="INSTALLDIR"
+                    Icon="AppIcon.ico"
+                    Advertise="no" />
+          <RegistryValue Root="HKMU" Key="Software\Fasditor" Name="DesktopShortcut"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Fasditor" />
+      </Directory>
+      <Directory Id="PerMachineProgramMenuFolder" Name="Programs">
+        <Directory Id="ApplicationProgramsFolder" Name="Fasditor" />
       </Directory>
     </Directory>
+    <SetDirectory Id="PerMachineDesktopFolder" Value="[DesktopFolder]" Sequence="both" />
+    <SetDirectory Id="PerMachineProgramMenuFolder" Value="[ProgramMenuFolder]" Sequence="both" />
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="MainExe" Guid="7FED8CFB-054C-43D2-95F2-2B31B559C592">
+        <File Id="FasditorExe" Source="..\..\target\release\fasditor.exe" />
+        <RegistryValue Root="HKLM" Key="Software\Fasditor" Name="InstallDir"
+                       Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall" />
+      </Component>
+
+      <Component Id="ContextMenu" Guid="*">
+        <RegistryKey Root="HKLM" Key="Software\Classes\*\shell\Fasditor">
+          <RegistryValue Type="string" Value="Open with Fasditor" KeyPath="yes" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]fasditor.exe" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\Fasditor">
+          <RegistryValue Type="string" Value="Open with Fasditor" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]fasditor.exe" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\Background\shell\Fasditor">
+          <RegistryValue Type="string" Value="Open with Fasditor" />
+          <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]fasditor.exe" />
+          <RegistryKey Key="command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%V&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+
+      <Component Id="Associations" Guid="*">
+        <RegistryKey Root="HKLM" Key="Software\Classes\Applications\fasditor.exe">
+          <RegistryValue Name="FriendlyAppName" Type="string" Value="Fasditor" KeyPath="yes" />
+          <RegistryKey Key="DefaultIcon">
+            <RegistryValue Type="string" Value="[INSTALLDIR]fasditor.exe,0" />
+          </RegistryKey>
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Fasditor.Text">
+          <RegistryValue Type="string" Value="Text file" />
+          <RegistryKey Key="DefaultIcon">
+            <RegistryValue Type="string" Value="[INSTALLDIR]fasditor.exe,0" />
+          </RegistryKey>
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[INSTALLDIR]fasditor.exe&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Fasditor\Capabilities">
+          <RegistryValue Name="ApplicationName" Type="string" Value="Fasditor" />
+          <RegistryValue Name="ApplicationDescription" Type="string" Value="A small, fast code editor." />
+          <RegistryValue Name="ApplicationIcon" Type="string" Value="[INSTALLDIR]fasditor.exe,0" />
+          <RegistryKey Key="FileAssociations">
+            <RegistryValue Name=".txt" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".md" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".json" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".js" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".ts" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".html" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".css" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".py" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".rs" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".toml" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".xml" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".php" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".yml" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".yaml" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".ini" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".log" Type="string" Value="Fasditor.Text" />
+            <RegistryValue Name=".csv" Type="string" Value="Fasditor.Text" />
+          </RegistryKey>
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\RegisteredApplications">
+          <RegistryValue Name="Fasditor" Type="string" Value="Software\Fasditor\Capabilities" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcutComponent" Guid="*">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="Fasditor"
+                  Target="[INSTALLDIR]fasditor.exe"
+                  WorkingDirectory="INSTALLDIR"
+                  Icon="AppIcon.ico"
+                  Advertise="no" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKMU" Key="Software\Fasditor" Name="StartMenuShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
 
     <Feature Id="Main" Title="Fasditor" Level="1">
       <ComponentRef Id="MainExe" />
-      <ComponentRef Id="Docs" />
-      <ComponentRef Id="Readme" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
       <ComponentRef Id="ContextMenu" />
       <ComponentRef Id="Associations" />
     </Feature>

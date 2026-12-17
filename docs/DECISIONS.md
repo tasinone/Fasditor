@@ -1172,3 +1172,17 @@ ruling in DECISIONS 0018)
   them). No installer tooling is bundled with the app: Inno Setup and the
   WiX 3 binaries are build-machine prerequisites only, and the app itself
   still performs no registry writes.
+
+## 0038 - MSI uses a clean per-machine wizard and installs only the exe
+
+**Date:** 2026-12-18
+**Status:** Accepted (owner request)
+
+- The MSI is now a per-machine package (`Program Files\Fasditor`) using
+  `WixUI_InstallDir` with the license page skipped: Welcome -> Destination
+  Folder -> Ready (Install) -> Progress -> Exit, with a checked-by-default
+  "Launch Fasditor" checkbox.
+- It installs only `fasditor.exe` (plus Start Menu/desktop shortcuts and
+  HKLM registry entries for context menu and associations); LICENSE and
+  README are no longer shipped in the MSI.
+- The build links `WixUIExtension` for the standard wizard dialogs.

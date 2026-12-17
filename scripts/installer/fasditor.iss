@@ -39,14 +39,13 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "contextmenu"; Description: "Add ""Open with Fasditor"" to the Explorer context menu"; GroupDescription: "Explorer integration:"
-Name: "associate"; Description: "Offer Fasditor in ""Open with"" and Settings > Default apps for text and code files"; GroupDescription: "Explorer integration:"
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "contextmenu"; Description: "Add to context menu"; GroupDescription: "Explorer integration:"
+Name: "associate"; Description: "Set as default editor"; GroupDescription: "Explorer integration:"
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Explorer integration:"
 
 [Files]
 Source: "..\..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
@@ -93,6 +92,13 @@ Root: HKCU; Subkey: "Software\Fasditor\Capabilities\FileAssociations"; ValueType
 Root: HKCU; Subkey: "Software\Fasditor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".log"; ValueData: "Fasditor.Text"; Tasks: associate
 Root: HKCU; Subkey: "Software\Fasditor\Capabilities\FileAssociations"; ValueType: string; ValueName: ".csv"; ValueData: "Fasditor.Text"; Tasks: associate
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Fasditor"; ValueData: "Software\Fasditor\Capabilities"; Flags: uninsdeletevalue; Tasks: associate
+
+[Code]
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
+  MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := MemoDirInfo;
+end;
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Fasditor"; Flags: nowait postinstall skipifsilent

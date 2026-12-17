@@ -30,22 +30,18 @@ cd Fasditor
 cargo run
 ```
 
-The first build takes a few minutes; later runs are faster.
-
 ### Build a release version
 
 ```bash
 cargo build --release
 ```
 
-Use the release build for real work and for any speed/memory measurement — debug builds are slower and larger.
-
 ### Windows installers
 
-`scripts\build-installers.ps1` builds both installers into `dist\` (per-user, no admin prompt):
+`scripts\build-installers.ps1` builds both installers into `dist\`:
 
-- `Fasditor_<version>_x64-setup.exe` — Inno Setup wizard (Start Menu shortcut, optional desktop shortcut, Explorer context-menu and file-association checkboxes, uninstaller in Settings > Apps).
-- `Fasditor_<version>_x64_en-US.msi` — WiX 3 package with the same payload and registry entries.
+- `Fasditor_<version>_x64-setup.exe` — Inno Setup per-user wizard (Start Menu shortcut, desktop shortcut, Explorer context-menu and file-association checkboxes, uninstaller in Settings > Apps).
+- `Fasditor_<version>_x64_en-US.msi` — WiX 3 per-machine wizard (Welcome -> Destination Folder -> Install -> Progress -> Finish with Launch Fasditor checked). Installs only `fasditor.exe` into `Program Files\Fasditor` plus Start Menu/desktop shortcuts and registry entries.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-installers.ps1

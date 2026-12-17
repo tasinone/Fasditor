@@ -70,10 +70,11 @@ if (-not $InnoOnly) {
     New-Item -ItemType Directory -Path $obj -Force | Out-Null
     Push-Location $installerDir
     try {
-        & (Join-Path $wix "candle.exe") -nologo -arch x64 "-dAppVersion=$version" `
+        & (Join-Path $wix "candle.exe") -nologo -arch x64 -ext WixUIExtension `
+            "-dAppVersion=$version" `
             -out (Join-Path $obj "fasditor.wixobj") "fasditor.wxs"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & (Join-Path $wix "light.exe") -nologo -spdb -sice:ICE91 `
+        & (Join-Path $wix "light.exe") -nologo -spdb -ext WixUIExtension -cultures:en-us `
             -out (Join-Path $dist "Fasditor_${version}_x64_en-US.msi") `
             (Join-Path $obj "fasditor.wixobj")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

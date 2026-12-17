@@ -11,7 +11,8 @@ Written in Rust with GPUI
 
 </div>
 
-<img width="1280" height="720" alt="fasditor-ui" src="https://github.com/user-attachments/assets/61da61fb-4a85-4ffe-9227-037176b7d5aa" />
+<img width="1920" height="1080" alt="fasditor-ui" src="https://github.com/user-attachments/assets/31cddb33-5293-4368-abc8-56a9037ad72f" />
+
 
 ## Getting started
 

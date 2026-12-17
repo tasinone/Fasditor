@@ -6889,12 +6889,14 @@ impl Editor {
                 );
             list = list.child(row);
         }
-        // Body row: the row list plus, only when the tree overflows,
-        // the 12 px scrollbar strip. The thumb is painted by a canvas
-        // from its own exact bounds — never from estimated heights —
-        // so it cannot spill below the sidebar into the status bar.
-        // The first child's (the list's) painted height is recorded
-        // for sidebar_visible_rows.
+        // Body row: the row list with, only when the tree overflows, the
+        // 12 px scrollbar strip overlaid at the right edge. Overlaying
+        // rather than taking a flex column keeps row hover/selection
+        // bands running to the sidebar's edge (the strip reserves no
+        // panel-coloured gap); the thumb is painted by a canvas from its
+        // own exact bounds — never from estimated heights — so it cannot
+        // spill below the sidebar into the status bar. The first child's
+        // (the list's) painted height is recorded for sidebar_visible_rows.
         let list_height = self.sidebar_list_height.clone();
         let mut body = gpui::div()
             .on_children_prepainted(move |bounds, _window, _cx| {
@@ -6902,6 +6904,7 @@ impl Editor {
                     list_height.set(f32::from(first.size.height));
                 }
             })
+            .relative()
             .flex()
             .flex_1()
             .min_h(gpui::px(0.0))
@@ -6938,18 +6941,15 @@ impl Editor {
                     window.paint_quad(quad);
                 },
             )
-            .absolute()
-            .left(gpui::px(0.0))
-            .top(gpui::px(0.0))
-            .w(gpui::px(SCROLLBAR_HIT))
-            .h_full();
+            .size_full();
             body = body.child(
                 gpui::div()
                     .id("sidebar-scrollbar")
-                    .flex_none()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
                     .w(gpui::px(SCROLLBAR_HIT))
-                    .h_full()
-                    .relative()
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {

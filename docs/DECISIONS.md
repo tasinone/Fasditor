@@ -844,6 +844,13 @@ Consequences, accepted knowingly:
   consumer shares `sidebar_visible_rows()`; the wheel clamp also
   stops at the last full page instead of the last row, so stored
   scroll never dead-travels past the render cap.
+- Thirteenth follow-up (owner report): when the tree overflowed, the
+  in-flow 12 px scrollbar strip stole width from the row list, so
+  row hover/selection bands stopped short of the sidebar's right
+  edge (a panel-coloured gap under the transparent strip). The strip
+  is now an absolute overlay on the body's right edge; the list spans
+  the full sidebar width and the thumb paints on top of the row
+  background.
 
 ## 0022 — Tree level reloads preserve expanded folders
 

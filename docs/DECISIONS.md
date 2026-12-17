@@ -1163,8 +1163,8 @@ ruling in DECISIONS 0018)
 **Status:** Accepted (owner request)
 
 - `scripts/build-installers.ps1` produces both a per-user Inno Setup
-  `Fasditor-Setup-<version>.exe` and a per-user WiX 3 `Fasditor-<version>.msi`
-  in `dist/` (git-ignored). Both install to
+  `Fasditor_<version>_x64-setup.exe` and a per-user WiX 3
+  `Fasditor_<version>_x64_en-US.msi` in `dist/` (git-ignored). Both install to
   `%LOCALAPPDATA%\Programs\Fasditor`, add the Start Menu shortcut, and write
   the same HKCU context-menu and file-association keys as
   `scripts/install-windows.ps1`; both uninstall cleanly (the Inno wizard

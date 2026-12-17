@@ -55,7 +55,7 @@ if (-not $MsiOnly) {
     }
     & $iscc "/DAppVersion=$version" (Join-Path $installerDir "fasditor.iss")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Write-Host "Built $(Join-Path $dist "Fasditor-Setup-$version.exe")"
+    Write-Host "Built $(Join-Path $dist "Fasditor_${version}_x64-setup.exe")"
 }
 
 if (-not $InnoOnly) {
@@ -74,11 +74,11 @@ if (-not $InnoOnly) {
             -out (Join-Path $obj "fasditor.wixobj") "fasditor.wxs"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & (Join-Path $wix "light.exe") -nologo -spdb -sice:ICE91 `
-            -out (Join-Path $dist "Fasditor-$version.msi") `
+            -out (Join-Path $dist "Fasditor_${version}_x64_en-US.msi") `
             (Join-Path $obj "fasditor.wixobj")
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         Pop-Location
     }
-    Write-Host "Built $(Join-Path $dist "Fasditor-$version.msi")"
+    Write-Host "Built $(Join-Path $dist "Fasditor_${version}_x64_en-US.msi")"
 }

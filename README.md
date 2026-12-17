@@ -44,8 +44,8 @@ Use the release build for real work and for any speed/memory measurement — deb
 
 `scripts\build-installers.ps1` builds both installers into `dist\` (per-user, no admin prompt):
 
-- `Fasditor-Setup-<version>.exe` — Inno Setup wizard (Start Menu shortcut, optional desktop shortcut, Explorer context-menu and file-association checkboxes, uninstaller in Settings > Apps).
-- `Fasditor-<version>.msi` — WiX 3 package with the same payload and registry entries.
+- `Fasditor_<version>_x64-setup.exe` — Inno Setup wizard (Start Menu shortcut, optional desktop shortcut, Explorer context-menu and file-association checkboxes, uninstaller in Settings > Apps).
+- `Fasditor_<version>_x64_en-US.msi` — WiX 3 package with the same payload and registry entries.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-installers.ps1

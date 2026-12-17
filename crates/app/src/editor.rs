@@ -191,6 +191,10 @@ pub struct Document {
     visible_highlights: Option<VisibleHighlights>,
     /// True while a background parse is running.
     parse_in_flight: bool,
+    /// Set when syntax state was dropped after the file had been parsed
+    /// (reload, undo/redo, language change). A small buffer then parses
+    /// synchronously before paint instead of flashing plain text.
+    sync_parse_needed: bool,
     /// Bumped whenever syntax state is dropped while a parse may be running
     /// (undo/redo, reload, language change); a parse started under an older
     /// epoch is discarded instead of being stored as the incremental base.
@@ -227,6 +231,7 @@ impl Document {
             syntax_generation: 0,
             visible_highlights: None,
             parse_in_flight: false,
+            sync_parse_needed: false,
             parse_epoch: 0,
             pending_tree_edits: Vec::new(),
             longest_cache: None,
@@ -271,6 +276,7 @@ impl Document {
         self.visible_highlights = None;
         self.syntax_generation = self.syntax_generation.wrapping_add(1);
         self.parse_epoch = self.parse_epoch.wrapping_add(1);
+        self.sync_parse_needed = true;
     }
 
     /// Highlight spans for `range`, cached until the text, tree or range
@@ -338,6 +344,7 @@ impl Document {
         }
         self.syntax_generation = self.syntax_generation.wrapping_add(1);
         self.visible_highlights = None;
+        self.sync_parse_needed = false;
         let current = self.history.revision();
         if current == revision {
             self.parsed_revision = Some(revision);
@@ -1415,6 +1422,12 @@ pub struct Editor {
     project_root: Option<PathBuf>,
     /// Lazy git status badges; touched only by folder/save/file events.
     git: GitStatusState,
+    /// Keeps the window activation observer alive; regaining focus refreshes
+    /// the tree and git badges after external filesystem changes.
+    _window_activation: Option<gpui::Subscription>,
+    /// Coalesces external tree refreshes triggered by activation.
+    tree_refresh_seq: u64,
+    tree_refreshing: bool,
     tree_roots: Vec<TreeNode>,
     /// Whether the root listing has arrived (`tree_roots` is meaningful).
     tree_loaded: bool,
@@ -1640,6 +1653,9 @@ impl Editor {
             title_cache: None,
             project_root: None,
             git: GitStatusState::default(),
+            _window_activation: None,
+            tree_refresh_seq: 0,
+            tree_refreshing: false,
             tree_roots: Vec::new(),
             tree_loaded: false,
             selected_path: None,
@@ -1702,6 +1718,15 @@ impl Editor {
         if let Some(path) = path {
             editor.open_path(path, cx);
         }
+        editor._window_activation =
+            Some(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.refresh_tree_from_disk(cx);
+                    if this.git.is_repo == Some(true) {
+                        this.refresh_git_status(cx);
+                    }
+                }
+            }));
         editor
     }
 
@@ -2128,6 +2153,7 @@ impl Editor {
         self.tree_scroll_line = 0;
         self.sidebar_visible = true;
         self.pending_expand.clear();
+        self.reset_tree_refresh();
         self.reset_git_status();
         self.save_settings_now();
         self.save_session_now();
@@ -2139,6 +2165,7 @@ impl Editor {
     /// Clear the sidebar (Close Folder). Tabs stay open.
     fn close_folder(&mut self, cx: &mut Context<Self>) {
         self.project_root = None;
+        self.reset_tree_refresh();
         self.reset_git_status();
         self.tree_roots = Vec::new();
         self.tree_loaded = false;
@@ -2146,6 +2173,63 @@ impl Editor {
         self.selected_path = None;
         self.save_session_now();
         cx.notify();
+    }
+
+    fn reset_tree_refresh(&mut self) {
+        self.tree_refresh_seq = self.tree_refresh_seq.wrapping_add(1);
+        self.tree_refreshing = false;
+    }
+
+    /// Reload the root and every already-expanded tree level off the UI
+    /// thread. Triggered only when the window regains focus, to pick up
+    /// external create/delete/rename/paste operations without a watcher.
+    fn refresh_tree_from_disk(&mut self, cx: &mut Context<Self>) {
+        if self.tree_refreshing || !self.tree_loaded {
+            return;
+        }
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        let mut expanded = Vec::new();
+        collect_expanded(&self.tree_roots, &mut expanded);
+        expanded.retain(|path| {
+            find_node(&self.tree_roots, path).is_some_and(|node| node.children.is_some())
+        });
+        self.tree_refreshing = true;
+        let seq = self.tree_refresh_seq;
+        cx.spawn(async move |this, cx| {
+            let levels = cx
+                .background_spawn(async move {
+                    let mut levels = Vec::with_capacity(expanded.len() + 1);
+                    levels.push((None, list_dir(&root).ok()));
+                    for dir in expanded {
+                        let entries = list_dir(&dir).ok();
+                        levels.push((Some(dir), entries));
+                    }
+                    levels
+                })
+                .await;
+            this.update(cx, |view, cx| view.apply_tree_refresh(seq, levels, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_tree_refresh(
+        &mut self,
+        seq: u64,
+        levels: Vec<(Option<PathBuf>, Option<Vec<DirEntryInfo>>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if seq != self.tree_refresh_seq {
+            return;
+        }
+        self.tree_refreshing = false;
+        for (parent, entries) in levels {
+            if let Some(entries) = entries {
+                self.apply_tree_entries(parent, entries, cx);
+            }
+        }
     }
 
     /// Invalidate any cached git state for the previous folder.
@@ -4661,7 +4745,7 @@ impl Editor {
             ZoomOut => self.set_font_size(self.font_size - 1.0, cx),
             ZoomReset => self.set_font_size(FONT_SIZE, cx),
             Terminal => self.open_terminal(cx),
-            ViewLicense => cx.open_url("https://github.com/tasinone/Fasditor/blob/native/LICENSE"),
+            ViewLicense => cx.open_url("https://github.com/tasinone/Fasditor/blob/main/LICENSE"),
             About => {
                 self.about_open = true;
                 window.focus(&self.modal_handle, cx);
@@ -5144,7 +5228,9 @@ impl Editor {
         let TabState::Ready(document) = &mut tab.state else {
             return;
         };
-        if document.syntax_tree.is_some() && document.buffer.byte_len() <= SYNC_PARSE_LIMIT {
+        if (document.syntax_tree.is_some() || document.sync_parse_needed)
+            && document.buffer.byte_len() <= SYNC_PARSE_LIMIT
+        {
             let old_tree = document.syntax_tree.take();
             document.syntax_tree =
                 crate::highlight::parse_tree(language, &document.buffer, old_tree);
@@ -5152,6 +5238,7 @@ impl Editor {
             document.parsed_revision = Some(revision);
             document.syntax_generation = document.syntax_generation.wrapping_add(1);
             document.visible_highlights = None;
+            document.sync_parse_needed = false;
             return;
         }
         // Clone the rope and tree (cheap, shared handles) and parse on the
@@ -9911,5 +9998,21 @@ mod parse_pipeline_tests {
             !Arc::ptr_eq(&first, &after_edit),
             "edits invalidate the cache"
         );
+    }
+
+    #[test]
+    fn reload_requests_sync_parse_and_parse_result_clears_it() {
+        let mut doc = Document::blank("t".to_string());
+        doc.language = Language::JavaScript;
+        let (tree, _) = crate::highlight::parse(Language::JavaScript, "const a = 1;\n", None);
+        doc.syntax_tree = tree;
+        doc.parsed_revision = Some(0);
+        doc.reload_from_text("const b = 2;\n".to_string(), false);
+        assert!(doc.sync_parse_needed);
+        assert!(doc.syntax_tree.is_none());
+        doc.parse_in_flight = true;
+        let (tree, _) = crate::highlight::parse(Language::JavaScript, "const b = 2;\n", None);
+        assert!(doc.apply_parse_result(doc.history.revision(), doc.parse_epoch, tree));
+        assert!(!doc.sync_parse_needed);
     }
 }

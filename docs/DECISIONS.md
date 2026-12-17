@@ -1066,3 +1066,26 @@ Consequences, accepted knowingly:
 - No new dependency: `git` is invoked through `std::process::Command`
   arguments with `GIT_OPTIONAL_LOCKS=0` and closed stdin. Parsing and the
   path/ancestor index live in `core::git_status` with unit tests.
+
+## 0032 — External tree refresh, split-save highlight flash, license URL
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner-reported fixes)
+
+- Sidebar external changes: on window activation (focus regained) the editor
+  reloads the project root and every already-expanded, loaded folder level in
+  one background task, preserving expansion through `carry_expansion`.
+  Coalesced by a folder sequence number; no watcher or timer. Git status is
+  also refreshed on focus when the folder was already confirmed as a repo.
+- Split-copy save flash: `Document::invalidate_syntax` now sets
+  `sync_parse_needed`; for small buffers (<= `SYNC_PARSE_LIMIT`) the next
+  render parses synchronously before paint even when no old tree remains.
+  Reloaded clean sister copies (and undo/redo/revert/language invalidations)
+  therefore keep their colours without flashing plain text. Large files still
+  parse on the background thread.
+- Help > View License now opens
+  `https://github.com/tasinone/Fasditor/blob/main/LICENSE`.
+- Split copies remain independent buffers per DECISIONS 0018: saving one with
+  a dirty sister leaves the sister untouched (data safety), and a later save
+  of that sister overwrites the file; true live sharing needs a shared-buffer
+  refactor and was not implemented here.

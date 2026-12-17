@@ -210,7 +210,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
 - **Terminal** (``Ctrl+` ``): opens the system terminal
 
 **Help**
-- **View License:** opens the license link (placeholder URL for now)
+- **View License:** opens `https://github.com/tasinone/Fasditor/blob/main/LICENSE`
 - **About:** a small modal with the app name and version
 
 ### Sidebar and file tree
@@ -228,6 +228,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
 - A draggable divider resizes the sidebar. Limits are 160 px up to 600 px or 50% of the window, whichever is smaller. Double-click resets it to 240 px. The width is remembered. The divider takes no layout space.
 - New files are created with create-new semantics and never overwrite an existing file.
 - When the project folder is inside a git repo, file rows show a subtle `M` (modified, warning colour) or `U` (untracked, success colour) badge; dirty folders show a small coloured dot in the same colours. Git status is lazy and event-driven only: checked once on folder open and refreshed off the UI thread after saves and sidebar file operations. Never poll, watch or run git while idle or on a non-repo folder.
+- External filesystem changes (create, delete, rename, paste outside the editor) refresh the root and every loaded expanded tree level off the UI thread when the window regains focus; no file watcher or polling loop runs. Git status is also rechecked on that focus event for an already-confirmed repo.
 
 **Context menu on a file row**
 - **Rename…:** prompt bar prefilled with the full name, with only the part before the extension selected; the name is validated

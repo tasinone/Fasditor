@@ -3,30 +3,14 @@
 # Fasditor
 
 **A small, fast, no-nonsense code editor.**
-Written in Rust with GPUI — no WebView, no Electron, no Tauri.
+Written in Rust with GPUI
 
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
 ![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)
 
 </div>
 
----
-
-## Features
-
-- Fast startup, low memory, and no background work while idle — no timers, watchers or telemetry.
-- Rope-based text buffer with undo/redo, multiple selections, word wrap and indentation-based code folding.
-- Sidebar file-type icons for the supported languages, media, fonts, config and dotfiles, readme/license files and unknown or unsupported files.
-- Indentation guides drawn in the visible rows, following the file's detected space or tab indentation.
-- Syntax highlighting for HTML, CSS, JavaScript, TypeScript/TSX, Python, XML, PHP, JSON and Markdown (tree-sitter, each behind a cargo feature).
-- File explorer sidebar with lazy tree loading, create/rename, and recycle-bin deletes (never permanent).
-- Tabs with unsaved-change protection, and split view with up to 3 editor groups (`Ctrl+\`, draggable dividers).
-- Find & replace prompt bar with match case / whole word toggles, and Go to Line (`line:column` works too).
-- Zoom the code area only (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`, or `Ctrl` + mouse wheel), 8–40 px.
-- Two built-in themes (Catppuccin Mocha/Latte) plus your own JSON themes — see [Themes](#themes).
-- Live server: press play at the right end of the tab bar and your project is served on `http://127.0.0.1:5500` (localhost only, GET/HEAD only). Saving inside the editor reloads open pages automatically; folders without an `index.html` show a listing.
-- Terminal button opens a new system terminal window in the project folder.
-- UTF-8 files only, with BOM and LF/CRLF line endings preserved on save.
+<img width="1280" height="720" alt="fasditor-ui" src="https://github.com/user-attachments/assets/61da61fb-4a85-4ffe-9227-037176b7d5aa" />
 
 ## Getting started
 
@@ -163,7 +147,7 @@ One command registry (`crates/app/src/commands.rs`) drives menus, shortcuts and 
 ## Notes and limits
 
 - Only UTF-8 text files open; anything else shows a short message instead of garbled text.
-- The live server binds `127.0.0.1` only, serves files only (no dotfiles, no escaping the project folder), and stops completely when you press stop — no thread, socket or timer remains.
+- The live server binds `127.0.0.1` only, serves files only (no dotfiles, no escaping the project folder), and stops completely when you press stop.
 - Linux uses the platform window decorations; the custom title bar (menus) is a Windows/macOS layout.
 
 See [LICENSE](LICENSE) for license terms.

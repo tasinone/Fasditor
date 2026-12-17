@@ -1072,11 +1072,12 @@ Consequences, accepted knowingly:
 **Date:** 2026-12-17
 **Status:** Accepted (owner-reported fixes)
 
-- Sidebar external changes: on window activation (focus regained) the editor
-  reloads the project root and every already-expanded, loaded folder level in
-  one background task, preserving expansion through `carry_expansion`.
-  Coalesced by a folder sequence number; no watcher or timer. Git status is
-  also refreshed on focus when the folder was already confirmed as a repo.
+- Sidebar external changes: on window activation, sidebar hover entry, or
+  showing the sidebar, the editor reloads the project root and every
+  already-expanded, loaded folder level in one background task, preserving
+  expansion through `carry_expansion`. Coalesced by a folder sequence number
+  plus a rerun flag while in flight; no watcher or timer. Git status is also
+  refreshed on those events when the folder was already confirmed as a repo.
 - Split-copy save flash: `Document::invalidate_syntax` now sets
   `sync_parse_needed`; for small buffers (<= `SYNC_PARSE_LIMIT`) the next
   render parses synchronously before paint even when no old tree remains.

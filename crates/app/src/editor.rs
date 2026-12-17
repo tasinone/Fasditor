@@ -1425,9 +1425,10 @@ pub struct Editor {
     /// Keeps the window activation observer alive; regaining focus refreshes
     /// the tree and git badges after external filesystem changes.
     _window_activation: Option<gpui::Subscription>,
-    /// Coalesces external tree refreshes triggered by activation.
+    /// Coalesces external tree refreshes triggered by activation/hover.
     tree_refresh_seq: u64,
     tree_refreshing: bool,
+    tree_refresh_again: bool,
     tree_roots: Vec<TreeNode>,
     /// Whether the root listing has arrived (`tree_roots` is meaningful).
     tree_loaded: bool,
@@ -1656,6 +1657,7 @@ impl Editor {
             _window_activation: None,
             tree_refresh_seq: 0,
             tree_refreshing: false,
+            tree_refresh_again: false,
             tree_roots: Vec::new(),
             tree_loaded: false,
             selected_path: None,
@@ -1719,13 +1721,8 @@ impl Editor {
             editor.open_path(path, cx);
         }
         editor._window_activation =
-            Some(cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
-                    this.refresh_tree_from_disk(cx);
-                    if this.git.is_repo == Some(true) {
-                        this.refresh_git_status(cx);
-                    }
-                }
+            Some(cx.observe_window_activation(window, |this, _window, cx| {
+                this.refresh_external_changes(cx);
             }));
         editor
     }
@@ -2178,13 +2175,29 @@ impl Editor {
     fn reset_tree_refresh(&mut self) {
         self.tree_refresh_seq = self.tree_refresh_seq.wrapping_add(1);
         self.tree_refreshing = false;
+        self.tree_refresh_again = false;
+    }
+
+    /// Refresh external filesystem changes after a focus change or sidebar
+    /// interaction: reload the tree and (when already known to be a repo)
+    /// recheck git status. Still event-driven; nothing runs while idle.
+    fn refresh_external_changes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tree_from_disk(cx);
+        if self.git.is_repo == Some(true) {
+            self.refresh_git_status(cx);
+        }
     }
 
     /// Reload the root and every already-expanded tree level off the UI
-    /// thread. Triggered only when the window regains focus, to pick up
-    /// external create/delete/rename/paste operations without a watcher.
+    /// thread. Triggered only by focus changes or sidebar interactions, to
+    /// pick up external create/delete/rename/paste operations without a
+    /// watcher.
     fn refresh_tree_from_disk(&mut self, cx: &mut Context<Self>) {
-        if self.tree_refreshing || !self.tree_loaded {
+        if !self.tree_loaded || self.project_root.is_none() {
+            return;
+        }
+        if self.tree_refreshing {
+            self.tree_refresh_again = true;
             return;
         }
         let Some(root) = self.project_root.clone() else {
@@ -2229,6 +2242,10 @@ impl Editor {
             if let Some(entries) = entries {
                 self.apply_tree_entries(parent, entries, cx);
             }
+        }
+        if self.tree_refresh_again {
+            self.tree_refresh_again = false;
+            self.refresh_tree_from_disk(cx);
         }
     }
 
@@ -5035,6 +5052,9 @@ impl Editor {
     /// Show or hide the sidebar (status-bar icon and Ctrl+B share this).
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        if self.sidebar_visible {
+            self.refresh_external_changes(cx);
+        }
         self.save_settings_now();
         cx.notify();
     }
@@ -6924,6 +6944,11 @@ impl Editor {
             .h_full()
             .overflow_hidden()
             .relative()
+            .on_hover(cx.listener(|this, hovered, _window, cx| {
+                if *hovered {
+                    this.refresh_external_changes(cx);
+                }
+            }))
             .bg(panel)
             .child(
                 gpui::div()

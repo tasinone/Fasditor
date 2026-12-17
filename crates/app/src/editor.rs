@@ -480,43 +480,18 @@ impl Document {
         applied
     }
 
-    /// The largest first-visible (line, segment) that still fills a
-    /// viewport of `visible_rows` visual rows: walk back from EOF
-    /// counting visual rows until the viewport is covered. Every
-    /// scroll writer clamps to this, so scrolling can never run past
-    /// the end and leave the last line at the top above an empty
-    /// editor (and the scrollbar thumb, whose ratio assumes a full
-    /// last page, reaches the track end exactly with the content).
-    /// The walk normally covers about `visible_rows` lines; a file
-    /// ending inside a fold jumps straight to the fold's first line.
-    fn max_scroll_start(
-        &self,
-        wrap: bool,
-        max_chars: usize,
-        visible_rows: usize,
-    ) -> (usize, usize) {
+    /// The largest first-visible (line, segment): the last visible
+    /// visual row, so scrolling can bring the final line to the top
+    /// of the viewport with empty space below (standard editor
+    /// scroll-beyond-last-line behaviour). Every scroll writer clamps
+    /// to this.
+    fn max_scroll_start(&self, wrap: bool, max_chars: usize) -> (usize, usize) {
         let last_line = self.buffer().line_count().saturating_sub(1);
-        let mut remaining = visible_rows.max(1);
-        let mut line = last_line;
-        loop {
-            if self.is_hidden_line(line) {
-                line = self
-                    .folds
-                    .iter()
-                    .find(|fold| fold.start_line < line && line <= fold.end_line)
-                    .map_or(line.saturating_sub(1), |fold| fold.start_line);
-                continue;
-            }
-            let seg_count = segments_of(self, line, wrap, max_chars).len().max(1);
-            if seg_count >= remaining {
-                return (line, seg_count - remaining);
-            }
-            remaining -= seg_count;
-            if line == 0 {
-                return (0, 0);
-            }
-            line -= 1;
-        }
+        let line = self.visible_line_backward(last_line);
+        let seg = segments_of(self, line, wrap, max_chars)
+            .len()
+            .saturating_sub(1);
+        (line, seg)
     }
 
     /// Whether `line` is currently hidden inside a folded block.
@@ -3870,12 +3845,7 @@ impl Editor {
     /// Scroll by `delta` visual rows (word-wrap scrolling). Associated fn
     /// (no `&self`) so callers can hold `&mut Document` while calling it;
     /// `max_chars` is precomputed by the caller.
-    fn scroll_visual_by(
-        document: &mut Document,
-        max_chars: usize,
-        delta: isize,
-        visible_rows: usize,
-    ) {
+    fn scroll_visual_by(document: &mut Document, max_chars: usize, delta: isize) {
         let last = document.buffer().line_count().saturating_sub(1);
         let mut line = document.visible_line_forward(document.scroll_line.min(last));
         let seg_reset = line != document.scroll_line.min(last);
@@ -3913,8 +3883,8 @@ impl Editor {
             }
             remaining += 1;
         }
-        // Never scroll past a full last page (see max_scroll_start).
-        let max_start = document.max_scroll_start(true, max_chars, visible_rows);
+        // Stop with the last visible visual row at the top.
+        let max_start = document.max_scroll_start(true, max_chars);
         if (line, seg) > max_start {
             line = max_start.0;
             seg = max_start.1;
@@ -5613,9 +5583,8 @@ impl Editor {
     }
 
     /// Visual rows the paint pass fills for a group: ceil, because
-    /// the partial bottom row is painted too. Scroll clamps
-    /// (`max_scroll_start`) and scrollbar thumb geometry share this
-    /// count so they agree on what a full viewport is.
+    /// the partial bottom row is painted too. Scrollbar thumb geometry
+    /// and drag mapping share this count.
     fn paint_rows(&self, group_index: usize) -> usize {
         let vh = self
             .groups
@@ -5649,11 +5618,7 @@ impl Editor {
             } else {
                 0
             };
-            document.max_scroll_start(
-                self.settings.word_wrap,
-                max_chars,
-                self.paint_rows(group_index),
-            )
+            document.max_scroll_start(self.settings.word_wrap, max_chars)
         };
         if let Some(document) = self.tab_by_id_mut(tab_id)
             && (document.scroll_line, document.scroll_seg) > max_start
@@ -5676,9 +5641,7 @@ impl Editor {
             let caret_line = document.buffer().line_of(document.selection.head());
             let content = document.buffer().line_content_bounds(caret_line);
             let caret_col = document.selection.head().saturating_sub(content.start);
-            let max_line = document
-                .max_scroll_start(false, 0, self.paint_rows(self.active_group))
-                .0;
+            let max_line = document.max_scroll_start(false, 0).0;
             (caret_line, caret_col, max_line)
         }) else {
             return;
@@ -5692,9 +5655,8 @@ impl Editor {
             } else if caret_line + margin >= document.scroll_line + visible {
                 document.scroll_line = (caret_line + margin + 1).saturating_sub(visible);
             }
-            // Near EOF the margin would overscroll past a full last
-            // page; the caret stays visible because a full page is
-            // exactly what remains (see max_scroll_start).
+            // The caret never sits past the last visible line, so
+            // this only guards the margin overshoot.
             document.scroll_line = document.scroll_line.min(max_line);
         }
 
@@ -5722,11 +5684,10 @@ impl Editor {
         } else {
             0
         };
-        let visible_rows = self.paint_rows(self.active_group);
         if let Some(document) = self.document_mut() {
             document.scroll_x = 0.0;
             if adjust != 0 {
-                Self::scroll_visual_by(document, max_chars, adjust, visible_rows);
+                Self::scroll_visual_by(document, max_chars, adjust);
             }
         }
     }
@@ -6042,9 +6003,8 @@ impl Editor {
                 let max_chars = self.document().map_or(1, |document| {
                     self.wrap_max_chars(document.buffer().line_count())
                 });
-                let visible_rows = self.paint_rows(self.active_group);
                 if let Some(document) = self.document_mut() {
-                    Self::scroll_visual_by(document, max_chars, steps, visible_rows);
+                    Self::scroll_visual_by(document, max_chars, steps);
                 }
                 self.wake_scrollbar(ScrollbarKind::EditorV(self.active_group), cx);
             }
@@ -6077,14 +6037,12 @@ impl Editor {
             }
         }
 
-        // Vertical scrolling moves whole lines, clamped so the last
-        // page still fills the viewport (see max_scroll_start).
+        // Vertical scrolling moves whole lines, clamped to the last
+        // visible line (see max_scroll_start).
         let vertical = if shift { 0.0 } else { dy };
-        let max_line = self.document().map_or(0, |document| {
-            document
-                .max_scroll_start(false, 0, self.paint_rows(self.active_group))
-                .0
-        });
+        let max_line = self
+            .document()
+            .map_or(0, |document| document.max_scroll_start(false, 0).0);
         if vertical != 0.0
             && let Some(document) = self.document_mut()
         {
@@ -6206,10 +6164,19 @@ impl Editor {
         }
         let total = document.buffer().line_count();
         let visible_rows = self.paint_rows(group_index);
-        let vertical = (total > visible_rows).then(|| {
-            let thumb = (vh * visible_rows as f32 / total as f32).clamp(SCROLLBAR_MIN_THUMB, vh);
-            let ratio =
-                (document.scroll_line as f32 / (total - visible_rows) as f32).clamp(0.0, 1.0);
+        let wrap = self.settings.word_wrap;
+        let max_chars = if wrap {
+            self.wrap_max_chars_at(group_index, total, vw)
+        } else {
+            0
+        };
+        let max_line = document.max_scroll_start(wrap, max_chars).0;
+        let vertical = (max_line > 0).then(|| {
+            // The scrollable extent covers the viewport plus the empty
+            // tail below the last line (last line at top).
+            let extent = max_line as f32 + visible_rows as f32;
+            let thumb = (vh * visible_rows as f32 / extent).clamp(SCROLLBAR_MIN_THUMB, vh);
+            let ratio = (document.scroll_line as f32 / max_line as f32).clamp(0.0, 1.0);
             ((vh - thumb) * ratio, thumb)
         });
         let horizontal = if self.settings.word_wrap {
@@ -6354,35 +6321,35 @@ impl Editor {
                         };
                         (
                             group.viewport.1,
-                            line_count,
-                            document.max_scroll_start(
-                                self.settings.word_wrap,
-                                max_chars,
-                                self.paint_rows(group_index),
-                            ),
+                            document.max_scroll_start(self.settings.word_wrap, max_chars),
                         )
                     })
                 });
-                if let Some((vh, total, max_start)) = info
+                if let Some((vh, max_start)) = info
                     && vh > 0.0
-                    && total > 0
-                    && let Some(document) = self.group_document_mut(group_index)
                 {
-                    let raw = (drag.start_scroll + delta * total as f32 / vh)
-                        .clamp(0.0, max_start.0 as f32) as usize;
-                    if raw == max_start.0 {
-                        document.scroll_line = max_start.0;
-                        document.scroll_seg = max_start.1;
-                    } else {
-                        let current = document.scroll_line;
-                        document.scroll_line = if raw < current {
-                            document.visible_line_backward(raw)
-                        } else if raw > current {
-                            document.visible_line_forward(raw)
+                    let visible_rows = self.paint_rows(group_index) as f32;
+                    let extent = max_start.0 as f32 + visible_rows;
+                    let thumb = (vh * visible_rows / extent).clamp(SCROLLBAR_MIN_THUMB, vh);
+                    let travel = (vh - thumb).max(1.0);
+                    if let Some(document) = self.group_document_mut(group_index) {
+                        let raw = (drag.start_scroll + delta * max_start.0 as f32 / travel)
+                            .clamp(0.0, max_start.0 as f32)
+                            as usize;
+                        if raw == max_start.0 {
+                            document.scroll_line = max_start.0;
+                            document.scroll_seg = max_start.1;
                         } else {
-                            raw
-                        };
-                        document.scroll_seg = 0;
+                            let current = document.scroll_line;
+                            document.scroll_line = if raw < current {
+                                document.visible_line_backward(raw)
+                            } else if raw > current {
+                                document.visible_line_forward(raw)
+                            } else {
+                                raw
+                            };
+                            document.scroll_seg = 0;
+                        }
                     }
                 }
             }
@@ -6724,14 +6691,13 @@ impl Editor {
         let max_chars = self.document().map_or(1, |document| {
             self.wrap_max_chars(document.buffer().line_count())
         });
-        let visible_rows = self.paint_rows(self.active_group);
-        let max_line = self.document().map_or(0, |document| {
-            document.max_scroll_start(wrap, max_chars, visible_rows).0
-        });
+        let max_line = self
+            .document()
+            .map_or(0, |document| document.max_scroll_start(wrap, max_chars).0);
         if let Some(document) = self.document_mut() {
             let dline = dline.clamp(-100, 100);
             if wrap {
-                Self::scroll_visual_by(document, max_chars, dline, visible_rows);
+                Self::scroll_visual_by(document, max_chars, dline);
             } else if dline < 0 {
                 document.scroll_line = document.scroll_line.saturating_sub((-dline) as usize);
                 document.scroll_x = (document.scroll_x + dx).max(0.0);
@@ -6864,7 +6830,6 @@ impl Editor {
     fn tab_strip(&self, group_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let editor_bg = crate::theme::to_rgba(self.theme.ui.editor);
-        let border = crate::theme::to_rgba(self.theme.ui.border);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let accent = crate::theme::to_rgba(self.theme.ui.accent);
 
@@ -6969,8 +6934,6 @@ impl Editor {
             .h(gpui::px(TAB_STRIP_HEIGHT))
             .overflow_hidden()
             .bg(panel)
-            .border_b_1()
-            .border_color(border)
             .child(row)
     }
 
@@ -6989,7 +6952,6 @@ impl Editor {
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
-        let border = crate::theme::to_rgba(self.theme.ui.border);
         let live_icon: &[u8] = if self.live_server.is_some() {
             include_bytes!("../../../assets/icons/stop.svg")
         } else {
@@ -7142,8 +7104,6 @@ impl Editor {
             .items_center()
             .justify_center()
             .bg(panel)
-            .border_b_1()
-            .border_color(border)
             .child(actions)
     }
 
@@ -7181,7 +7141,6 @@ impl Editor {
         // while a menu overlays the sidebar.
         let overlay_open = self.open_menu.is_some() || self.context_menu.is_some();
         let panel = crate::theme::to_rgba(self.theme.ui.panel);
-        let border = crate::theme::to_rgba(self.theme.ui.border);
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let selected_bg = crate::theme::to_rgba(self.theme.ui.selected);
@@ -7220,8 +7179,6 @@ impl Editor {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .border_b_1()
-                    .border_color(border)
                     .text_size(gpui::px(12.0))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(text)
@@ -7571,27 +7528,19 @@ impl Editor {
     /// The 5 px drag handle at the sidebar's right edge (takes no layout
     /// space beyond its own width). Double-click resets to the default.
     fn divider_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 5px grab area, but only a 1px hairline shows at rest (VS Code
-        // style): the handle is easy to hit without looking thick.
-        let line = crate::theme::to_rgba(self.theme.ui.border);
+        // 5px grab area on the sidebar's right edge: it shares the
+        // sidebar's panel colour, so the sidebar and editor meet with no
+        // gap on the editor side, and hovering highlights the whole handle.
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let hover = crate::theme::to_rgba(self.theme.ui.hover);
         gpui::div()
             .id("sidebar-divider")
             .flex_none()
             .w(gpui::px(5.0))
             .h_full()
-            .relative()
+            .bg(panel)
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .hover(|style| style.bg(hover))
-            .child(
-                gpui::div()
-                    .absolute()
-                    .left(gpui::px(2.0))
-                    .top(gpui::px(0.0))
-                    .w(gpui::px(1.0))
-                    .h_full()
-                    .bg(line),
-            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -7621,16 +7570,33 @@ impl Editor {
     /// columns to equal widths.
     fn group_divider_view(&self, left: usize, cx: &mut Context<Self>) -> impl IntoElement {
         // Same hairline-in-grab-area treatment as the sidebar divider.
+        // When both neighbouring groups show tab strips, the top row
+        // fills with panel colour so the two strips meet across it.
         let line = crate::theme::to_rgba(self.theme.ui.border);
+        let panel = crate::theme::to_rgba(self.theme.ui.panel);
         let hover = crate::theme::to_rgba(self.theme.ui.hover);
+        let group_name: gpui::SharedString = format!("group-divider-{left}").into();
+        let cap_group = group_name.clone();
+        let strip_cap = (self.strip_shown(left) && self.strip_shown(left + 1)).then(move || {
+            gpui::div()
+                .absolute()
+                .left(gpui::px(0.0))
+                .top(gpui::px(0.0))
+                .w_full()
+                .h(gpui::px(TAB_STRIP_HEIGHT))
+                .bg(panel)
+                .group_hover(cap_group, move |style| style.bg(hover))
+        });
         gpui::div()
             .id(("group-divider", left))
+            .group(group_name)
             .flex_none()
             .w(gpui::px(5.0))
             .h_full()
             .relative()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .hover(|style| style.bg(hover))
+            .children(strip_cap)
             .child(
                 gpui::div()
                     .absolute()
@@ -8176,7 +8142,6 @@ impl Editor {
     /// drag area toggles maximize (platform behavior for drag areas).
     fn title_bar_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = crate::theme::to_rgba(self.theme.ui.chrome);
-        let border = crate::theme::to_rgba(self.theme.ui.border);
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let error_color = crate::theme::to_rgba(self.theme.ui.error);
@@ -8190,8 +8155,6 @@ impl Editor {
             .h(gpui::px(TITLE_BAR_HEIGHT))
             .items_center()
             .bg(chrome)
-            .border_b_1()
-            .border_color(border)
             .child(
                 gpui::div()
                     .id("title-logo")
@@ -8771,7 +8734,6 @@ impl Editor {
     /// and terminal buttons live in the title bar (DECISIONS 0017).
     fn status_bar_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = crate::theme::to_rgba(self.theme.ui.chrome);
-        let border = crate::theme::to_rgba(self.theme.ui.border);
         let text = crate::theme::to_rgba(self.theme.ui.text);
         let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
@@ -8785,8 +8747,6 @@ impl Editor {
             .h(gpui::px(24.0))
             .items_center()
             .bg(chrome)
-            .border_t_1()
-            .border_color(border)
             .text_size(gpui::px(12.0))
             // Clicks here must not fall through to the editor caret logic.
             .on_mouse_down(
@@ -10129,6 +10089,19 @@ mod edit_cache_tests {
             .record(change, EditKind::Other, before, after);
         doc.note_edit_longest(&info);
         doc.note_edit_folds(&info);
+    }
+
+    #[test]
+    fn max_scroll_start_reaches_last_visible_line() {
+        let doc = document("a\nb\nc\nd");
+        assert_eq!(doc.max_scroll_start(false, 0), (3, 0));
+        let mut folded = document("a\nb\nc\nd");
+        folded.folded.insert(0);
+        folded.folds = vec![FoldRange {
+            start_line: 0,
+            end_line: 3,
+        }];
+        assert_eq!(folded.max_scroll_start(false, 0), (0, 0));
     }
 
     #[test]

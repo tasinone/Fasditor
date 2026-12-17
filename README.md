@@ -5,6 +5,7 @@
 **A small, fast, no-nonsense code editor.**
 Written in Rust with GPUI
 
+![Status](https://img.shields.io/badge/status-MVP-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
 ![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)
 

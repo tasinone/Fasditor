@@ -1112,3 +1112,29 @@ ruling in DECISIONS 0018)
 - Background parse/save callbacks address the shared model directly (via
   its `Rc`), so closing one view never strands the other view's parse or
   save state.
+
+## 0034 — Borderless chrome with the divider on the sidebar side
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Removed the title-bar bottom border, status-bar top border, and the
+  sidebar-header, tab-strip and tab-icon-holder bottom borders. The
+  sidebar-to-editor divider has no hairline: its 5 px handle sits on the
+  sidebar's right side with the panel colour, so the sidebar and editor
+  meet directly with no gap on the editor/tab-strip side and hovering
+  highlights the whole handle.
+- A group divider's top row paints the panel colour when both adjacent
+  groups show tab strips, so the two tab strips meet seamlessly across it;
+  group hover keeps the whole divider's hover highlight uniform.
+
+## 0035 - Scroll beyond the last line
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Vertical scrolling may now put the last visible line at the top of the
+  viewport, leaving empty space below (standard editor behaviour). The
+  wheel, scrollbar drag, drag-autoscroll and caret clamping all share the
+  new `max_scroll_start`; the vertical scrollbar extent includes the empty
+  tail so the thumb tracks the full range.

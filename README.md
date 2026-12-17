@@ -39,6 +39,16 @@ cargo build --release
 
 Use the release build for real work and for any speed/memory measurement — debug builds are slower and larger.
 
+### Install on Windows (optional)
+
+`target\release\fasditor.exe` is standalone and can be run from anywhere. To install it for the current user (no administrator rights) with a Start Menu shortcut, Explorer context menu entries and file associations:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+```
+
+This copies the executable to `%LOCALAPPDATA%\Programs\Fasditor` and writes per-user registry entries. Right-click a file or folder for **Open with Fasditor** (Windows 11 keeps classic entries under **Show more options**), and pick Fasditor under **Settings > Default apps** to make it the default editor. Undo everything with `-Uninstall`.
+
 ## Useful commands
 
 | Command | What it does |

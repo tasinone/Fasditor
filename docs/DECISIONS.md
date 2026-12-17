@@ -1138,3 +1138,21 @@ ruling in DECISIONS 0018)
   wheel, scrollbar drag, drag-autoscroll and caret clamping all share the
   new `max_scroll_start`; the vertical scrollbar extent includes the empty
   tail so the thumb tracks the full range.
+
+## 0036 - Windows install script and context menu
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Context menu entries and file associations are written by
+  `scripts/install-windows.ps1`, not by the app at runtime: they belong to
+  an install, and keeping them out of the binary means no registry writes,
+  no startup work and no new crate. The script copies the release exe to
+  `%LOCALAPPDATA%\Programs\Fasditor`, adds a Start Menu shortcut, and
+  writes per-user HKCU keys for `Open with Fasditor` on files, folders and
+  folder background, an `Applications` entry for the "Open with" dialog,
+  and a `Capabilities` block for Settings > Default apps. `-Uninstall`
+  removes exactly what it created.
+- A directory passed on the command line (the folder context-menu
+  entries) opens as the project folder instead of being treated as a
+  file.

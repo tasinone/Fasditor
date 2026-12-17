@@ -1830,8 +1830,15 @@ impl Editor {
         // shows it, in open_folder). The toggle still works anytime.
         editor.sidebar_visible = editor.project_root.is_some();
         editor.settings.sidebar_visible = editor.sidebar_visible;
+        // A startup argument may be a file (Open with) or a folder
+        // (Explorer's "Open with Fasditor" on a folder): a folder
+        // becomes the project root instead of a failed file open.
         if let Some(path) = path {
-            editor.open_path(path, cx);
+            if path.is_dir() {
+                editor.open_folder(path, cx);
+            } else {
+                editor.open_path(path, cx);
+            }
         }
         editor._window_activation =
             Some(cx.observe_window_activation(window, |this, _window, cx| {

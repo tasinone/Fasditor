@@ -1034,3 +1034,15 @@ Consequences, accepted knowingly:
   folder chevrons), for both folders and files, so nesting stays subtle but
   readable through the active-row highlight in both themes. Painted only for
   visible rows; the tree starts at 12 px left padding.
+
+## 0030 — Error tab warning icon
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request)
+
+- Unsupported/large/unreadable file tabs no longer print `Can't open
+  <path>.`; they show a 44 px yellow `ui.warning` Lucide warning triangle
+  above the reason (`Only UTF-8 text files are supported.`, `File is larger
+  than 100 MB.`, or the OS detail), centred and clipped inside the editor
+  column with single-line ellipsis so long messages cannot overlap the
+  sidebar.

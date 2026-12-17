@@ -3757,7 +3757,7 @@ impl Editor {
         };
         match &tab.state {
             TabState::Loading => EditorStateView::Loading,
-            TabState::Error { path, error } => EditorStateView::Error { path, error },
+            TabState::Error { error, .. } => EditorStateView::Error { error },
             TabState::Ready(document) => {
                 let state = EditorState {
                     scroll_line: document.scroll_line,
@@ -6288,10 +6288,7 @@ impl Editor {
 /// What the paint pass draws. Holds the document by reference so no buffer is copied.
 pub enum EditorStateView<'a> {
     Hint,
-    Error {
-        path: &'a Path,
-        error: &'a LoadError,
-    },
+    Error { error: &'a LoadError },
     Loading,
     Ready(EditorState, &'a Document),
 }
@@ -9045,6 +9042,46 @@ impl Editor {
             .text_color(muted)
             .child(gpui::SharedString::from(text.to_string()))
     }
+
+    /// Error tab body: a warning triangle above the reason, clipped to the
+    /// editor column so a long OS message can never spill over the sidebar.
+    fn error_view(&self, text: &str) -> gpui::Div {
+        let muted = crate::theme::to_rgba(self.theme.ui.text_muted);
+        let warning = crate::theme::to_rgba(self.theme.ui.warning);
+        gpui::div()
+            .size_full()
+            .min_w(gpui::px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(
+                gpui::svg()
+                    .data(include_bytes!(
+                        "../../../assets/icons/triangle-exclamation.svg"
+                    ))
+                    .size(gpui::px(44.0))
+                    .text_color(warning),
+            )
+            .child(
+                gpui::div()
+                    .w_full()
+                    .min_w(gpui::px(0.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        gpui::div()
+                            .min_w(gpui::px(0.0))
+                            .truncate()
+                            .text_size(gpui::px(FONT_SIZE))
+                            .text_color(muted)
+                            .child(gpui::SharedString::from(text.to_string())),
+                    ),
+            )
+    }
 }
 
 impl Render for Editor {
@@ -9148,17 +9185,12 @@ impl Render for Editor {
                 }
                 EditorStateView::Hint => column.child(body.child(self.welcome_view())),
                 EditorStateView::Loading => column.child(body.child(self.message_view("Loading…"))),
-                EditorStateView::Error { path, error } => {
+                EditorStateView::Error { error } => {
                     let message = match error {
-                        LoadError::NotUtf8 => format!(
-                            "Can't open {}. Only UTF-8 text files are supported.",
-                            path.display()
-                        ),
-                        LoadError::Other(detail) => {
-                            format!("Can't open {}. {}", path.display(), detail)
-                        }
+                        LoadError::NotUtf8 => "Only UTF-8 text files are supported.".to_string(),
+                        LoadError::Other(detail) => detail.clone(),
                     };
-                    column.child(body.child(self.message_view(&message)))
+                    column.child(body.child(self.error_view(&message)))
                 }
             };
             workspace = workspace.child(column);

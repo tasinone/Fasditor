@@ -227,6 +227,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
   - The selected row is highlighted. **Target folder** for new items is the selected folder, the parent of the selected file, or the project root.
 - A draggable divider resizes the sidebar. Limits are 160 px up to 600 px or 50% of the window, whichever is smaller. Double-click resets it to 240 px. The width is remembered. The divider takes no layout space.
 - New files are created with create-new semantics and never overwrite an existing file.
+- When the project folder is inside a git repo, file rows show a subtle `M` (modified, warning colour) or `U` (untracked, success colour) badge; dirty folders show a small coloured dot in the same colours. Git status is lazy and event-driven only: checked once on folder open and refreshed off the UI thread after saves and sidebar file operations. Never poll, watch or run git while idle or on a non-repo folder.
 
 **Context menu on a file row**
 - **Rename…:** prompt bar prefilled with the full name, with only the part before the extension selected; the name is validated
@@ -269,7 +270,7 @@ One bottom bar, one at a time. Opening a different mode cancels the current one.
 
 ## 9. Out of scope for now
 
-Do not build these unless the owner asks: language servers (LSP), a plugin or extension system, git integration, AI features, an embedded terminal, non-UTF-8 encodings, minimap, diff view, find in files, debugger, auto-update, telemetry.
+Do not build these unless the owner asks: language servers (LSP), a plugin or extension system, git integration beyond the lazy sidebar `M`/`U` status badges, AI features, an embedded terminal, non-UTF-8 encodings, minimap, diff view, find in files, debugger, auto-update, telemetry.
 
 ## 10. Roadmap and milestones
 

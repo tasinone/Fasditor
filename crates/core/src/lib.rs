@@ -3,6 +3,7 @@
 pub mod edit;
 pub mod file;
 pub mod file_icon;
+pub mod git_status;
 pub mod history;
 pub mod language;
 pub mod movement;
@@ -21,6 +22,7 @@ pub use file::{
     rename_path, save_text_file, validate_name,
 };
 pub use file_icon::{FileIcon, file_icon};
+pub use git_status::{GitChange, GitEntry, GitStatusIndex, parse_git_status};
 pub use history::{EditKind, History};
 pub use language::Language;
 pub use scroll::{clamp_scroll_x, scroll_x_for_caret};

@@ -1046,3 +1046,23 @@ Consequences, accepted knowingly:
   than 100 MB.`, or the OS detail), centred and clipped inside the editor
   column with single-line ellipsis so long messages cannot overlap the
   sidebar.
+
+## 0031 — Lazy git status badges in the sidebar
+
+**Date:** 2026-12-17
+**Status:** Accepted (owner request; first step toward a future git panel)
+
+- When the open folder is inside a git repository, file rows show a small
+  `M` (modified: any tracked change) in `ui.warning` or `U` (untracked) in
+  `ui.success` (Lucide `letter-m`/`letter-u`, 11 px). Folder rows aggregate
+  their children (modified wins over untracked) and show a 6 px coloured dot
+  instead of an icon: `ui.warning` for modified, `ui.success` for untracked.
+- Status is lazy and event-driven: one off-thread `git status --porcelain=v1
+  -z --untracked-files=all -- .` on folder open (after `rev-parse
+  --show-prefix` once), then only after saves inside the project and sidebar
+  create/rename/delete. Non-repo folders are marked disabled after the first
+  failed probe and trigger nothing further; no timer, watcher or poll runs
+  while idle. Requests during an in-flight check coalesce to one rerun.
+- No new dependency: `git` is invoked through `std::process::Command`
+  arguments with `GIT_OPTIONAL_LOCKS=0` and closed stdin. Parsing and the
+  path/ancestor index live in `core::git_status` with unit tests.

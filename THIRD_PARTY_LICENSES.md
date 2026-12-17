@@ -34,7 +34,7 @@ the crate sources.
 - Files: `assets/icons/*.svg` (`chevron-right`, `chevron-down`,
   `collapse-all`, `file-plus`, `folder-plus`, `maximize`, `minus`,
   `panel-left`, `play`, `restore`, `split`, `stop`, `terminal`, `x`,
-  `file-exclamation`, `file-text`, `triangle-exclamation`)
+  `file-exclamation`, `file-text`, `triangle-exclamation`, `letter-m`, `letter-u`)
 - From Lucide (https://lucide.dev)
 - License: ISC. Lucide icons are embedded in the binary as SVG assets.
 

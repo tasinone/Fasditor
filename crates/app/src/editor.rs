@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fasditor_core::{
-    Change, DirEntryInfo, EditKind, FileError, FileIcon, FoldRange, History, Indent, Language,
-    LoadedText, SearchOptions, Selection, Settings, TextBuffer, Theme, ThemeKind, create_folder,
-    create_new_file, detect_indent, edit, file_icon, fold_ranges, is_line_break, list_dir,
-    movement, normalize_line_endings, read_text_file, rename_path, save_text_file, validate_name,
+    Change, DirEntryInfo, EditKind, FileError, FileIcon, FoldRange, GitChange, GitEntry,
+    GitStatusIndex, History, Indent, Language, LoadedText, SearchOptions, Selection, Settings,
+    TextBuffer, Theme, ThemeKind, create_folder, create_new_file, detect_indent, edit, file_icon,
+    fold_ranges, is_line_break, list_dir, movement, normalize_line_endings, parse_git_status,
+    read_text_file, rename_path, save_text_file, validate_name,
 };
 use gpui::{
     ClipboardItem, Context, EntityInputHandler, FocusHandle, KeyDownEvent, PathPromptOptions,
@@ -1359,6 +1360,23 @@ impl Render for TextTooltip {
     }
 }
 
+#[derive(Default)]
+struct GitStatusState {
+    /// Dirty files and their ancestor folders for the open project root.
+    index: GitStatusIndex,
+    /// Path of the project root relative to the repo root (`"sub/"` or
+    /// empty at the repo root), cached after the first check so refreshes
+    /// only run one git process.
+    prefix: Option<String>,
+    /// `None` until checked, then whether this folder is inside a repo.
+    is_repo: Option<bool>,
+    /// Incremented when the folder changes so stale results are ignored.
+    folder_seq: u64,
+    /// One background check at a time; a request while running reruns once.
+    running: bool,
+    rerun: bool,
+}
+
 pub struct Editor {
     /// Editor groups, left to right (at most 3).
     groups: Vec<Group>,
@@ -1395,6 +1413,8 @@ pub struct Editor {
     title_cache: Option<String>,
     /// Sidebar: project folder root and its lazily loaded tree.
     project_root: Option<PathBuf>,
+    /// Lazy git status badges; touched only by folder/save/file events.
+    git: GitStatusState,
     tree_roots: Vec<TreeNode>,
     /// Whether the root listing has arrived (`tree_roots` is meaningful).
     tree_loaded: bool,
@@ -1619,6 +1639,7 @@ impl Editor {
             line_cache: std::collections::HashMap::new(),
             title_cache: None,
             project_root: None,
+            git: GitStatusState::default(),
             tree_roots: Vec::new(),
             tree_loaded: false,
             selected_path: None,
@@ -1728,6 +1749,10 @@ impl Editor {
             self.groups = groups;
             self.active_group = session.active_group.min(self.groups.len() - 1);
             self.switch_group(self.active_group);
+        }
+        if self.project_root.is_some() {
+            self.reset_git_status();
+            self.refresh_git_status(cx);
         }
     }
 
@@ -2103,21 +2128,98 @@ impl Editor {
         self.tree_scroll_line = 0;
         self.sidebar_visible = true;
         self.pending_expand.clear();
+        self.reset_git_status();
         self.save_settings_now();
         self.save_session_now();
         self.load_tree_level(None, cx);
+        self.refresh_git_status(cx);
         cx.notify();
     }
 
     /// Clear the sidebar (Close Folder). Tabs stay open.
     fn close_folder(&mut self, cx: &mut Context<Self>) {
         self.project_root = None;
+        self.reset_git_status();
         self.tree_roots = Vec::new();
         self.tree_loaded = false;
         self.tree_scroll_line = 0;
         self.selected_path = None;
         self.save_session_now();
         cx.notify();
+    }
+
+    /// Invalidate any cached git state for the previous folder.
+    fn reset_git_status(&mut self) {
+        self.git.folder_seq = self.git.folder_seq.wrapping_add(1);
+        self.git.index = GitStatusIndex::default();
+        self.git.prefix = None;
+        self.git.is_repo = None;
+        self.git.rerun = false;
+    }
+
+    /// Check/recheck git status off the UI thread. Called only for explicit
+    /// events (folder open, save, sidebar file operations); non-repo folders
+    /// and folders without git return immediately after the first check.
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        if self.git.is_repo == Some(false) {
+            return;
+        }
+        if self.git.running {
+            self.git.rerun = true;
+            return;
+        }
+        self.git.running = true;
+        let seq = self.git.folder_seq;
+        let prefix = self.git.prefix.clone();
+        cx.spawn(async move |this, cx| {
+            let probe_root = root;
+            let result = cx
+                .background_spawn(async move { read_git_status(&probe_root, prefix) })
+                .await;
+            this.update(cx, |view, cx| view.apply_git_status(seq, result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_git_status(
+        &mut self,
+        seq: u64,
+        result: Option<(String, Vec<GitEntry>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.git.running = false;
+        if seq == self.git.folder_seq {
+            let next = match result {
+                Some((prefix, entries)) => {
+                    let index = self
+                        .project_root
+                        .as_deref()
+                        .map(|root| GitStatusIndex::from_entries(root, &entries))
+                        .unwrap_or_default();
+                    self.git.prefix = Some(prefix);
+                    self.git.is_repo = Some(true);
+                    index
+                }
+                None => {
+                    self.git.prefix = None;
+                    self.git.is_repo = Some(false);
+                    GitStatusIndex::default()
+                }
+            };
+            let changed = next != self.git.index;
+            self.git.index = next;
+            if changed {
+                cx.notify();
+            }
+        }
+        if self.git.rerun {
+            self.git.rerun = false;
+            self.refresh_git_status(cx);
+        }
     }
 
     /// List one directory level off the UI thread (`None` = project root).
@@ -2361,6 +2463,7 @@ impl Editor {
                     self.selected_path = path.parent().map(|p| p.to_path_buf());
                 }
                 self.load_tree_level(path.parent().map(|p| p.to_path_buf()), cx);
+                self.refresh_git_status(cx);
                 let deleted_name = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -2826,6 +2929,7 @@ impl Editor {
                     self.selected_path = Some(path.clone());
                     self.load_tree_level(Some(dir), cx);
                     self.open_path(path, cx);
+                    self.refresh_git_status(cx);
                     self.set_status_message(format!("Created {name}"), false, cx);
                 }
                 Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
@@ -2838,6 +2942,7 @@ impl Editor {
                     }
                     self.selected_path = Some(path);
                     self.load_tree_level(Some(dir), cx);
+                    self.refresh_git_status(cx);
                     self.set_status_message(format!("Created folder {name}"), false, cx);
                 }
                 Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
@@ -2858,6 +2963,7 @@ impl Editor {
                         let parent = old.parent().map(|p| p.to_path_buf());
                         self.close_prompt(window, cx);
                         self.load_tree_level(parent, cx);
+                        self.refresh_git_status(cx);
                         self.set_status_message(format!("Renamed to {name}"), false, cx);
                     }
                     Err(error) => self.set_prompt_error(prompt_error_of(&error), cx),
@@ -4050,6 +4156,14 @@ impl Editor {
         result: Result<(), FileError>,
         cx: &mut Context<Self>,
     ) {
+        let saved_in_project = self
+            .tab_document(tab_id)
+            .and_then(|document| document.path.as_deref())
+            .zip(self.project_root.as_deref())
+            .is_some_and(|(path, root)| path.starts_with(root));
+        if result.is_ok() && saved_in_project {
+            self.refresh_git_status(cx);
+        }
         enum Outcome {
             Saved,
             ChangedDuringSave,
@@ -6704,6 +6818,8 @@ impl Editor {
         let selected_bg = crate::theme::to_rgba(self.theme.ui.selected);
         let hover_bg = crate::theme::to_rgba(self.theme.ui.hover);
         let tree_guide = crate::theme::to_rgba(self.theme.ui.line_number);
+        let warning = crate::theme::to_rgba(self.theme.ui.warning);
+        let success = crate::theme::to_rgba(self.theme.ui.success);
 
         let header_title = self
             .project_root
@@ -6920,7 +7036,7 @@ impl Editor {
                         .bg(tree_guide),
                 );
             }
-            let row = row
+            let mut row = row
                 .child(
                     gpui::div()
                         .flex()
@@ -6961,6 +7077,44 @@ impl Editor {
                         .truncate()
                         .child(gpui::SharedString::from(node.name.clone())),
                 );
+            if let Some(change) = self.git.index.status(&node.path) {
+                let color = match change {
+                    GitChange::Modified => warning,
+                    GitChange::Untracked => success,
+                };
+                let badge = if is_dir {
+                    gpui::div()
+                        .w(gpui::px(6.0))
+                        .h(gpui::px(6.0))
+                        .rounded(gpui::px(3.0))
+                        .bg(color)
+                        .into_any_element()
+                } else {
+                    let icon = match change {
+                        GitChange::Modified => {
+                            include_bytes!("../../../assets/icons/letter-m.svg") as &[u8]
+                        }
+                        GitChange::Untracked => {
+                            include_bytes!("../../../assets/icons/letter-u.svg") as &[u8]
+                        }
+                    };
+                    gpui::svg()
+                        .data(icon)
+                        .size(gpui::px(11.0))
+                        .text_color(color)
+                        .into_any_element()
+                };
+                row = row.child(
+                    gpui::div()
+                        .flex()
+                        .flex_none()
+                        .w(gpui::px(14.0))
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .child(badge),
+                );
+            }
             list = list.child(row);
         }
         // Body row: the row list with, only when the tree overflows, the
@@ -9503,6 +9657,63 @@ fn load_in_background(path: PathBuf, tab_id: u64, cx: &mut Context<Editor>) {
             .ok();
     })
     .detach();
+}
+
+/// Run one git query with arguments only (no shell), without optional index
+/// locks or any inherited stdin. Returns `None` when git is missing or the
+/// command fails; callers treat that as "not a repository".
+fn git_output(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotepath=false"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+}
+
+/// Read git status for the opened folder. The first call resolves the repo
+/// prefix; later calls reuse it, so one `git status` process per trigger is
+/// the only background work. Paths are returned relative to `root`.
+fn read_git_status(root: &Path, prefix: Option<String>) -> Option<(String, Vec<GitEntry>)> {
+    let prefix = match prefix {
+        Some(prefix) => prefix,
+        None => {
+            let probe = git_output(root, &["rev-parse", "--show-prefix"])?;
+            if !probe.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&probe.stdout).trim().to_string()
+        }
+    };
+    let output = git_output(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut entries = parse_git_status(&output.stdout);
+    if !prefix.is_empty() {
+        entries = entries
+            .into_iter()
+            .filter_map(|mut entry| {
+                let stripped = entry.path.strip_prefix(&prefix)?.to_string();
+                entry.path = stripped;
+                Some(entry)
+            })
+            .collect();
+    }
+    Some((prefix, entries))
 }
 
 /// Map a core file error onto what the loading screen shows. The not-UTF-8 case

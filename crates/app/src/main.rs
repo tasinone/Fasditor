@@ -1,5 +1,10 @@
 //! Fasditor entry point. Open a UTF-8 file, edit it, and save it with Ctrl+S.
 
+// Release builds are GUI-subsystem apps; otherwise Windows opens a console window
+// when the exe is launched from Explorer or a shortcut. Debug builds keep the
+// console for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod commands;
 mod editor;
 mod editor_element;

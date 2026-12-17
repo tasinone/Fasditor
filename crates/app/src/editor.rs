@@ -10000,11 +10000,27 @@ fn load_in_background(path: PathBuf, tab_id: u64, cx: &mut Context<Editor>) {
     .detach();
 }
 
+/// `git` is a console program; a GUI-subsystem app spawning it would flash a
+/// console window on every status check, so hide that child console on Windows.
+#[cfg(windows)]
+fn git_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("git");
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(not(windows))]
+fn git_command() -> std::process::Command {
+    std::process::Command::new("git")
+}
+
 /// Run one git query with arguments only (no shell), without optional index
 /// locks or any inherited stdin. Returns `None` when git is missing or the
 /// command fails; callers treat that as "not a repository".
 fn git_output(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    std::process::Command::new("git")
+    git_command()
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(root)

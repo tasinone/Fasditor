@@ -1,5 +1,6 @@
 //! Pure-Rust editor logic, free of any GPUI dependency.
 
+pub mod color;
 pub mod edit;
 pub mod file;
 pub mod file_icon;
@@ -16,6 +17,7 @@ pub mod text;
 pub mod text_buffer;
 pub mod theme;
 
+pub use color::{ColorLiteral, find_color_literals};
 pub use edit::Change;
 pub use file::{
     DirEntryInfo, FileError, LoadedText, create_folder, create_new_file, list_dir, read_text_file,

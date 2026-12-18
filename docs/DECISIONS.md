@@ -1186,3 +1186,21 @@ ruling in DECISIONS 0018)
   HKLM registry entries for context menu and associations); LICENSE and
   README are no longer shipped in the MSI.
 - The build links `WixUIExtension` for the standard wizard dialogs.
+
+## 0039 - Inline color swatches behind hex/rgb/rgba literals
+
+**Date:** 2026-12-18
+**Status:** Accepted (owner request)
+
+- `fasditor-core::color::find_color_literals` scans a line for `#rgb`,
+  `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(...)` and `rgba(...)` (comma or
+  space/slash syntax, numeric or percentage channels/alpha) and returns
+  byte ranges plus parsed `Color` values.
+- `editor_element` scans only visible row segments and paints a rounded
+  background swatch behind each literal before search/selection and text.
+  The literal drops its syntax colour/style and uses the base text colour so
+  it stays readable over the swatch. All layout/caret/hit-testing stay
+  unchanged.
+- Scan-on-paint keeps the feature visible-lines-only with no cache or idle
+  work; named colours, variables, hsl/oklch and `0x` literals are out of
+  scope for v1.

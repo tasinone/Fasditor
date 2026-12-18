@@ -59,6 +59,8 @@ struct Row {
     fold_arrow: Option<bool>,
     /// Char columns where indentation guide lines are drawn.
     indent_guides: Vec<usize>,
+    /// Inline color literals painted as background swatches.
+    colors: Vec<fasditor_core::ColorLiteral>,
 }
 
 impl Element for EditorElement {
@@ -296,6 +298,7 @@ impl Element for EditorElement {
                     };
 
                     let seg_runs = slice_runs(&runs, range.start, range.end);
+                    let colors = fasditor_core::find_color_literals(&seg_text);
 
                     // Find-match segments overlapping this segment, as char cols.
                     let mut search = Vec::new();
@@ -345,6 +348,7 @@ impl Element for EditorElement {
                         search,
                         fold_arrow,
                         indent_guides: Vec::new(),
+                        colors,
                     });
                     seg_start_char = seg_end_char;
                 }
@@ -432,6 +436,21 @@ impl Element for EditorElement {
                         let x = text_left + offset - scroll_x;
                         let guide = Bounds::new(point(x, top), size(px(1.0), px(line_height)));
                         window.paint_quad(fill(guide, indent_guide));
+                    }
+
+                    for literal in &row.colors {
+                        let x0 = shaped.x_for_index(literal.start);
+                        let x1 = shaped.x_for_index(literal.end);
+                        if x1 > x0 {
+                            let swatch = Bounds::new(
+                                point(text_left + x0 - scroll_x - px(1.5), top + px(1.0)),
+                                size((x1 - x0) + px(3.0), px(line_height - 2.0)),
+                            );
+                            window.paint_quad(
+                                fill(swatch, crate::theme::to_rgba(literal.color))
+                                    .corner_radii(Corners::all(px(2.5))),
+                            );
+                        }
                     }
 
                     for (start, end, is_current) in &row.search {
@@ -653,6 +672,55 @@ fn paint_chevron(
 
 /// Shape one visible editor row with its syntax runs. The result is cached
 /// per row key by the paint pass; only rows on screen are kept.
+fn base_text_run(len: usize, font: &gpui::Font, text_color: gpui::Rgba) -> TextRun {
+    TextRun {
+        len,
+        font: font.clone(),
+        color: text_color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+fn syntax_text_run(
+    len: usize,
+    key: Option<fasditor_core::SyntaxKey>,
+    theme: &Arc<fasditor_core::Theme>,
+    font: &gpui::Font,
+    text_color: gpui::Rgba,
+) -> TextRun {
+    match key {
+        Some(key) => {
+            // Bold/Italic faces are bundled and share the Regular advance, so
+            // theme bold/italic runs stay on the monospace grid. (Requesting
+            // them before the faces were bundled made GPUI substitute a wider
+            // proportional fallback — DECISIONS 0021, eleventh follow-up.)
+            let syntax = theme.syntax_color(key);
+            let mut run_font = font.clone();
+            if syntax.bold {
+                run_font.weight = gpui::FontWeight::BOLD;
+            }
+            if syntax.italic {
+                run_font.style = gpui::FontStyle::Italic;
+            }
+            TextRun {
+                len,
+                font: run_font,
+                color: crate::theme::to_rgba(syntax.color).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }
+        }
+        None => base_text_run(len, font, text_color),
+    }
+}
+
+/// Shape one visible editor row with its syntax runs. Color literals drop
+/// their syntax colour/style and use the muted base text colour so the swatch
+/// behind them stays readable. The result is cached per row key by the paint
+/// pass; only rows on screen are kept.
 fn shape_row(
     row: &Row,
     theme: &Arc<fasditor_core::Theme>,
@@ -662,48 +730,41 @@ fn shape_row(
     window: &mut Window,
 ) -> gpui::ShapedLine {
     let text_runs: Vec<TextRun> = if row.runs.is_empty() {
-        vec![TextRun {
-            len: row.text.len(),
-            font: font.clone(),
-            color: text_color.into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }]
+        vec![base_text_run(row.text.len(), font, text_color)]
     } else {
-        row.runs
-            .iter()
-            .map(|(len, key)| {
-                let (run_font, color) = match key {
-                    Some(key) => {
-                        // Bold/Italic faces are bundled and share the
-                        // Regular advance, so theme bold/italic runs stay on
-                        // the monospace grid. (Requesting them before the
-                        // faces were bundled made GPUI substitute a wider
-                        // proportional fallback — DECISIONS 0021, eleventh
-                        // follow-up.)
-                        let syntax = theme.syntax_color(*key);
-                        let mut run_font = font.clone();
-                        if syntax.bold {
-                            run_font.weight = gpui::FontWeight::BOLD;
-                        }
-                        if syntax.italic {
-                            run_font.style = gpui::FontStyle::Italic;
-                        }
-                        (run_font, crate::theme::to_rgba(syntax.color).into())
-                    }
-                    None => (font.clone(), text_color.into()),
-                };
-                TextRun {
-                    len: *len,
-                    font: run_font,
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
+        let mut runs = Vec::new();
+        let mut cursor = 0usize;
+        let mut color_index = 0usize;
+        for (len, key) in &row.runs {
+            let run_end = cursor + *len;
+            let mut pos = cursor;
+            while pos < run_end {
+                while color_index < row.colors.len() && row.colors[color_index].end <= pos {
+                    color_index += 1;
                 }
-            })
-            .collect()
+                let Some(color) = row.colors.get(color_index) else {
+                    runs.push(syntax_text_run(
+                        run_end - pos,
+                        *key,
+                        theme,
+                        font,
+                        text_color,
+                    ));
+                    break;
+                };
+                if color.start > pos {
+                    let end = color.start.min(run_end);
+                    runs.push(syntax_text_run(end - pos, *key, theme, font, text_color));
+                    pos = end;
+                } else {
+                    let end = color.end.min(run_end);
+                    runs.push(base_text_run(end - pos, font, text_color));
+                    pos = end;
+                }
+            }
+            cursor = run_end;
+        }
+        runs
     };
     window.text_system().shape_line(
         SharedString::from(row.text.clone()),
